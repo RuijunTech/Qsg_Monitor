@@ -32,10 +32,13 @@ pub enum FieldType {
 }
 
 /// 数据时间粒度。
+///
+/// `Minute` 的粒度（1m/5m/15m 等）暂不建模；待有信号需要时 bump 版本并补充字段。
+/// Python 端对应扁平枚举 `Timeframe::MINUTE`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timeframe {
     Tick,
-    Minute(u32),
+    Minute,
     Daily,
     Weekly,
 }
@@ -104,10 +107,29 @@ pub struct FieldSpec {
 }
 
 /// 打分结果。`score` 为有限 f64（越大越强），`meta` 为可选附加信息。
+///
+/// 请通过 `ScoreValue::new` 构造，直接赋值字段会绕过有限性校验。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScoreValue {
     pub score: f64,
     pub meta: BTreeMap<String, String>,
+}
+
+impl ScoreValue {
+    /// 构造打分结果；`score` 必须是有限值（禁止 NaN / ±Inf），否则返回 `SpecError::ScoreOutOfRange`。
+    pub fn new(score: f64) -> Result<Self> {
+        if score.is_finite() {
+            Ok(ScoreValue {
+                score,
+                meta: BTreeMap::new(),
+            })
+        } else {
+            Err(SpecError::ScoreOutOfRange {
+                id: "score".into(),
+                score,
+            })
+        }
+    }
 }
 
 /// 信号代码的输入：某标的某时刻的原始数据快照 + 可选历史窗口。

@@ -21,6 +21,10 @@
 
 三段式使同一份代码能被调度器分别用于实时计算与历史回放，调用方式完全一致——这也是"历史回放需覆盖预置信号"得以成立的基础。
 
+## 共享类型注意事项
+
+- **Timeframe**：`Minute` 的内部粒度（1m/5m/15m 等）暂不建模，待有信号需要时 bump 版本并补充字段。
+
 ## 信号 vs 策略
 
 | | 输入 | 输出 | 数据提取接口 |
@@ -39,6 +43,7 @@
 ## 打分约定（score）
 
 - `score` 为 f64，**必须是有限值**（禁止 NaN / ±Inf）。
+- Rust 用 `ScoreValue::new(score)` 构造，非有限值返回 `SpecError::ScoreOutOfRange`；Python `ScoreValue` 是 `frozen=True` 的 dataclass，构造时通过 `__post_init__` 自动校验，且字段不可被外部修改。
 - 方向约定：**越大表示信号越强 / 越值得关注**。
 - 是否归一化由信号作者负责；`StrategyCode` 组合时假设各信号已归一化或同量纲，否则加权无意义。
 - `meta` 为可选附加信息，建议用 `"triggered"` / `"threshold"` 等键说明阈值触发情况。

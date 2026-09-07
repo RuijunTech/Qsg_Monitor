@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, NewType, Optional
@@ -44,9 +45,52 @@ class DataSource(str, Enum):
     LEVEL2 = "level2"
 
 
+# ---- C4: SpecErrorKind ----
+
+class SpecErrorKind(str, Enum):
+    """契约错误类型（与 Rust SpecError 变体一一对应）。"""
+
+    missing_field = "missing_field"
+    missing_signal = "missing_signal"
+    type_mismatch = "type_mismatch"
+    expression = "expression"
+    score_out_of_range = "score_out_of_range"
+
+
+# ---- C4: SpecError 类型化 ----
+
+class SpecError(Exception):
+    """契约错误。"""
+
+    def __init__(self, kind: "SpecErrorKind", message: str) -> None:
+        super().__init__(message)
+        self.kind: SpecErrorKind = kind
+        self.message: str = message
+
+    @classmethod
+    def missing_field(cls, name: str) -> "SpecError":
+        return cls(SpecErrorKind.missing_field, f"missing required field `{name}`")
+
+    @classmethod
+    def missing_signal(cls, name: str) -> "SpecError":
+        return cls(SpecErrorKind.missing_signal, f"missing required signal `{name}`")
+
+    @classmethod
+    def type_mismatch(cls, fld: str, expected: str, got: str) -> "SpecError":
+        return cls(SpecErrorKind.type_mismatch, f"type mismatch for field `{fld}`: expected {expected}, got {got}")
+
+    @classmethod
+    def expression(cls, e: str) -> "SpecError":
+        return cls(SpecErrorKind.expression, f"expression error: {e}")
+
+    @classmethod
+    def score_out_of_range(cls, id: str, score: float) -> "SpecError":
+        return cls(SpecErrorKind.score_out_of_range, f"score out of range for `{id}`: {score}")
+
+
 @dataclass(frozen=True)
 class FieldValue:
-    """跨语言字段值，对应 Rust 的 ``FieldValue`` 枚举。
+    """跨语言字段值，对应 Rust 的 FieldValue 枚举。
 
     ``kind`` 取值：``"f64" | "i64" | "bool" | "str" | "null"``。
     """
@@ -90,7 +134,7 @@ class FieldValue:
 
 @dataclass(frozen=True)
 class FieldSpec:
-    """信号代码"数据提取接口"声明的单个字段需求。"""
+    """信号代码数据提取接口声明的单个字段需求。"""
 
     name: str
     source: DataSource
@@ -99,12 +143,23 @@ class FieldSpec:
     required: bool = True
 
 
-@dataclass
+# ---- C2: ScoreValue 自动校验 ----
+
+@dataclass(frozen=True)
 class ScoreValue:
-    """打分结果。``score`` 为有限 float（越大越强），``meta`` 为可选附加信息。"""
+    """打分结果。score 为有限 float（越大越强），meta 为可选附加信息。
+
+    构造时通过 __post_init__ 自动校验 score 有限性；
+    Rust 端使用 ScoreValue::new，Python 端构造自动校验。
+    frozen=True 确保构造后无法绕过校验直接修改字段。
+    """
 
     score: float
     meta: Dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.score):
+            raise SpecError.score_out_of_range("score", self.score)
 
 
 @dataclass
@@ -142,27 +197,3 @@ class StrategyInput:
     symbol: Symbol
     timestamp: TimestampMs
     signals: Dict[SignalId, ScoreValue] = field(default_factory=dict)
-
-
-class SpecError(Exception):
-    """契约错误。"""
-
-    @classmethod
-    def missing_field(cls, name: str) -> "SpecError":
-        return cls(f"missing required field `{name}`")
-
-    @classmethod
-    def missing_signal(cls, name: str) -> "SpecError":
-        return cls(f"missing required signal `{name}`")
-
-    @classmethod
-    def type_mismatch(cls, field: str, expected: str, got: str) -> "SpecError":
-        return cls(f"type mismatch for field `{field}`: expected {expected}, got {got}")
-
-    @classmethod
-    def expression(cls, e: str) -> "SpecError":
-        return cls(f"expression error: {e}")
-
-    @classmethod
-    def score_out_of_range(cls, id: str, score: float) -> "SpecError":
-        return cls(f"score out of range for `{id}`: {score}")

@@ -1,4 +1,5 @@
 {
+  "contract_version": "0.1.0",
   "symbol": "600000.SH",
   "timestamp": 1750000000000,
   "fields": {
@@ -14,5 +15,47 @@
     "strategy": {
       "first_board": 0.094
     }
-  }
+  },
+  "signals_metadata": {
+    "pct_change": {
+      "signal_id": "pct_change",
+      "required_fields": [
+        { "name": "close",      "source": "hlib",    "dtype": "f64", "timeframe": "daily", "required": true },
+        { "name": "prev_close", "source": "hlib",    "dtype": "f64", "timeframe": "daily", "required": true }
+      ]
+    },
+    "turnover_norm": {
+      "signal_id": "turnover_norm",
+      "required_fields": [
+        { "name": "turnover_rate", "source": "tushare", "dtype": "f64", "timeframe": "daily", "required": true }
+      ]
+    }
+  },
+  "strategies_metadata": {
+    "first_board": {
+      "strategy_id": "first_board",
+      "required_signals": ["pct_change", "turnover_norm"]
+    }
+  },
+  "error_cases": [
+    {
+      "id": "missing_field",
+      "description": "fields 缺 prev_close，PctChangeSignal 应抛 MissingField",
+      "fields": {
+        "close": 12.10,
+        "turnover_rate": 8.5
+      },
+      "expected_error": "missing_field"
+    },
+    {
+      "id": "type_mismatch",
+      "description": "close 传字符串，PctChangeSignal 应抛 TypeMismatch",
+      "fields": {
+        "close": "not_a_number",
+        "prev_close": 11.0,
+        "turnover_rate": 8.5
+      },
+      "expected_error": "type_mismatch"
+    }
+  ]
 }
