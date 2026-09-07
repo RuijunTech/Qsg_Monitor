@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use crate::types::{Result, ScoreValue, SignalId, SpecError, StrategyId, StrategyInput};
 
 /// 表达式引擎接口：在给定变量绑定下求值表达式，返回数值结果。
-pub trait ExpressionEngine {
+///
+/// 要求 Send + Sync：引擎可能被 Arc<dyn ExpressionEngine> 共享并用于并发调度。
+pub trait ExpressionEngine: Send + Sync {
     fn eval(&self, expr: &str, vars: &BTreeMap<String, f64>) -> Result<f64>;
 }
 
@@ -24,7 +26,7 @@ pub struct ExpressionStrategy {
 
 impl ExpressionStrategy {
     /// 从策略输入中取出依赖信号打分，交给引擎求值。
-    pub fn evaluate<E: ExpressionEngine>(&self, engine: &E, input: &StrategyInput) -> Result<ScoreValue> {
+    pub fn evaluate<E: ExpressionEngine + ?Sized>(&self, engine: &E, input: &StrategyInput) -> Result<ScoreValue> {
         let mut vars = BTreeMap::new();
         for (var, sig) in &self.var_map {
             let score = input
