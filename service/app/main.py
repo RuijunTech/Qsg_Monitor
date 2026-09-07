@@ -13,6 +13,8 @@ def create_app() -> FastAPI:
     def root() -> dict:
         return {"service": "Qsg_Monitor", "status": "ok"}
 
+    # TODO(M4)：引入 JWT 后，/health 应迁移到 app/health/ 路由（或改 /internal/health）并加运维角色鉴权，
+    # 因 health 属"内部服务状态监控（仅运维/开发可见，客户不可见）"。
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok"}
