@@ -1,0 +1,12 @@
+[package]
+name = "signal-code-spec"
+version = "0.1.0"
+edition = "2021"
+description = "Qsg_Monitor 信号代码/策略代码三段式接口契约（Rust 绑定）"
+license = "MIT"
+
+[dependencies]
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,16 @@
+# Rust
+target/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Node / 前端（后续）
+node_modules/
+.next/

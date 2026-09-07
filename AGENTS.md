@@ -20,7 +20,7 @@
    - 通用：`scout`（侦察）、`planner`（计划）、`worker`（实现）、`reviewer`（评审）
    - 项目专用：`rust-agg`（Rust 聚合层）、`python-svc`（FastAPI 服务）、`frontend`（前端）
 3. 相互独立的任务用 `tasks` 并行（最多 8 个、4 并发）；有依赖的用 `chain` + `{previous}` 串联。
-4. **契约先行**：`signal-code-spec/`（Rust trait + Python Protocol）与 `CONTEXT.md` 的"消费契约层"是 Rust 侧与 Python 侧的唯一耦合点。契约未稳定前禁止 `rust-agg` 与 `python-svc` 并行开工。
+4. **契约先行**：`signal-code-spec/`（Rust trait + Python Protocol）与 `CONTEXT.md` 的"消费契约层"是 Rust 侧与 Python 侧的唯一耦合点。契约已落地于 `signal-code-spec/README.md`，两端一致性用共享 fixture `signal-code-spec/tests/fixtures/smoke.json` 验证（Rust `cargo test` / Python `python3 -m unittest discover -s tests`）。契约未稳定前禁止 `rust-agg` 与 `python-svc` 并行开工。
 5. 多个 agent 写同一仓库时用 git worktree 隔离，最后各自分支 + PR 汇入 main。
 
 ## 工作流命令

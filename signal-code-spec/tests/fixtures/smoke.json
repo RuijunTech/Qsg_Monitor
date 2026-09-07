@@ -1,0 +1,18 @@
+{
+  "symbol": "600000.SH",
+  "timestamp": 1750000000000,
+  "fields": {
+    "close": 12.10,
+    "prev_close": 11.00,
+    "turnover_rate": 8.5
+  },
+  "expected": {
+    "signals": {
+      "pct_change": 0.10,
+      "turnover_norm": 0.085
+    },
+    "strategy": {
+      "first_board": 0.094
+    }
+  }
+}

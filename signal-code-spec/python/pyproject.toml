@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "signal-code-spec"
+version = "0.1.0"
+description = "Qsg_Monitor 信号代码/策略代码三段式接口契约（Python 绑定）"
+requires-python = ">=3.10"
+
+[tool.setuptools.packages.find]
+include = ["signal_code_spec*"]
