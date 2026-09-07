@@ -1,0 +1,3 @@
+# Non-secret project defaults. Override with TUSHARE_DATABASE_URL when needed.
+[database]
+url = "sqlite:///data/tushare.db"

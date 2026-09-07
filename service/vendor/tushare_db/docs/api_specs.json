@@ -1,0 +1,830 @@
+{
+	"title": "打板专题数据 22 个接口",
+	"source": "Tushare Pro",
+	"version": "2026-09-07",
+	"count": 22,
+	"apis": [
+		{
+			"name": "龙虎榜每日统计单",
+			"api": "top_list",
+			"id": 106,
+			"description": "龙虎榜每日交易明细",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"ts_code": "股票代码，例如 000001.SZ"
+				}
+			},
+			"output": [
+				"trade_date",
+				"ts_code",
+				"name",
+				"close",
+				"pct_change",
+				"turnover_rate",
+				"amount",
+				"l_sell",
+				"l_buy",
+				"l_amount",
+				"net_amount",
+				"net_rate",
+				"amount_rate",
+				"float_values",
+				"reason"
+			]
+		},
+		{
+			"name": "龙虎榜机构交易单",
+			"api": "top_inst",
+			"id": 107,
+			"description": "龙虎榜机构成交明细",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"ts_code": "股票代码"
+				}
+			},
+			"output": [
+				"trade_date",
+				"ts_code",
+				"exalter",
+				"side",
+				"buy",
+				"buy_rate",
+				"sell",
+				"sell_rate",
+				"net_buy",
+				"reason"
+			]
+		},
+		{
+			"name": "THS涨跌停榜单",
+			"api": "limit_list_ths",
+			"id": 355,
+			"description": "同花顺涨停、连扳、冲刺涨停、炸板、跌停榜单",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"limit_type",
+					"market",
+					"ts_code"
+				],
+				"defaults": {
+					"limit_type": [
+						"涨停池",
+						"连扳池",
+						"冲刺涨停",
+						"炸板池",
+						"跌停池"
+					],
+					"market": [
+						"HS",
+						"GEM",
+						"STAR"
+					]
+				},
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"limit_type": "榜单类别",
+					"market": "市场类型：HS/GEM/STAR",
+					"ts_code": "股票代码"
+				}
+			},
+			"output": [
+				"trade_date",
+				"ts_code",
+				"name",
+				"price",
+				"pct_chg",
+				"open_num",
+				"lu_desc",
+				"limit_type",
+				"tag",
+				"status",
+				"first_lu_time",
+				"last_lu_time",
+				"first_ld_time",
+				"last_ld_time",
+				"limit_order",
+				"limit_amount",
+				"turnover_rate",
+				"free_float",
+				"lu_limit_order",
+				"limit_up_suc_rate",
+				"turnover",
+				"rise_rate",
+				"sum_float",
+				"market_type"
+			]
+		},
+		{
+			"name": "涨跌停和炸板数据",
+			"api": "limit_list_d",
+			"id": 298,
+			"description": "A股涨停、跌停、炸板数据（不含ST）",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"limit_type",
+					"exchange",
+					"ts_code"
+				],
+				"defaults": {
+					"limit_type": [
+						"U",
+						"D",
+						"Z"
+					],
+					"exchange": [
+						"SH",
+						"SZ",
+						"BJ"
+					]
+				},
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"limit_type": "U=涨停，D=跌停，Z=炸板",
+					"exchange": "交易所：SH/SZ/BJ",
+					"ts_code": "股票代码"
+				}
+			},
+			"output": [
+				"trade_date",
+				"ts_code",
+				"industry",
+				"name",
+				"close",
+				"pct_chg",
+				"amount",
+				"limit_amount",
+				"float_mv",
+				"total_mv",
+				"turnover_ratio",
+				"fd_amount",
+				"first_time",
+				"last_time",
+				"open_times",
+				"up_stat",
+				"limit_times",
+				"limit"
+			]
+		},
+		{
+			"name": "涨停股票连板天梯",
+			"api": "limit_step",
+			"id": 356,
+			"description": "每日连板晋级股票统计",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"nums",
+					"ts_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"nums": "连板数，可逗号分隔",
+					"ts_code": "股票代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"name",
+				"trade_date",
+				"nums"
+			]
+		},
+		{
+			"name": "涨停最强板块统计",
+			"api": "limit_cpt_list",
+			"id": 357,
+			"description": "涨停股票最多的强势概念板块",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"ts_code": "板块代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"name",
+				"trade_date",
+				"days",
+				"up_stat",
+				"cons_nums",
+				"up_nums",
+				"pct_chg",
+				"rank"
+			]
+		},
+		{
+			"name": "THS概念板块分类",
+			"api": "ths_index",
+			"id": 259,
+			"description": "同花顺概念、行业、特色指数分类（快照接口）",
+			"input": {
+				"required": [],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"ts_code": "THS板块代码，例如 865001.TI"
+				},
+				"date_behavior": "接口本身无日期参数；程序用运行日期作为 snapshot_date 标签"
+			},
+			"output": [
+				"ts_code",
+				"name",
+				"count",
+				"exchange",
+				"list_date",
+				"type"
+			]
+		},
+		{
+			"name": "THS概念板块行情",
+			"api": "ths_daily",
+			"id": 260,
+			"description": "同花顺板块指数日行情 - 按交易日保留",
+			"input": {
+				"required": [
+					"start_date",
+					"end_date"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"start_date": "开始日期，YYYYMMDD",
+					"end_date": "结束日期，YYYYMMDD",
+					"ts_code": "THS板块代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"trade_date",
+				"close",
+				"open",
+				"high",
+				"low",
+				"pre_close",
+				"avg_price",
+				"change",
+				"pct_change",
+				"vol",
+				"turnover_rate",
+				"total_mv",
+				"float_mv"
+			]
+		},
+		{
+			"name": "THS概念板块成分",
+			"api": "ths_member",
+			"id": 261,
+			"description": "同花顺板块最新成分股（快照接口）",
+			"input": {
+				"required": [],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"ts_code": "THS板块代码；不传时先读取 ths_index 自动发现"
+				},
+				"date_behavior": "接口无历史日期参数；程序用运行日期作为 snapshot_date 标签"
+			},
+			"output": [
+				"ts_code",
+				"con_code",
+				"con_name",
+				"weight",
+				"in_date",
+				"out_date",
+				"is_new"
+			]
+		},
+		{
+			"name": "DC概念板块分类",
+			"api": "dc_index",
+			"id": 362,
+			"description": "每日概念、行业、地域板块指数分类",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"idx_type",
+					"name",
+					"ts_code"
+				],
+				"defaults": {
+					"idx_type": [
+						"行业板块",
+						"概念板块",
+						"地域板块"
+					]
+				},
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"idx_type": "板块类型",
+					"name": "板块名称",
+					"ts_code": "板块代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"trade_date",
+				"name",
+				"leading",
+				"leading_code",
+				"pct_change",
+				"leading_pct",
+				"total_mv",
+				"turnover_rate",
+				"up_num",
+				"down_num",
+				"idx_type",
+				"level"
+			]
+		},
+		{
+			"name": "DC概念板块成分",
+			"api": "dc_member",
+			"id": 363,
+			"description": "板块每日成分及历史成分",
+			"input": {
+				"required": [
+					"start_date",
+					"end_date"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"start_date": "开始日期，YYYYMMDD",
+					"end_date": "结束日期，YYYYMMDD",
+					"ts_code": "DC板块代码，例如 BK1184.DC"
+				}
+			},
+			"output": [
+				"trade_date",
+				"ts_code",
+				"con_code",
+				"name"
+			]
+		},
+		{
+			"name": "DC概念板块行情",
+			"api": "dc_daily",
+			"id": 382,
+			"description": "概念、行业、地域板块日行情",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"idx_type",
+					"name",
+					"ts_code"
+				],
+				"defaults": {
+					"idx_type": [
+						"概念板块",
+						"行业板块",
+						"地域板块"
+					]
+				},
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"idx_type": "板块类型",
+					"name": "板块名称",
+					"ts_code": "板块代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"trade_date",
+				"close",
+				"open",
+				"high",
+				"low",
+				"change",
+				"pct_change",
+				"vol",
+				"amount",
+				"swing",
+				"turnover_rate",
+				"category"
+			]
+		},
+		{
+			"name": "开盘竞价成交",
+			"api": "stk_auction",
+			"id": 369,
+			"description": "个股和ETF集合竞价成交数据",
+			"input": {
+				"required": [
+					"start_date",
+					"end_date",
+					"ts_type"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"defaults": {
+					"ts_type": [
+						"STK",
+						"ETF"
+					]
+				},
+				"parameters": {
+					"start_date": "开始日期，YYYYMMDD",
+					"end_date": "结束日期，YYYYMMDD",
+					"ts_type": "STK=股票，ETF=基金",
+					"ts_code": "股票或ETF代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"trade_date",
+				"vol",
+				"price",
+				"amount",
+				"pre_close",
+				"turnover_rate",
+				"volume_ratio",
+				"float_share"
+			]
+		},
+		{
+			"name": "市场游资最全名录",
+			"api": "hm_list",
+			"id": 311,
+			"description": "游资分类名录（快照接口）",
+			"input": {
+				"required": [],
+				"optional": [
+					"name"
+				],
+				"parameters": {
+					"name": "游资名称"
+				},
+				"date_behavior": "接口无日期参数；程序用运行日期作为 snapshot_date 标签"
+			},
+			"output": [
+				"name",
+				"desc",
+				"orgs"
+			]
+		},
+		{
+			"name": "游资交易每日明细",
+			"api": "hm_detail",
+			"id": 312,
+			"description": "每日游资买卖交易明细",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"hm_name",
+					"ts_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"hm_name": "游资名称",
+					"ts_code": "股票代码"
+				}
+			},
+			"output": [
+				"trade_date",
+				"ts_code",
+				"ts_name",
+				"buy_amount",
+				"sell_amount",
+				"net_amount",
+				"hm_name",
+				"hm_orgs",
+				"tag"
+			]
+		},
+		{
+			"name": "THS热榜",
+			"api": "ths_hot",
+			"id": 320,
+			"description": "热股、概念、ETF、可转债、港美股等热榜",
+			"input": {
+				"required": [
+					"trade_date",
+					"market",
+					"is_new"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"defaults": {
+					"market": [
+						"热股",
+						"ETF",
+						"可转债",
+						"行业板块",
+						"概念板块",
+						"期货",
+						"港股",
+						"热基",
+						"美股"
+					],
+					"is_new": [
+						"Y",
+						"N"
+					]
+				},
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"market": "榜单市场",
+					"is_new": "Y=最新榜，N=盘中/盘后历史快照",
+					"ts_code": "标的代码"
+				}
+			},
+			"output": [
+				"trade_date",
+				"data_type",
+				"ts_code",
+				"ts_name",
+				"rank",
+				"pct_change",
+				"current_price",
+				"concept",
+				"rank_reason",
+				"hot",
+				"rank_time"
+			]
+		},
+		{
+			"name": "DC热榜",
+			"api": "dc_hot",
+			"id": 321,
+			"description": "A股、ETF、港股、美股热榜",
+			"input": {
+				"required": [
+					"trade_date",
+					"market",
+					"hot_type",
+					"is_new"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"defaults": {
+					"market": [
+						"A股市场",
+						"ETF基金",
+						"港股市场",
+						"美股市场"
+					],
+					"hot_type": [
+						"人气榜",
+						"飙升榜"
+					],
+					"is_new": [
+						"Y"
+					]
+				},
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"market": "榜单市场",
+					"hot_type": "人气榜或飙升榜",
+					"is_new": "Y=最新榜，N=盘中/盘后历史快照",
+					"ts_code": "标的代码"
+				}
+			},
+			"output": [
+				"trade_date",
+				"data_type",
+				"ts_code",
+				"ts_name",
+				"rank",
+				"pct_change",
+				"current_price",
+				"rank_time"
+			]
+		},
+		{
+			"name": "TDX概念板块分类",
+			"api": "tdx_index",
+			"id": 376,
+			"description": "通达信概念、行业、风格、地域板块信息",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"idx_type",
+					"ts_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"idx_type": "板块类型",
+					"ts_code": "TDX板块代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"trade_date",
+				"name",
+				"idx_type",
+				"idx_count",
+				"total_share",
+				"float_share",
+				"total_mv",
+				"float_mv"
+			]
+		},
+		{
+			"name": "TDX概念板块成分",
+			"api": "tdx_member",
+			"id": 377,
+			"description": "各通达信板块成分股信息",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"ts_code",
+					"con_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"ts_code": "TDX板块代码",
+					"con_code": "成分股代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"trade_date",
+				"con_code",
+				"con_name"
+			]
+		},
+		{
+			"name": "TDX概念板块行情",
+			"api": "tdx_daily",
+			"id": 378,
+			"description": "通达信板块成交、估值及涨跌行情",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"ts_code": "TDX板块代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"trade_date",
+				"close",
+				"open",
+				"high",
+				"low",
+				"pre_close",
+				"change",
+				"pct_change",
+				"vol",
+				"amount",
+				"rise",
+				"vol_ratio",
+				"turnover_rate",
+				"swing",
+				"up_num",
+				"down_num",
+				"limit_up_num",
+				"limit_down_num",
+				"lu_days",
+				"3day",
+				"5day",
+				"10day",
+				"20day",
+				"60day",
+				"mtd",
+				"ytd",
+				"1year",
+				"pe",
+				"pb",
+				"float_mv",
+				"ab_total_mv",
+				"float_share",
+				"total_share",
+				"bm_buy_net",
+				"bm_buy_ratio",
+				"bm_net",
+				"bm_ratio"
+			]
+		},
+		{
+			"name": "榜单数据（KP）",
+			"api": "kpl_list",
+			"id": 347,
+			"description": "开盘啦涨停、跌停、炸板榜单",
+			"input": {
+				"required": [
+					"trade_date",
+					"tag"
+				],
+				"optional": [
+					"ts_code"
+				],
+				"defaults": {
+					"tag": [
+						"涨停"
+					]
+				},
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"tag": "榜单类型，例如 涨停",
+					"ts_code": "股票代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"name",
+				"trade_date",
+				"lu_time",
+				"ld_time",
+				"open_time",
+				"last_time",
+				"lu_desc",
+				"tag",
+				"theme",
+				"net_change",
+				"bid_amount",
+				"status",
+				"bid_change",
+				"bid_turnover",
+				"lu_bid_vol",
+				"pct_chg",
+				"bid_pct_chg",
+				"rt_pct_chg",
+				"limit_order",
+				"amount",
+				"turnover_rate",
+				"free_float",
+				"lu_limit_order"
+			]
+		},
+		{
+			"name": "题材成分（KP）",
+			"api": "kpl_concept_cons",
+			"id": 351,
+			"description": "开盘啦概念题材成分股",
+			"input": {
+				"required": [
+					"trade_date"
+				],
+				"optional": [
+					"ts_code",
+					"con_code"
+				],
+				"parameters": {
+					"trade_date": "交易日期，YYYYMMDD",
+					"ts_code": "题材代码",
+					"con_code": "成分股代码"
+				}
+			},
+			"output": [
+				"ts_code",
+				"name",
+				"con_name",
+				"con_code",
+				"trade_date",
+				"desc",
+				"hot_num"
+			]
+		}
+	]
+}
