@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from . import state
+from .ai_generation.routes import router as ai_router
 from .auth.routes import router as auth_router
 from .ingress.mock_source import MockAggregationSource
 from .sse.endpoint import router as sse_router
@@ -30,6 +31,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(subs_router)
     app.include_router(sse_router)
+    app.include_router(ai_router)
 
     @app.get("/")
     def root() -> dict:
