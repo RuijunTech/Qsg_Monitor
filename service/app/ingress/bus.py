@@ -1,6 +1,8 @@
 """进程内 pub/sub：ingress 灌入记录，SSE 端点按订阅拉取。
 
 M4 单进程 uvicorn 下可用；M5+ 多进程/多实例时需替换为 Redis pub/sub 或 NATS（见 state.py）。
+
+注：bus 现同时承载 quote.models.QuoteAlert（三条件命中），SSE 端点用 isinstance 区分。
 """
 
 import asyncio

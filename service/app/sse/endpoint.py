@@ -7,6 +7,7 @@ from .. import state
 from ..auth.deps import get_current_user
 from ..auth.schemas import TokenPayload
 from ..ingress.records import Record, SignalRecord
+from ..quote.models import QuoteAlert
 from ..subscriptions.filter import match
 
 router = APIRouter(tags=["sse"])
@@ -16,7 +17,11 @@ def filter_to_event(record: Record, user_id: str) -> dict | None:
     """把一条记录按某用户的订阅过滤，命中则返回 SSE 事件 dict，否则 None。
 
     抽成纯函数以便单测（SSE 流式本身依赖 mock 源持续灌数据，in-process 测试会阻塞）。
+
+    QuoteAlert 三条件命中：面向所有登录用户，不经订阅过滤，直接返回 quote_alert 事件。
     """
+    if isinstance(record, QuoteAlert):
+        return {"event": "quote_alert", "data": record.model_dump_json()}
     subs = state.store.list(user_id)
     if any(match(record, s) for s in subs):
         kind = "signal" if isinstance(record, SignalRecord) else "strategy"
