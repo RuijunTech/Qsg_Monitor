@@ -16,6 +16,7 @@ dependencies = [
     "httpx>=0.27.0",
     "pandas>=2.0",
     "SQLAlchemy>=2.0",
+    "signal-code-spec @ file:../signal-code-spec/python",
 ]
 
 [project.optional-dependencies]
