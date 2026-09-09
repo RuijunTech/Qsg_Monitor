@@ -10,7 +10,7 @@ export default function MonitorPage() {
   const router = useRouter();
   const [token, setToken] = useState<string | null>(null);
   const [subs, setSubs] = useState<Subscription[]>([]);
-  const { events, connected } = useSSEStream(token);
+  const { events, alerts, connected } = useSSEStream(token);
 
   useEffect(() => {
     const t = getToken();
@@ -55,6 +55,33 @@ export default function MonitorPage() {
             </li>
           ))}
         </ul>
+      </section>
+
+      <section>
+        <h2>打板看板</h2>
+        <div style={{ display: 'flex', gap: 24 }}>
+          {(['pct_change_8', 'open_board', 'consecutive_board'] as const).map((k) => {
+            const KIND_LABEL: Record<string, string> = {
+              pct_change_8: '涨幅 > 8%',
+              open_board: '开盘封板',
+              consecutive_board: '连板',
+            };
+            const items = alerts.filter((a) => a.kind === k);
+            return (
+              <div key={k} style={{ flex: 1 }}>
+                <h3>{KIND_LABEL[k]}（{items.length}）</h3>
+                <ul>
+                  {items.map((a, i) => (
+                    <li key={`${a.code}-${i}`}>
+                      {a.code} — {a.price.toFixed(2)} — {(a.pct * 100).toFixed(2)}%
+                      {a.kind === 'consecutive_board' ? ` — ${a.limit_times}板` : ''} — {a.time}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })}
+        </div>
       </section>
 
       <section>

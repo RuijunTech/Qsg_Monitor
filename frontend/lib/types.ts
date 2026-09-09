@@ -24,6 +24,15 @@ export interface SubscriptionFilter {
   record_kinds?: ('signal' | 'strategy')[];
 }
 
+export interface QuoteAlert {
+  code: string;
+  kind: 'pct_change_8' | 'open_board' | 'consecutive_board';
+  price: number;
+  pct: number;
+  limit_times: number;
+  time: string;
+}
+
 export interface Subscription {
   id: string;
   tenant_id: string;

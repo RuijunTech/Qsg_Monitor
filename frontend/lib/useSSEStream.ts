@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { StreamRecord } from './types';
+import { StreamRecord, QuoteAlert } from './types';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8000';
 
@@ -16,6 +16,7 @@ export interface SSEEvent {
  */
 export function useSSEStream(token: string | null) {
   const [events, setEvents] = useState<SSEEvent[]>([]);
+  const [alerts, setAlerts] = useState<QuoteAlert[]>([]);
   const [connected, setConnected] = useState(false);
 
   useEffect(() => {
@@ -38,11 +39,21 @@ export function useSSEStream(token: string | null) {
     es.addEventListener('signal', makeHandler('signal'));
     es.addEventListener('strategy', makeHandler('strategy'));
 
+    const onAlert = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as QuoteAlert;
+        setAlerts((prev) => [data, ...prev].slice(0, 200));
+      } catch {
+        // 忽略非法帧
+      }
+    };
+    es.addEventListener('quote_alert', onAlert);
+
     return () => {
       es.close();
       setConnected(false);
     };
   }, [token]);
 
-  return { events, connected };
+  return { events, alerts, connected };
 }
