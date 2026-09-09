@@ -17,6 +17,9 @@ class CsvReplayQuoteSource(QuoteSource):
         with open(self._csv_path, newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                yield parse_tick_row(row)
+                tick = parse_tick_row(row)
+                if tick is None:  # quote_export 每 5 万行插入的重复列头行
+                    continue
+                yield tick
                 if self._delay > 0:
                     await asyncio.sleep(self._delay)

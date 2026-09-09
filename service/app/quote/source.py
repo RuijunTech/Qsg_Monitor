@@ -6,8 +6,13 @@ from typing import AsyncIterator
 from .models import QuoteTick
 
 
-def parse_tick_row(row: dict[str, str]) -> QuoteTick:
-    """把 quote_export tick CSV 的一行（dict）转成 QuoteTick，只取所需列。"""
+def parse_tick_row(row: dict[str, str]) -> QuoteTick | None:
+    """把 quote_export tick CSV 的一行（dict）转成 QuoteTick，只取所需列。
+
+    quote_export 每 50000 行重复插入一次列头；遇到列头行（price=='price'）返回 None。
+    """
+    if row.get("price") == "price":
+        return None
     return QuoteTick(
         code=row["code"],
         time=row["time"],
