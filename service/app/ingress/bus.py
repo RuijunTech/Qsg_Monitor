@@ -6,9 +6,12 @@ M4 单进程 uvicorn 下可用；M5+ 多进程/多实例时需替换为 Redis pu
 """
 
 import asyncio
-from typing import AsyncIterator, Set
+from typing import TYPE_CHECKING, AsyncIterator, Set
 
 from .records import Record
+
+if TYPE_CHECKING:
+    from .records import BusMessage
 
 
 class RecordBus:
@@ -16,7 +19,7 @@ class RecordBus:
         self._maxsize = maxsize
         self._subscribers: Set[asyncio.Queue] = set()
 
-    def publish(self, record: Record) -> None:
+    def publish(self, record: "BusMessage") -> None:
         for q in list(self._subscribers):
             if q.full():
                 # 背压策略（骨架）：满时丢最旧。TODO(M5)：换 last-event-id 回放。

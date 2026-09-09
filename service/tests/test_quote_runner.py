@@ -87,3 +87,75 @@ async def test_runner_empty_source_completes_cleanly():
     bus = RecordBus()
     runner = QuoteRunner(_StubSource([]), QuoteConditionEngine(), bus)
     await runner.run()  # 应该直接返回
+
+
+class _StubEngineRaiseThenAlert:
+    """第一次 evaluate 抛异常，第二次返回一个 QuoteAlert（用于测试 runner 韧性）。"""
+
+    def __init__(self) -> None:
+        self._call_count = 0
+
+    def evaluate(self, tick: QuoteTick) -> list:
+        self._call_count += 1
+        if self._call_count == 1:
+            raise RuntimeError("stub: simulated engine failure on first tick")
+        return [
+            QuoteAlert(
+                code=tick.code,
+                kind=AlertKind.PCT_CHANGE,
+                price=tick.price,
+                pct=0.10,
+                time=tick.time,
+            )
+        ]
+
+
+@pytest.mark.asyncio
+async def test_runner_bad_tick_does_not_stop_subsequent_good_tick():
+    """引擎对第一个 tick 抛异常，runner 不应崩溃，第二个 tick 应正常产出 alert。"""
+    tick_a = QuoteTick(
+        code="000001",
+        time="09:30:00.000",
+        price=10.0,
+        pre_close=9.0,
+        open=10.0,
+        high=10.0,
+        low=9.5,
+        upper_limit=9.9,
+        lower_limit=8.1,
+        recv_idx=1,
+    )
+    tick_b = QuoteTick(
+        code="000002",
+        time="09:30:01.000",
+        price=11.0,
+        pre_close=10.0,
+        open=11.0,
+        high=11.0,
+        low=10.5,
+        upper_limit=11.0,
+        lower_limit=9.0,
+        recv_idx=2,
+    )
+    bus = RecordBus()
+    received: list = []
+
+    import asyncio
+
+    async def consume() -> None:
+        async for r in bus.subscribe():
+            received.append(r)
+            return  # stop after first alert
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0.05)
+
+    engine = _StubEngineRaiseThenAlert()
+    runner = QuoteRunner(_StubSource([tick_a, tick_b]), engine, bus)  # type: ignore[arg-type]
+    await runner.run()
+    await asyncio.wait_for(task, timeout=1.0)
+
+    # Second tick must have produced the alert despite first tick raising
+    assert len(received) == 1
+    assert isinstance(received[0], QuoteAlert)
+    assert received[0].code == "000002"

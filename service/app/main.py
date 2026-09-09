@@ -52,6 +52,7 @@ async def lifespan(app: FastAPI):
     task.cancel()
     if quote_task:
         quote_task.cancel()
+    await asyncio.gather(task, *([quote_task] if quote_task else []), return_exceptions=True)
 
 
 def create_app() -> FastAPI:

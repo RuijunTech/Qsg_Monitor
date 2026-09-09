@@ -1216,3 +1216,8 @@ git commit -m "test(quote): add end-to-end replay integration test"
 **3. Type consistency：** `QuoteTick`/`QuoteAlert`/`AlertKind` 字段在 Task 1 定义，Task 3/4/6/8/10/11 一致引用；`QuoteConditionEngine(prev_limit_up=...)`、`.evaluate()`、`.reset()` 跨任务一致；`QuoteSource.stream()`、`parse_tick_row`、`parse_tick_line`、`build_prev_limit_up`/`load_prev_limit_up`、`build_export_commands`/`export_tick_csv`、`QuoteRunner(source, engine, bus).run()`、`build_quote_runner()` 命名前后一致。✓
 
 **注意点（执行者留意）：** Task 9 中 `state.quote_engine._prev_limit_up` 直接改私有字段是权宜；若偏好公开 setter，可在 Task 3 的引擎加 `set_prev_limit_up(mapping)` 方法并在此调用（不影响其它任务接口）。
+
+## 后续跟进（本次未实现）
+
+- **W3**：生产期 `LiveJsonQuoteSource` 尚未接线（`build_quote_runner` 仅支持 `QUOTE_REPLAY_CSV`），且缺断线重连。需增加 `QUOTE_LIVE_HOST`/`PORT` 分支与重连循环。
+- **W4**：引擎去重状态与 `prev_limit_up` 无每日重置调度。`reset()`/`set_prev_limit_up()` 已存在但无人调用；需在开盘时调度重置+刷新，或明确"开盘重启"契约。

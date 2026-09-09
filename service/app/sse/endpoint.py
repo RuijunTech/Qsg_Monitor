@@ -1,19 +1,24 @@
 """SSE 单向推送端点（sse-starlette）。"""
 
+from typing import TYPE_CHECKING
+
 from fastapi import APIRouter, Depends, Request
 from sse_starlette.sse import EventSourceResponse
 
 from .. import state
 from ..auth.deps import get_current_user
 from ..auth.schemas import TokenPayload
-from ..ingress.records import Record, SignalRecord
+from ..ingress.records import SignalRecord
 from ..quote.models import QuoteAlert
 from ..subscriptions.filter import match
+
+if TYPE_CHECKING:
+    from ..ingress.records import BusMessage
 
 router = APIRouter(tags=["sse"])
 
 
-def filter_to_event(record: Record, user_id: str) -> dict | None:
+def filter_to_event(record: "BusMessage", user_id: str) -> dict | None:
     """把一条记录按某用户的订阅过滤，命中则返回 SSE 事件 dict，否则 None。
 
     抽成纯函数以便单测（SSE 流式本身依赖 mock 源持续灌数据，in-process 测试会阻塞）。
