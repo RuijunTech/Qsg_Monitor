@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────
+# start-dev.sh  ·  启动 dev 环境（后端 :8001  前端 :3001）
+# 用法：bash scripts/start-dev.sh
+# ─────────────────────────────────────────────────────────────────
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# ── 后端 ──────────────────────────────────────────────────────────
+echo "▶ 启动后端 dev (port 8001) ..."
+cd "$REPO_ROOT/service"
+
+# 加载 dev 环境变量
+set -a; source .env.dev; set +a
+
+if [[ -f ".venv/bin/uvicorn" ]]; then
+    UVICORN=".venv/bin/uvicorn"
+else
+    UVICORN="uvicorn"
+fi
+
+$UVICORN app.main:app --host 0.0.0.0 --port "${PORT:-8001}" --reload &
+BACKEND_PID=$!
+echo "  后端 PID=$BACKEND_PID  http://localhost:${PORT:-8001}"
+
+# ── 前端 ──────────────────────────────────────────────────────────
+echo "▶ 启动前端 dev (port 3001) ..."
+cd "$REPO_ROOT/frontend"
+# NEXT_PUBLIC_API_BASE 在运行时由 authClient.ts 读取（dev server 模式支持运行时注入）
+NEXT_PUBLIC_API_BASE="http://localhost:8001" npm run dev -- --port 3001 &
+FRONTEND_PID=$!
+echo "  前端 PID=$FRONTEND_PID  http://localhost:3001"
+
+# ── 等待 & 清理 ───────────────────────────────────────────────────
+echo ""
+echo "dev 环境已启动。按 Ctrl-C 停止所有进程。"
+echo "  后端 API : http://localhost:8001"
+echo "  前端页面 : http://localhost:3001"
+trap "echo '正在停止...'; kill $BACKEND_PID $FRONTEND_PID 2>/dev/null; echo '已停止'" INT TERM
+wait
