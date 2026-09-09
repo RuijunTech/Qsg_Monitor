@@ -1,0 +1,60 @@
+"""实时 JSON 流源：连 51567，逐行消费，只取 tick。
+
+order 行有两个 type 键，必须先正则取第一个判类别（见 LOCAL_JSON_FEED.md）。
+"""
+
+import asyncio
+import json
+import logging
+import re
+from typing import AsyncIterator
+
+from .models import QuoteTick
+from .source import QuoteSource
+
+logger = logging.getLogger(__name__)
+
+CATEGORY_PATTERN = re.compile(r'^\{"type":"(tick|order|index)"')
+
+
+def parse_tick_line(line: str) -> QuoteTick | None:
+    """解析一行 JSON 行情，仅返回 tick；非 tick/非法返回 None。"""
+    match = CATEGORY_PATTERN.match(line)
+    if match is None or match.group(1) != "tick":
+        return None
+    try:
+        data = json.loads(line)
+        return QuoteTick(
+            code=data["code"],
+            time=data["time"],
+            price=float(data["price"]),
+            pre_close=float(data["preClose"]),
+            open=float(data["open"]),
+            high=float(data["high"]),
+            low=float(data["low"]),
+            upper_limit=float(data["upLimit"]),
+            lower_limit=float(data["downLimit"]),
+            recv_idx=int(data["recvIdx"]),
+        )
+    except (json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
+        logger.debug("跳过无法解析的 tick 行: %s: %.120r", exc, line)
+        return None
+
+
+class LiveJsonQuoteSource(QuoteSource):
+    def __init__(self, host: str = "127.0.0.1", port: int = 51567):
+        self._host = host
+        self._port = port
+
+    async def stream(self) -> AsyncIterator[QuoteTick]:
+        reader, writer = await asyncio.open_connection(self._host, self._port)
+        try:
+            while True:
+                raw = await reader.readline()
+                if not raw:
+                    break
+                tick = parse_tick_line(raw.decode("utf-8", "replace").rstrip("\n"))
+                if tick is not None:
+                    yield tick
+        finally:
+            writer.close()
