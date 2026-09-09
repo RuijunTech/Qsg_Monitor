@@ -7,10 +7,12 @@ from .ai_generation.service import ArtifactGenerationService, InMemoryActivation
 from .ai_generation.store import InMemoryArtifactStore
 from .ai_generation.validation import ExpressionValidator
 from .ingress.bus import RecordBus
+from .quote.conditions import QuoteConditionEngine
 from .subscriptions.store import InMemorySubscriptionStore
 
 bus = RecordBus()
 store = InMemorySubscriptionStore()
+quote_engine = QuoteConditionEngine()
 
 # M7 AI 生成
 artifact_store = InMemoryArtifactStore()

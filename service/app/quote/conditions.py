@@ -14,6 +14,10 @@ class QuoteConditionEngine:
         self._prev_limit_up = prev_limit_up or {}
         self._reported: dict[str, set[AlertKind]] = {}
 
+    def set_prev_limit_up(self, mapping: dict[str, int]) -> None:
+        """Update the previous-day limit-up mapping (public setter for startup wiring)."""
+        self._prev_limit_up = mapping
+
     def reset(self) -> None:
         self._reported = {}
 
