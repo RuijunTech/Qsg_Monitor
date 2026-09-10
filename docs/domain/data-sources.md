@@ -125,3 +125,30 @@
 | `pct_change` | tick | `(price - pre_close) / pre_close` | 实时涨幅 |
 | `seal_ratio` | tick + Tushare 日频 | `bid_v1 / float_shares` | 封单量占流通盘比例（待实现）|
 | `ts_code` | tick `code` | `to_ts_code(code)` | 代码格式转换 |
+
+---
+
+## 新闻事件数据源（event-stocks-3d）
+
+> 完整字段定义见 [event-news.md](./event-news.md)。
+
+| 项目 | 说明 |
+|---|---|
+| 本地路径 | `/home/huajun/ai_projects/event-stocks-3d/` |
+| NAS 备份 | `/nas/event-stocks-cj/` |
+| 主要文件 | `02_event_stocks_recent_3d.csv`（最近 3 天，每小时更新）|
+| 更新方式 | `cd /home/huajun/ai_projects/event-stocks-3d && git pull` |
+| 更新检查 | 读 `水位.json` 的 `exported_at` 字段 |
+
+**关键字段快查**：
+
+| 字段 | 含义 | 过滤建议 |
+|---|---|---|
+| `code` | 股票代码（ts_code 格式，如 `300604.SZ`）| 与 tick 代码转换：`to_ts_code()` |
+| `main_id` | 事件唯一 ID | 同一事件多行共享 |
+| `topic_name` | 事件标题 | 展示给用户 |
+| `heat` | 热度 3–10 | `>= 7` 为重要事件 |
+| `if_chance` | 机会标记 0/1 | `1` = 有交易机会 |
+| `star_score` | 关联星级 0.5–5.0 | `>= 4` = 核心直接关联 |
+| `direct_core` | Y/N | `Y` 等价于 `star_score >= 4` |
+| `reason` | 关联逻辑说明 | 直接展示给用户 |
