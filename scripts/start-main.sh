@@ -5,6 +5,7 @@
 # ─────────────────────────────────────────────────────────────────
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LOG_DIR="/nas/qsg_monitor/logs"
 
 # ── 后端 ──────────────────────────────────────────────────────────
 echo "▶ 启动后端 main (port 8000) ..."
@@ -18,7 +19,8 @@ else
     UVICORN="uvicorn"
 fi
 
-$UVICORN app.main:app --host 0.0.0.0 --port "${PORT:-8000}" &
+$UVICORN app.main:app --host 0.0.0.0 --port "${PORT:-8000}" \
+    >> "$LOG_DIR/backend-main.log" 2>&1 &
 BACKEND_PID=$!
 echo "  后端 PID=$BACKEND_PID  http://localhost:${PORT:-8000}"
 
@@ -27,7 +29,7 @@ echo "▶ 构建并启动前端 main (port 3000) ..."
 cd "$REPO_ROOT/frontend"
 # NEXT_PUBLIC_API_BASE 必须在 build 时注入
 NEXT_PUBLIC_API_BASE="http://localhost:8000" npm run build
-PORT=3000 npm start &
+PORT=3000 npm start >> "$LOG_DIR/frontend-main.log" 2>&1 &
 FRONTEND_PID=$!
 echo "  前端 PID=$FRONTEND_PID  http://localhost:3000"
 
