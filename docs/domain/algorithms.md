@@ -86,65 +86,170 @@ PCT_CHANGE_THRESHOLD = 0.08  # 8%
 
 ## 状态判定（触板 / 封板 / 炸板 / 首板 / 连板）
 
+### 竞价快照判断（L1 / L2）
+
+tick 流按交易所时间顺序推送，任意股票的 tick 时间戳即全局时钟基准。
+竞价期间各股 tick 随机更新，不保证整点有数据，因此用"全局时钟越过阈值时刻的最新快照"判断。
+
 ```python
-# ── 触板 ──────────────────────────────────────────────
-def is_touch(price, upper_limit) -> bool:
-    return price >= upper_limit
+# 每只股票维护各自最新竞价快照（9:15–9:25 期间持续更新）
+auction_snapshot: dict[str, dict] = {}  # code -> {bid_p1, bid_v1, ul, time}
+global_clock = ""          # 由任意股票的 tick 时间戳推进
+L1_taken = L2_taken = False
+l1_result: dict[str, dict] = {}
+l2_result: dict[str, dict] = {}
 
-# ── 封板 ──────────────────────────────────────────────
-def is_sealed(price, upper_limit, bid_v1) -> bool:
-    return price >= upper_limit and bid_v1 > 0
+def process_auction_tick(code, t, bid_p1, bid_v1, ul, pre_close):
+    global global_clock, L1_taken, L2_taken
+    if ul > 0:
+        auction_snapshot[code] = dict(
+            bid_p1=bid_p1, bid_v1=bid_v1, ul=ul,
+            pre_close=pre_close, time=t,
+        )
+    if t > global_clock:
+        global_clock = t
 
-# ── 开盘封板 ───────────────────────────────────────────
+    # L1：全局时钟第一次越过 09:20:00，对所有当前快照拍照
+    if not L1_taken and global_clock >= "09:20:00":
+        L1_taken = True
+        l1_result.update({
+            c: s for c, s in auction_snapshot.items() if s["bid_p1"] >= s["ul"]
+        })
+
+    # L2：全局时钟第一次越过 09:25:00，对所有当前快照拍照
+    if not L2_taken and global_clock >= "09:25:00":
+        L2_taken = True
+        l2_result.update({
+            c: s for c, s in auction_snapshot.items() if s["bid_p1"] >= s["ul"]
+        })
+```
+
+### 触板（L4，仅限 9:30 后）
+
+使用 `high`（当日最高成交价）而非 `price`：
+- `high` 是交易所官方字段，可随时核对，可靠性更高
+- 集合竞价无撮合无成交，不污染 `high`（已验证）
+- 一旦 `high >= upper_limit` 对当日永久为真，无需跟踪历史 tick
+
+```python
+def is_touched_today(high: float, upper_limit: float, tick_time: str) -> bool:
+    """触板判断：仅限连续竞价（9:30 后）。"""
+    return tick_time >= "09:30:00" and high >= upper_limit
+```
+
+### 封板状态机（9:30 后，仅限曾触板的股票）
+
+**四种状态**：
+
+| 状态 | 含义 | 实时标签 |
+|---|---|---|
+| `NORMAL` | 未触板，不记录 | — |
+| `FIRST_SEAL` | 首次封板且未炸板 | 首封 |
+| `ZHABAN` | 曾封板后封单消失或成交价跌离涨停价 | 炸板×N |
+| `RE_SEAL` | 炸板后再次封板 | 回封（炸N次）|
+
+**封板金额**（跨价格股票可比）：`bid_p1 × bid_v1`（元）
+
+```python
+from enum import Enum, auto
+
+class SealState(Enum):
+    NORMAL     = auto()
+    FIRST_SEAL = auto()
+    ZHABAN     = auto()
+    RE_SEAL    = auto()
+
+class StockSealTracker:
+    """单只股票封板状态跟踪器，9:30 后每 tick 调用一次 update()。"""
+
+    def __init__(self):
+        self.state             = SealState.NORMAL
+        self.zhaban_count      = 0
+        self.touched           = False   # high >= ul（永久标志）
+        self.first_seal_time   = ""
+        self.last_seal_time    = ""
+        self.last_zhaban_time  = ""
+        self._was_sealed       = False
+
+    def update(self, tick_time: str, high: float,
+               price: float, ul: float, bid_p1: float, bid_v1: int) -> None:
+        if tick_time < "09:30:00":
+            return
+        # 触板检测（永久标志）
+        if high >= ul:
+            self.touched = True
+        # 封板判断：成交价 >= 涨停价 且 买一挂单量 > 0
+        sealed_now = price >= ul and bid_v1 > 0
+        if sealed_now and not self._was_sealed:
+            # 封板事件
+            if self.state == SealState.NORMAL:
+                self.state = SealState.FIRST_SEAL
+                self.first_seal_time = tick_time
+            elif self.state == SealState.ZHABAN:
+                self.state = SealState.RE_SEAL
+            self.last_seal_time = tick_time
+        elif not sealed_now and self._was_sealed:
+            # 炸板事件：上一 tick 封板，现在不封板
+            if self.state in (SealState.FIRST_SEAL, SealState.RE_SEAL):
+                self.state = SealState.ZHABAN
+                self.zhaban_count += 1
+                self.last_zhaban_time = tick_time
+        self._was_sealed = sealed_now
+
+    @property
+    def label(self) -> str:
+        """实时标签，随时可读。"""
+        if self.state == SealState.FIRST_SEAL:
+            return "首封"
+        if self.state == SealState.ZHABAN:
+            return f"炸板×{self.zhaban_count}"
+        if self.state == SealState.RE_SEAL:
+            return f"回封（炸{self.zhaban_count}次）"
+        return "未封板"
+
+    def seal_amount(self, bid_p1: float, bid_v1: int) -> float:
+        """封单金额（元）= 买一价 × 买一量（股），跨价格股票可比。"""
+        return bid_p1 * bid_v1
+
+    def summary(self) -> dict:
+        """盘后摘要（状态不再变化后调用）。"""
+        return dict(
+            touched=self.touched,
+            final_state=self.state.name,
+            label=self.label,
+            zhaban_count=self.zhaban_count,
+            first_seal_time=self.first_seal_time,
+            last_seal_time=self.last_seal_time,
+            last_zhaban_time=self.last_zhaban_time,
+        )
+```
+
+### 开盘封板（L3）
+
+```python
 def is_open_sealed(tick) -> bool:
-    """使用 tick 的 open 字段，不依赖系统时间。"""
+    """09:30:xx 首 tick 的 open >= upper_limit。不依赖系统时间。"""
     return tick.open >= tick.upper_limit
+```
 
-# ── 炸板（状态机）──────────────────────────────────────
-was_sealed: dict[str, bool] = {}  # code -> 上一 tick 是否封板
+### 封板（实时点查）
 
-def detect_zhaban(code, price, upper_limit, bid_v1) -> bool:
-    sealed_now = price >= upper_limit and bid_v1 > 0
-    zhaban = was_sealed.get(code, False) and not sealed_now
-    was_sealed[code] = sealed_now
-    return zhaban
+```python
+def is_sealed(price: float, upper_limit: float, bid_v1: int) -> bool:
+    return price >= upper_limit and bid_v1 > 0
+```
 
-# ── 盘中涨停（实时）────────────────────────────────────
-def is_intraday_limit(price, upper_limit) -> bool:
-    return price >= upper_limit
+### 首板 / 连板（不变）
 
-# ── 收盘涨停（收盘后，Tushare 确认）────────────────────
-# Tushare limit_list_d: limit = 'U'
-# 等价条件: close == upper_limit
-
-# ── 首板（盘中识别，暂时性）────────────────────────────
+```python
+# 盘中识别（暂时性）
 def is_first_board_intraday(code: str, price: float, upper_limit: float,
                             prev_limit_up: set[str]) -> bool:
-    """
-    prev_limit_up: 昨日收盘涨停的 ts_code 集合（来自 Tushare limit_list_d T-1）
-    注意：用 to_ts_code(code) 转换为 ts_code 再查询。
-    """
     from .codes import to_ts_code
     return price >= upper_limit and to_ts_code(code) not in prev_limit_up
 
-# ── 首板（收盘确认，权威）──────────────────────────────
-# Tushare limit_list_d: limit_times == 1 AND limit == 'U'
-
-# ── 连板天数（直接读 Tushare，无需自行计数）────────────
-# Tushare limit_list_d: limit_times 字段
-# 1=首板, 2=一进二, 3=二进三, N=N-1进N
-
-# ── 盘中板数预判 ────────────────────────────────────────
-def board_stage_intraday(code: str, price: float, upper_limit: float,
-                         prev_limit_times: dict[str, int]) -> int | None:
-    """
-    prev_limit_times: 昨日 ts_code -> limit_times 映射
-    返回：今日预期板数（昨日板数+1）；若未触板返回 None
-    """
-    from .codes import to_ts_code
-    if price < upper_limit:
-        return None
-    return prev_limit_times.get(to_ts_code(code), 0) + 1
+# 收盘确认：Tushare limit_list_d limit_times==1 AND limit=='U'
+# 连板天数：Tushare limit_list_d limit_times 字段（1=首板，2=一进二，…）
 ```
 
 **数据验证（实际数据）**：
