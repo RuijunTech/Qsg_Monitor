@@ -5,61 +5,68 @@
 
 ---
 
-## 状态判定
+## 时段判断
 
-### 触板判定
-
-```
-触板 = price >= upper_limit
-```
-
-### 封板判定
-
-```
-封板 = price >= upper_limit AND bid_v1 > 0
-```
-
-### 开盘封板判定
-
-```
-开盘封板 = open >= upper_limit
-```
-
-判断时机：9:30 开盘后第一条 tick（或直接用 tick 的 `open` 字段）。
-
-### 炸板判定
+**必须使用 tick 的 `time` 字段，禁止使用本地系统时间。**
 
 ```python
-# 状态机：需要跟踪历史状态
-# 条件：之前处于封板状态，现在 price < upper_limit
-炸板 = (上一 tick 为封板) AND (当前 price < upper_limit)
-```
+def get_session(tick_time: str) -> str:
+    """根据 tick 时间戳判断所处交易时段。
+    tick_time 格式：'HH:MM:SS.mmm'
+    """
+    t = tick_time[:8]  # 取 HH:MM:SS
+    if   '09:15:00' <= t < '09:20:00': return 'auction_early'    # 集合竞价（可撤单）
+    elif '09:20:00' <= t < '09:25:00': return 'auction_lock'     # 集合竞价（不可撤单）
+    elif '09:25:00' <= t < '09:30:00': return 'auction_gap'      # 竞价结束等待开盘
+    elif '09:30:00' <= t < '11:30:00': return 'continuous_am'    # 早盘连续竞价
+    elif '11:30:00' <= t < '13:00:00': return 'break'            # 午间休市
+    elif '13:00:00' <= t < '14:57:00': return 'continuous_pm'    # 午后连续竞价
+    elif '14:57:00' <= t <= '15:00:00': return 'auction_close'   # 收盘集合竞价
+    else: return 'unknown'
 
-### 首板判定
+# 连续竞价时段（有成交）
+def is_continuous(tick_time: str) -> bool:
+    return get_session(tick_time) in ('continuous_am', 'continuous_pm')
 
-```python
-# 依赖昨日数据
-首板 = (昨日 limit_times 不存在 或 昨日 limit != 'U') AND (今日 price >= upper_limit)
-
-# 或直接用 Tushare limit_list_d
-首板 = limit_times == 1 AND limit == 'U'
-```
-
-### 连板判定
-
-```python
-# 依赖 Tushare 昨日数据
-连板 = (昨日 limit == 'U') AND (今日 price >= upper_limit)
-
-# 连板天数直接取 Tushare
-连板天数 = limit_times  # 当 limit == 'U' 时
+# 集合竞价时段（无成交）
+def is_auction(tick_time: str) -> bool:
+    return get_session(tick_time).startswith('auction')
 ```
 
 ---
 
-## 涨幅计算
+## 涨跌停价格缓存
 
-### 实时涨幅
+**原则：从 tick 读取，当日首次出现时缓存，当日复用。**
+
+```python
+# 每只股票的当日涨跌停价缓存
+limit_cache: dict[str, tuple[float, float]] = {}  # code -> (upper_limit, lower_limit)
+
+def get_limit_prices(tick) -> tuple[float, float]:
+    """获取涨跌停价，优先从缓存读取，首次从 tick 写入缓存。"""
+    code = tick.code
+    if code not in limit_cache and tick.upper_limit > 0:
+        limit_cache[code] = (tick.upper_limit, tick.lower_limit)
+    return limit_cache.get(code, (0.0, 0.0))
+
+# 每日开盘前清空缓存
+def reset_daily_cache():
+    limit_cache.clear()
+```
+
+**禁止**：
+```python
+# ❌ 错误：自行推算涨停价
+upper_limit = round(pre_close * 1.1, 2)  # 有进位误差，有除权问题
+
+# ✅ 正确：从 tick 读取
+upper_limit = tick.upper_limit
+```
+
+---
+
+
 
 ```
 pct_change = (price - pre_close) / pre_close
@@ -73,6 +80,82 @@ pct_change = (price - pre_close) / pre_close
 PCT_CHANGE_THRESHOLD = 0.08  # 8%
 
 涨幅超8% = pre_close > 0 AND pct_change > PCT_CHANGE_THRESHOLD
+```
+
+---
+
+## 状态判定（触板 / 封板 / 炸板 / 首板 / 连板）
+
+```python
+# ── 触板 ──────────────────────────────────────────────
+def is_touch(price, upper_limit) -> bool:
+    return price >= upper_limit
+
+# ── 封板 ──────────────────────────────────────────────
+def is_sealed(price, upper_limit, bid_v1) -> bool:
+    return price >= upper_limit and bid_v1 > 0
+
+# ── 开盘封板 ───────────────────────────────────────────
+def is_open_sealed(tick) -> bool:
+    """使用 tick 的 open 字段，不依赖系统时间。"""
+    return tick.open >= tick.upper_limit
+
+# ── 炸板（状态机）──────────────────────────────────────
+was_sealed: dict[str, bool] = {}  # code -> 上一 tick 是否封板
+
+def detect_zhaban(code, price, upper_limit, bid_v1) -> bool:
+    sealed_now = price >= upper_limit and bid_v1 > 0
+    zhaban = was_sealed.get(code, False) and not sealed_now
+    was_sealed[code] = sealed_now
+    return zhaban
+
+# ── 盘中涨停（实时）────────────────────────────────────
+def is_intraday_limit(price, upper_limit) -> bool:
+    return price >= upper_limit
+
+# ── 收盘涨停（收盘后，Tushare 确认）────────────────────
+# Tushare limit_list_d: limit = 'U'
+# 等价条件: close == upper_limit
+
+# ── 首板（盘中识别，暂时性）────────────────────────────
+def is_first_board_intraday(code: str, price: float, upper_limit: float,
+                            prev_limit_up: set[str]) -> bool:
+    """
+    prev_limit_up: 昨日收盘涨停的 ts_code 集合（来自 Tushare limit_list_d T-1）
+    注意：用 to_ts_code(code) 转换为 ts_code 再查询。
+    """
+    from .codes import to_ts_code
+    return price >= upper_limit and to_ts_code(code) not in prev_limit_up
+
+# ── 首板（收盘确认，权威）──────────────────────────────
+# Tushare limit_list_d: limit_times == 1 AND limit == 'U'
+
+# ── 连板天数（直接读 Tushare，无需自行计数）────────────
+# Tushare limit_list_d: limit_times 字段
+# 1=首板, 2=一进二, 3=二进三, N=N-1进N
+
+# ── 盘中板数预判 ────────────────────────────────────────
+def board_stage_intraday(code: str, price: float, upper_limit: float,
+                         prev_limit_times: dict[str, int]) -> int | None:
+    """
+    prev_limit_times: 昨日 ts_code -> limit_times 映射
+    返回：今日预期板数（昨日板数+1）；若未触板返回 None
+    """
+    from .codes import to_ts_code
+    if price < upper_limit:
+        return None
+    return prev_limit_times.get(to_ts_code(code), 0) + 1
+```
+
+**数据验证（实际数据）**：
+```
+000523.SZ（红棉股份）：
+  20260907: limit='Z'（炸板）→ limit_times 为 None
+  20260908: limit_times=1（首板）→ 20260907 未涨停 ✓
+  20260909: limit_times=2（一进二）→ 20260908 首板 ✓
+
+000019.SZ（深粮控股）：
+  20260909: limit_times=1（首板）→ 前日未涨停 ✓
 ```
 
 ---
