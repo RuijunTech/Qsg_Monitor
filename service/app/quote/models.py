@@ -24,9 +24,9 @@ class QuoteTick(BaseModel):
     recv_idx: int
     # 买卖一档
     bid_p1: float = 0.0   # 委买价一档
-    bid_v1: int   = 0     # 委买量一档（手）
+    bid_v1: int   = 0     # 委买量一档（股，非手）
     ask_p1: float = 0.0   # 委卖价一档
-    ask_v1: int   = 0     # 委卖量一档（手）
+    ask_v1: int   = 0     # 委卖量一档（股，非手）
 
 
 class QuoteAlert(BaseModel):

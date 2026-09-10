@@ -179,16 +179,17 @@ class MarketClassifier:
 
         def fmt_list(title: str, d: dict[str, dict], extra_key: str = "") -> None:
             lines.append(f"\n【{title}】{len(d)} 只")
-            lines.append(f"  {'代码':<8} {'名称':<10} {'现价':>7} {'涨幅':>7} {'触板时间':>12} {'昨板数':>6} {extra_key}")
+            lines.append(f"  {'代码':<8} {'名称':<10} {'现价':>7} {'涨幅':>7} {'触板时间':>12} {'昨连板':>6} {extra_key}")
             lines.append("  " + "-"*65)
             for code, e in sorted(d.items(), key=lambda x: x[1].get('time',''), reverse=True):
                 ft = self.first_touch_time.get(code, e['time'])
                 prev_lt = e.get("prev_limit_times") or "-"
                 extra = ""
-                if extra_key == "今日板数":
-                    extra = str(e.get("board_today", "-"))
-                elif extra_key == "封单(手)":
-                    extra = str(e.get("bid_v1", "-"))
+                if extra_key == "今第N板":
+                    extra = f"第{e.get('board_today', '-')}板"
+                elif extra_key == "封单(股)":
+                    v = e.get("bid_v1", 0)
+                    extra = f"{v:,}" if v else "-"
                 elif extra_key == "炸板时间":
                     extra = e.get("zhaban_time", "-")
                 lines.append(
@@ -196,13 +197,13 @@ class MarketClassifier:
                     f"  {ft:>12}  {str(prev_lt):>6}  {extra}"
                 )
 
-        fmt_list("盘中涨停（触板，含可能炸板）", self.touching, "封单(手)")
-        fmt_list("封板中（有封单维持）",          self.sealed,   "封单(手)")
+        fmt_list("盘中涨停（触板，含可能炸板）", self.touching, "封单(股)")
+        fmt_list("封板中（有封单维持）",          self.sealed,   "封单(股)")
         fmt_list("炸板（曾封板已打开）",          self.zhaban,   "炸板时间")
-        fmt_list("首板（昨日未涨停）",            self.first_board, "封单(手)")
-        fmt_list("连板（含一进二/二进三等）",     self.consecutive, "今日板数")
-        fmt_list("一进二（昨1板→今2板）",         self.yi_er,    "今日板数")
-        fmt_list("二进三（昨2板→今3板）",         self.er_san,   "今日板数")
+        fmt_list("首板（昨日未涨停）",            self.first_board, "封单(股)")
+        fmt_list("连板（含一进二/二进三等）",     self.consecutive, "今第N板")
+        fmt_list("一进二（昨1板→今2板）",         self.yi_er,    "今第N板")
+        fmt_list("二进三（昨2板→今3板）",         self.er_san,   "今第N板")
 
         return "\n".join(lines)
 

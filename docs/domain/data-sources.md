@@ -38,7 +38,9 @@
 | 累计成交额 | `amount` | `acc_turover` | int | 元 | 当日累计 |
 | 成交笔数 | `matchItems` | `match_item` | int | 笔 | |
 | **买一价** | `bid_p1`（JSON 解析后） | `bid_p1` | float | 元 | |
-| **买一量（封单量）** | `bid_v1`（JSON 解析后） | `bid_v1` | int | 手 | 封板力度的核心字段 |
+| **买一量（封单量）** | `bid_v1`（JSON 解析后） | `bid_v1` | int | **股**（非手） | 封板力度的核心字段；`quote_types.h` `BidVolume` 原始单位为股 |
+| **卖一价** | `ask_p1`（JSON 解析后） | `ask_p1` | float | 元 | |
+| **卖一量** | `ask_v1`（JSON 解析后） | `ask_v1` | int | **股**（非手） | |
 | 接收序号 | `recvIdx` | `recv_idx` | int | — | 当日递增，用于增量消费 |
 | 发送序号 | `sendIdx` | `send_idx` | int | — | 全局递增，用于跨类别排序 |
 
