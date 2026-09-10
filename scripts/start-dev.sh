@@ -29,7 +29,7 @@ echo "  后端 PID=$BACKEND_PID  http://localhost:${PORT:-8001}"
 echo "▶ 启动前端 dev (port 3001) ..."
 cd "$REPO_ROOT/frontend"
 # NEXT_PUBLIC_API_BASE 在运行时由 authClient.ts 读取（dev server 模式支持运行时注入）
-NEXT_PUBLIC_API_BASE="http://localhost:8001" npm run dev -- --port 3001 \
+NEXT_PUBLIC_API_BASE="http://39.101.1.234:8001" npm run dev -- --port 3001 \
     >> "$LOG_DIR/frontend-dev.log" 2>&1 &
 FRONTEND_PID=$!
 echo "  前端 PID=$FRONTEND_PID  http://localhost:3001"
