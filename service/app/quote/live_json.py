@@ -42,19 +42,37 @@ def parse_tick_line(line: str) -> QuoteTick | None:
 
 
 class LiveJsonQuoteSource(QuoteSource):
-    def __init__(self, host: str = "127.0.0.1", port: int = 51567):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 51567,
+        retry_delay: float = 5.0,
+    ):
         self._host = host
         self._port = port
+        self._retry_delay = retry_delay
 
-    async def stream(self) -> AsyncIterator[QuoteTick]:
-        reader, writer = await asyncio.open_connection(self._host, self._port)
-        try:
-            while True:
-                raw = await reader.readline()
-                if not raw:
-                    break
-                tick = parse_tick_line(raw.decode("utf-8", "replace").rstrip("\n"))
-                if tick is not None:
-                    yield tick
-        finally:
-            writer.close()
+    async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
+        """持续连接 51567，自动断线重连；只 yield tick 快照。"""
+        while True:
+            try:
+                reader, writer = await asyncio.open_connection(self._host, self._port)
+                logger.info("live_json: 已连接 %s:%s", self._host, self._port)
+                try:
+                    while True:
+                        raw = await reader.readline()
+                        if not raw:
+                            logger.warning("live_json: 连接关闭，%.1fs 后重连", self._retry_delay)
+                            break
+                        tick = parse_tick_line(raw.decode("utf-8", "replace").rstrip("\n"))
+                        if tick is not None:
+                            yield tick
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:  # noqa: BLE001
+                        pass
+            except OSError as exc:
+                logger.warning("live_json: 连接失败(%s)，%.1fs 后重试", exc, self._retry_delay)
+            await asyncio.sleep(self._retry_delay)
