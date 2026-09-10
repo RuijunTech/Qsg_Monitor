@@ -9,6 +9,7 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from . import state
 from .ai_generation.routes import router as ai_router
@@ -78,6 +79,19 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(title="Qsg_Monitor", version="0.1.0", lifespan=lifespan)
 
+    # CORS：允许前端（dev :3001 / main :3000）跨域访问后端
+    # 生产环境应收紧为具体域名/IP，开发期放行所有来源
+    allowed_origins = os.getenv(
+        "CORS_ORIGINS",
+        "http://39.101.1.234:3001,http://39.101.1.234:3000,http://localhost:3001,http://localhost:3000",
+    ).split(",")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.include_router(auth_router)
     app.include_router(subs_router)
     app.include_router(sse_router)
