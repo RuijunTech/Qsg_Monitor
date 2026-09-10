@@ -213,3 +213,86 @@ def get_stocks_for_event(main_id: str, df: pd.DataFrame) -> pd.DataFrame:
 - ❌ 假设 `star_score >= 4` 就一定有交易价值——还需结合 `heat`（热度）和当日行情确认
 - ❌ 把 `code` 字段直接与 tick 的 6 位代码比较——需通过 `to_ts_code()` 转换或 `ts_to_code()` 反转
 - ❌ 不检查 `水位.json` 直接使用 CSV——CSV 可能未更新，应先确认 `exported_at` 是否为最新
+
+---
+
+## 九、重复新闻处理策略
+
+### 两种重复情况
+
+**情况 A：同一事件多版本（`main_id` 不同，`topic_name` 高度相似）**
+
+同一新闻在不同日期被数据源重新分析，产生新的 `main_id`，关联股票和评分可能变化。  
+这是数据源的更新机制，**不是转载**，是同一事件的多次独立分析。
+
+**情况 B：文字相近但内容有差异（相似但独立）**
+
+如"财政部向五家险企注资700亿"vs"财政部向大行险企注资约3600亿"——金额/主体不同，视为独立事件。
+
+### 处理规则（已在 SQLite 导入脚本中实现）
+
+| 相似度范围 | 处理方式 |
+|---|---|
+| ≥ 0.80 | **聚合**：合并为一组，主版本取最早 `calendar_day`（同日取最小 `main_id`） |
+| 0.65–0.80 | **打标签**：独立保留，`similar_group_id` 记录疑似相关组 |
+| < 0.65 | **独立**：不处理 |
+
+**为什么最早版本是主版本**：最早发布的新闻最接近市场第一反应，交易窗口在当天，后续版本多为更新分析或转载，交易价值已降低。
+
+### SQLite 去重字段说明
+
+| 字段 | 含义 | 示例 |
+|---|---|---|
+| `primary_main_id` | 所属聚类的主版本 `main_id`；自身为主版本时 = `main_id` | 31309 → 31287 |
+| `is_followup` | 1 = 次版本中主版本没有的股票（新增关联）；0 = 其他 | 次版本独有股票标 1 |
+| `similar_group_id` | 疑似相关组 ID（格式 `min_id-max_id`）；NULL = 无相似 | `31287-31374` |
+
+### 推荐查询方式
+
+```python
+import sqlite3
+con = sqlite3.connect("/nas/event-stocks-cj/events.db")
+
+# 1. 只取主版本（去除次版本重复）
+df = pd.read_sql(
+    "SELECT * FROM event_stocks WHERE main_id = primary_main_id",
+    con
+)
+
+# 2. 给定股票，查最近3天所有关联事件（含次版本新增）
+def get_events(code: str):
+    return pd.read_sql(
+        """SELECT * FROM event_stocks
+           WHERE code = ?
+           ORDER BY if_chance DESC, star_score DESC, heat DESC""",
+        con, params=(code,)
+    )
+
+# 3. 今日机会事件（主版本，高关联度）
+def get_opportunities(calendar_day: str):
+    return pd.read_sql(
+        """SELECT * FROM event_stocks
+           WHERE calendar_day = ?
+             AND main_id = primary_main_id
+             AND if_chance = 1
+             AND star_score >= 3.0
+           ORDER BY heat DESC, star_score DESC""",
+        con, params=(calendar_day,)
+    )
+```
+
+---
+
+## 十、每日运维命令
+
+```bash
+# 检查是否有更新（不导入）
+cd /home/huajun/ai_projects/Qsg_Monitor/service
+.venv/bin/python ../tools/import_event_stocks.py --check
+
+# 拉取并导入（日常操作）
+.venv/bin/python ../tools/import_event_stocks.py
+
+# 跳过 git pull，只导入本地最新 CSV
+.venv/bin/python ../tools/import_event_stocks.py --no-pull
+```
