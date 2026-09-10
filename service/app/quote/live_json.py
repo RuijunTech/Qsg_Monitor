@@ -35,6 +35,12 @@ def parse_tick_line(line: str) -> QuoteTick | None:
             upper_limit=float(data["upLimit"]),
             lower_limit=float(data["downLimit"]),
             recv_idx=int(data["recvIdx"]),
+            # 买卖一档 —— JSON 字段名待明日开盘用实际 tick 验证
+            # 候选字段名：bidP1/bidV1/askP1/askV1 或 bid_p1/bid_v1/ask_p1/ask_v1
+            bid_p1=float(data.get("bidP1") or data.get("bid_p1") or 0),
+            bid_v1=int(float(data.get("bidV1") or data.get("bid_v1") or 0)),
+            ask_p1=float(data.get("askP1") or data.get("ask_p1") or 0),
+            ask_v1=int(float(data.get("askV1") or data.get("ask_v1") or 0)),
         )
     except (json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
         logger.debug("跳过无法解析的 tick 行: %s: %.120r", exc, line)

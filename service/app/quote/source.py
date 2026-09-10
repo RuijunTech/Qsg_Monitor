@@ -7,7 +7,7 @@ from .models import QuoteTick
 
 
 def parse_tick_row(row: dict[str, str]) -> QuoteTick | None:
-    """把 quote_export tick CSV 的一行（dict）转成 QuoteTick，只取所需列。
+    """把 quote_export tick CSV 的一行（dict）转成 QuoteTick。
 
     quote_export 每 50000 行重复插入一次列头；遇到列头行（price=='price'）返回 None。
     """
@@ -24,6 +24,10 @@ def parse_tick_row(row: dict[str, str]) -> QuoteTick | None:
         upper_limit=float(row["upper_limit"]),
         lower_limit=float(row["lower_limit"]),
         recv_idx=int(row["recv_idx"]),
+        bid_p1=float(row.get("bid_p1") or 0),
+        bid_v1=int(float(row.get("bid_v1") or 0)),
+        ask_p1=float(row.get("ask_p1") or 0),
+        ask_v1=int(float(row.get("ask_v1") or 0)),
     )
 
 
