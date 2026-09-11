@@ -21,9 +21,55 @@ from .quote.live_json import LiveJsonQuoteSource
 from .quote.prev_limit import load_prev_limit_up
 from .quote.runner import QuoteRunner
 from .sse.endpoint import router as sse_router
+from .sector.router import router as sector_router
+from .sector import state as sector_state
 from .subscriptions.routes import router as subs_router
 
 logger = logging.getLogger(__name__)
+
+
+def build_sector_engine():
+    """
+    盘前初始化 SectorEngine。
+    所需：TUSHARE_TOKEN 或 ~/.tushare_token
+    可选：SECTOR_TODAY（今日日期 YYYYMMDD）, SECTOR_WINDOW（窗口天数，默认10）
+    失败时返回 None，服务仍可启动，/sector/* 接口返回 503。
+    """
+    try:
+        from .sector.tushare_client import TushareClient, load_token
+        from .sector.topic_window import TopicWindow
+        from .sector.hist_cache import HistCache
+        from .sector.engine import SectorEngine
+
+        token  = load_token()
+        client = TushareClient(token)
+        window_days = int(os.getenv("SECTOR_WINDOW", "10"))
+        today = os.getenv("SECTOR_TODAY", "")
+        if not today:
+            dates_tmp = client.get_trade_dates("20260101", "29991231", n=1)
+            today = dates_tmp[0] if dates_tmp else ""
+        if not today:
+            logger.warning("sector: 无法获取今日日期，跳过 SectorEngine 初始化")
+            return None
+
+        trade_dates = client.get_trade_dates("20260101", today, n=5)
+        limit_date  = trade_dates[1] if len(trade_dates) > 1 else trade_dates[0]
+
+        logger.info("sector: 构建题材窗口（今日=%s，窗口=%d天）...", today, window_days)
+        tw = TopicWindow.build(client, today=today, window_days=window_days)
+        logger.info("sector: 题材窗口完成，总题材=%d 活跃=%d", len(tw.topics), len(tw.active_topics()))
+
+        logger.info("sector: 构建历史缓存（近5日）...")
+        hc = HistCache.build(client, trade_dates=trade_dates, limit_date=limit_date)
+        logger.info("sector: 历史缓存完成，股票数=%d", len(hc.data))
+
+        fmv = {ts: h.float_mv for ts, h in hc.data.items()}
+        client.close()
+        return SectorEngine(topic_window=tw, hist_cache=hc, float_mv_map=fmv)
+
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("sector: 初始化失败（%s），/sector/* 将返回 503", exc)
+        return None
 
 
 def build_quote_runner() -> QuoteRunner:
@@ -67,9 +113,27 @@ def build_quote_runner() -> QuoteRunner:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    source = MockAggregationSource(state.bus)
-    mock_task = asyncio.create_task(source.run())
-    quote_task = asyncio.create_task(build_quote_runner().run())
+    # 题材引擎盘前初始化（同步 Tushare 调用，放到线程池避免阻塞事件循环）
+    sector_state.sector_engine = await asyncio.to_thread(build_sector_engine)
+
+    # tick 流驱动 SectorEngine（包装原有 QuoteRunner）
+    async def quote_and_sector_run(runner) -> None:
+        async for tick in runner._source.stream():
+            try:
+                for alert in runner._engine.evaluate(tick):
+                    runner._bus.publish(alert)
+            except Exception:  # noqa: BLE001
+                pass
+            if sector_state.sector_engine is not None:
+                try:
+                    sector_state.sector_engine.process(tick)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    source     = MockAggregationSource(state.bus)
+    mock_task  = asyncio.create_task(source.run())
+    qrunner    = build_quote_runner()
+    quote_task = asyncio.create_task(quote_and_sector_run(qrunner))
     yield
     mock_task.cancel()
     quote_task.cancel()
@@ -97,6 +161,7 @@ def create_app() -> FastAPI:
     app.include_router(sse_router)
     app.include_router(ai_router)
     app.include_router(datasources_router)
+    app.include_router(sector_router)
 
     @app.get("/")
     def root() -> dict:

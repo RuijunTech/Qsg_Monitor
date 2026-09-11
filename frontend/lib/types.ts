@@ -33,6 +33,27 @@ export interface QuoteAlert {
   time: string;
 }
 
+export interface SectorIndex {
+  ts_code: string;
+  name: string;
+  pct_chg: number;   // 相对昨收涨跌幅%
+  active_n: number;  // 有效成分股数
+  member_n: number;  // 总成分股数
+  active: boolean;
+}
+
+export interface SectorLeader {
+  topic: string;     // 题材 ts_code
+  leader: string;    // 龙头股 ts_code
+  score: number;
+}
+
+export interface SectorUpdate {
+  type: 'sector_update';
+  indices: SectorIndex[];
+  top_leaders: SectorLeader[];
+}
+
 export interface Subscription {
   id: string;
   tenant_id: string;
