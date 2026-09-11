@@ -141,6 +141,8 @@ class RealtimeCache:
     """
 
     def __init__(self, float_mv_map: dict[str, float]) -> None:
+        # float_mv_map is accepted now; amount_today/turnover_today will use it
+        # once QuoteTick exposes acc_turover (deferred — QuoteTick Task follow-up).
         self._float_mv = float_mv_map
         self._cache: dict[str, StockRealtime] = {}
         # Cache first valid upper_limit per stock for the day
@@ -195,6 +197,8 @@ class RealtimeCache:
 
         # Seal state machine (continuous session only)
         if session == "continuous":
+            # Intentionally use raw tick.price (not the bid_p1 fallback in rt.price)
+            # so that auction-time price=0 can never trigger the seal state machine.
             sealed_now = (tick.price >= ul > 0.0) and (bid_v1 > 0)
             _update_seal(rt, sealed_now, tick.time)
             rt.seal_amount = (tick.bid_p1 * bid_v1
