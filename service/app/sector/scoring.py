@@ -170,6 +170,8 @@ def _append_dims(
 ) -> None:
     """从单只股票的 hist/rt 对象提取12维原始值并追加到 dims。"""
     pct_today    = getattr(rt,   "pct_chg_today",   0.0)
+    # TODO: amount_today/turnover_today 依赖 QuoteTick.acc_turover（Task 4 后续）
+    # 当前恒为 0.0，D2/D3 维度实际不参与排名（均 0.5 常数）
     amount_today = getattr(rt,   "amount_today",     0.0)
     turnover     = getattr(rt,   "turnover_today",   0.0)
     seal_amt     = getattr(rt,   "seal_amount",      0.0)
@@ -200,10 +202,17 @@ def _append_dims(
 def _normalize_dims(dims: dict[str, list[float]]) -> dict[str, list[float]]:
     """对12维分别做题材内归一化。
 
-    D6_seal_state 已是 [0,1]，但仍做归一化以统一量纲。
+    D6_seal_state 已是语义化 [0,1]（spec 要求跳过归一化），直接透传，
+    保留"首封=1.0/回封=0.7/..."的绝对语义，不因题材内相对差异被拉伸。
     D12_mv_inv 先取倒数再归一化（倒数在 _append_dims 中已完成）。
     """
-    return {k: _normalize(vals) for k, vals in dims.items()}
+    result: dict[str, list[float]] = {}
+    for k, vals in dims.items():
+        if k == "D6_seal_state":
+            result[k] = vals  # 跳过归一化，保留绝对语义
+        else:
+            result[k] = _normalize(vals)
+    return result
 
 
 def _build_rankings(
