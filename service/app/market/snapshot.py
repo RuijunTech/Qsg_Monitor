@@ -21,7 +21,7 @@ class StockSnapshot:
     """单只股票的最新 tick 快照，随 tick 到达实时更新。"""
     ts_code:       str
     code:          str          # 6 位纯代码
-    time:          str          # 最新 tick 时间 HH:MM:SS.mmm
+    time:          str   = ""   # 最新 tick 时间 HH:MM:SS.mmm
     price:         float = 0.0  # 最新成交价（连续竞价）
     pre_close:     float = 0.0  # 昨收
     open:          float = 0.0  # 今日开盘价
