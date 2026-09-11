@@ -141,6 +141,23 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001
             logger.warning("market: 加载昨日涨跌停失败(%s)", exc)
 
+    # 2b. 加载全市场股票名称
+    try:
+        from .sector.tushare_client import TushareClient, load_token
+        client2 = TushareClient(load_token())
+        name_rows = client2.fetch(
+            "stock_basic",
+            {"list_status": "L"},
+            "ts_code,name,symbol"
+        )
+        client2.close()
+        market_state.stock_names = {
+            r["ts_code"]: r["name"] for r in name_rows if r.get("name")
+        }
+        logger.info("market: 股票名称字典加载完成，%d 条", len(market_state.stock_names))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("market: 加载股票名称失败(%s)", exc)
+
     # 3. tick 流同时驱动 SnapshotCache + SectorEngine
     async def quote_and_sector_run(runner) -> None:
         async for tick in runner._source.stream():
