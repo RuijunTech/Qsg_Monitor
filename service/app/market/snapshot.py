@@ -1,0 +1,129 @@
+"""
+市场快照模块：per-stock tick 快照缓存 + 三类列表接口
+
+TickSnapshotCache：服务端常驻，每条 tick 更新，O(1) 读写。
+所有连接/断开的客户端都能看到相同的最新全貌。
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..quote.models import QuoteTick
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class StockSnapshot:
+    """单只股票的最新 tick 快照，随 tick 到达实时更新。"""
+    ts_code:       str
+    code:          str          # 6 位纯代码
+    time:          str          # 最新 tick 时间 HH:MM:SS.mmm
+    price:         float = 0.0  # 最新成交价（连续竞价）
+    pre_close:     float = 0.0  # 昨收
+    open:          float = 0.0  # 今日开盘价
+    high:          float = 0.0  # 今日最高成交价（不受集合竞价污染）
+    low:           float = 0.0  # 今日最低价
+    upper_limit:   float = 0.0  # 涨停价（来自 tick，缓存首次出现的值）
+    lower_limit:   float = 0.0
+    bid_p1:        float = 0.0  # 买一价
+    bid_v1:        int   = 0    # 买一量（股）
+    ask_p1:        float = 0.0
+    ask_v1:        int   = 0
+    # 衍生字段（每 tick 更新）
+    pct_chg:       float = 0.0  # 实时涨幅 %
+    seal_amount:   float = 0.0  # 封单金额 = bid_p1 × bid_v1（元）
+    is_touched:    bool  = False # 今日曾触板（high >= upper_limit）
+    is_sealed:     bool  = False # 当前封板（price >= ul AND bid_v1 > 0）
+    is_one_word:   bool  = False # 开盘一字板（open >= upper_limit）
+    # 封板状态（来自 SectorEngine realtime cache，可选）
+    seal_state:    str   = ""
+    # tick 计数，用于调试
+    tick_count:    int   = 0
+
+
+class TickSnapshotCache:
+    """
+    服务端常驻的 per-stock tick 快照缓存。
+
+    - 每条 tick 调用 update(tick) 更新
+    - 所有客户端共享同一份数据（服务器端单例）
+    - get_all() 返回当前全部快照，O(1) per stock
+    """
+
+    def __init__(self) -> None:
+        self._cache: dict[str, StockSnapshot] = {}  # ts_code → StockSnapshot
+        self._ul_cache: dict[str, float] = {}        # code → 首次 upper_limit（当日固定）
+        self._open_cache: dict[str, float] = {}      # code → 首次 open（开盘价固定）
+
+    def update(self, tick: "QuoteTick") -> StockSnapshot:
+        from ..quote.codes import to_ts_code
+        ts    = to_ts_code(tick.code)
+        code  = tick.code
+        bv1   = int(float(tick.bid_v1)) & 0xFFFFFFFF
+        av1   = int(float(tick.ask_v1)) & 0xFFFFFFFF
+
+        # 涨停价首次出现后固定（不随 tick 变化）
+        if tick.upper_limit > 0 and code not in self._ul_cache:
+            self._ul_cache[code] = tick.upper_limit
+        ul = self._ul_cache.get(code, tick.upper_limit)
+
+        # 开盘价：首次 open > 0 时固定
+        if tick.open > 0 and code not in self._open_cache:
+            self._open_cache[code] = tick.open
+        open_px = self._open_cache.get(code, tick.open)
+
+        # 实时价格（连续竞价用 price，集合竞价用 bid_p1 估算）
+        price = tick.price if tick.price > 0 else tick.bid_p1
+
+        # 衍生
+        pct_chg     = (price / tick.pre_close - 1) * 100 if tick.pre_close > 0 else 0.0
+        is_touched  = tick.high >= ul > 0
+        is_sealed   = (tick.price >= ul > 0) and (bv1 > 0)
+        seal_amount = tick.bid_p1 * bv1 if is_sealed else 0.0
+        is_one_word = (open_px >= ul > 0)
+
+        if ts not in self._cache:
+            self._cache[ts] = StockSnapshot(ts_code=ts, code=code)
+
+        snap = self._cache[ts]
+        snap.time         = tick.time
+        snap.price        = price
+        snap.pre_close    = tick.pre_close
+        snap.open         = open_px
+        snap.high         = max(snap.high, tick.high)  # 累计最高
+        snap.low          = tick.low if snap.low == 0 else min(snap.low, tick.low)
+        snap.upper_limit  = ul
+        snap.lower_limit  = tick.lower_limit
+        snap.bid_p1       = tick.bid_p1
+        snap.bid_v1       = bv1
+        snap.ask_p1       = tick.ask_p1
+        snap.ask_v1       = av1
+        snap.pct_chg      = round(pct_chg, 2)
+        snap.seal_amount  = seal_amount
+        snap.is_touched   = is_touched
+        snap.is_sealed    = is_sealed
+        snap.is_one_word  = is_one_word
+        snap.tick_count  += 1
+
+        return snap
+
+    def get(self, ts_code: str) -> StockSnapshot | None:
+        return self._cache.get(ts_code)
+
+    def get_all(self) -> dict[str, StockSnapshot]:
+        """返回当前所有快照（只读视图）。"""
+        return dict(self._cache)
+
+    def reset(self) -> None:
+        """日初清空（每日 09:00 前调用）。"""
+        self._cache.clear()
+        self._ul_cache.clear()
+        self._open_cache.clear()
+
+    @property
+    def count(self) -> int:
+        return len(self._cache)

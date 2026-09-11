@@ -23,6 +23,8 @@ from .quote.runner import QuoteRunner
 from .sse.endpoint import router as sse_router
 from .sector.router import router as sector_router
 from .sector import state as sector_state
+from .market.router import router as market_router
+from .market import state as market_state
 from .subscriptions.routes import router as subs_router
 
 logger = logging.getLogger(__name__)
@@ -113,17 +115,47 @@ def build_quote_runner() -> QuoteRunner:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 题材引擎盘前初始化（同步 Tushare 调用，放到线程池避免阻塞事件循环）
+    # 1. 题材引擎盘前初始化
     sector_state.sector_engine = await asyncio.to_thread(build_sector_engine)
 
-    # tick 流驱动 SectorEngine（包装原有 QuoteRunner）
+    # 2. 加载昨日涨停 / 跌停数据（market 模块用）
+    prev_date = os.getenv("QUOTE_PREV_DATE", "")
+    if prev_date:
+        try:
+            from .sector.tushare_client import TushareClient, load_token
+            client = TushareClient(load_token())
+            rows = client.fetch(
+                "limit_list_d",
+                {"trade_date": prev_date},
+                "ts_code,name,close,pct_chg,limit_times,limit,open_times,first_time"
+            )
+            client.close()
+            for r in rows:
+                if r.get("limit") == "U":
+                    market_state.prev_limit_up[r["ts_code"]] = r
+                elif r.get("limit") == "D":
+                    market_state.prev_limit_down[r["ts_code"]] = r
+            logger.info("market: 昨日涨停=%d 跌停=%d",
+                        len(market_state.prev_limit_up),
+                        len(market_state.prev_limit_down))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("market: 加载昨日涨跌停失败(%s)", exc)
+
+    # 3. tick 流同时驱动 SnapshotCache + SectorEngine
     async def quote_and_sector_run(runner) -> None:
         async for tick in runner._source.stream():
+            # 三条件报警
             try:
                 for alert in runner._engine.evaluate(tick):
                     runner._bus.publish(alert)
             except Exception:  # noqa: BLE001
                 pass
+            # tick 快照缓存（market 模块，常驻服务端）
+            try:
+                market_state.tick_cache.update(tick)
+            except Exception:  # noqa: BLE001
+                pass
+            # 题材指数引擎
             if sector_state.sector_engine is not None:
                 try:
                     sector_state.sector_engine.process(tick)
@@ -162,6 +194,7 @@ def create_app() -> FastAPI:
     app.include_router(ai_router)
     app.include_router(datasources_router)
     app.include_router(sector_router)
+    app.include_router(market_router)
 
     @app.get("/")
     def root() -> dict:

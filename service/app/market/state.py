@@ -1,0 +1,11 @@
+"""市场快照模块状态：TickSnapshotCache 单例 + 昨日涨停数据。"""
+from __future__ import annotations
+
+from .snapshot import TickSnapshotCache
+
+# 服务端常驻快照缓存（由 main.py lifespan 驱动）
+tick_cache = TickSnapshotCache()
+
+# 昨日涨停 / 跌停（由 main.py lifespan 加载，{ts_code: {limit_times, limit, name, close}}）
+prev_limit_up:   dict[str, dict] = {}   # ts_code → row  (limit='U')
+prev_limit_down: dict[str, dict] = {}   # ts_code → row  (limit='D')
