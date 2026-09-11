@@ -140,39 +140,84 @@ def _snap_to_dict(snap) -> dict:
     }
 
 
-@router.get("/yesterday-limit")
-def yesterday_limit():
+@router.get("/yesterday-first-board")
+def yesterday_first_board():
     """
-    昨日收盘涨停的股票，今日实时表现。
-    按今日涨幅降序排列。
-    无 tick 时 price/pct_chg 为 0（开盘前或非交易时段）。
+    昨日首板（limit_times=1）的股票，今日实时表现。
+    按今日涨幅降序，不与连板标的重叠。
     """
     cache  = mkt.tick_cache.get_all()
     result = []
-
     for ts, meta in mkt.prev_limit_up.items():
+        if (meta.get("limit_times") or 1) != 1:
+            continue   # 只要首板
         snap  = cache.get(ts)
-        entry = {
-            "ts_code":      ts,
-            "name":         meta.get("name", ""),
-            "limit_times":  meta.get("limit_times") or 1,   # 昨日连板天数
-            "prev_close":   meta.get("close") or 0.0,       # 昨日收盘价（=昨日涨停价）
-            # 今日实时
-            "price":        snap.price       if snap else 0.0,
-            "pct_chg":      snap.pct_chg     if snap else 0.0,
-            "open":         snap.open        if snap else 0.0,
-            "high":         snap.high        if snap else 0.0,
-            "upper_limit":  snap.upper_limit if snap else 0.0,
-            "bid_v1":       snap.bid_v1      if snap else 0,
-            "seal_amount":  round(snap.seal_amount / 1e4, 1) if snap else 0.0,
-            "is_touched":   snap.is_touched  if snap else False,
-            "is_sealed":    snap.is_sealed   if snap else False,
-            "is_one_word":  snap.is_one_word if snap else False,
-            "seal_state":   snap.seal_state  if snap else "",
-            "has_tick":     snap is not None,
-        }
-        result.append(entry)
+        result.append({
+            "ts_code":     ts,
+            "name":        _get_name(ts),
+            "limit_times": 1,
+            "prev_close":  meta.get("close") or 0.0,
+            "price":       snap.price       if snap else 0.0,
+            "pct_chg":     snap.pct_chg     if snap else 0.0,
+            "open":        snap.open        if snap else 0.0,
+            "high":        snap.high        if snap else 0.0,
+            "upper_limit": snap.upper_limit if snap else 0.0,
+            "bid_v1":      snap.bid_v1      if snap else 0,
+            "seal_amount": round(snap.seal_amount / 1e4, 1) if snap else 0.0,
+            "is_touched":  snap.is_touched  if snap else False,
+            "is_sealed":   snap.is_sealed   if snap else False,
+            "is_one_word": snap.is_one_word if snap else False,
+            "seal_state":  snap.seal_state  if snap else "",
+            "has_tick":    snap is not None,
+        })
+    result.sort(key=lambda x: x["pct_chg"], reverse=True)
+    return {"stocks": result, "total": len(result)}
 
+
+@router.get("/yesterday-consecutive")
+def yesterday_consecutive():
+    """
+    昨日连板（limit_times≥2）的股票，今日实时表现。
+    按昨日板数降序，同板数按今日涨幅降序。不与首板重叠。
+    """
+    cache  = mkt.tick_cache.get_all()
+    result = []
+    for ts, meta in mkt.prev_limit_up.items():
+        lt = meta.get("limit_times") or 1
+        if lt < 2:
+            continue   # 只要连板
+        snap  = cache.get(ts)
+        result.append({
+            "ts_code":     ts,
+            "name":        _get_name(ts),
+            "limit_times": lt,
+            "prev_close":  meta.get("close") or 0.0,
+            "price":       snap.price       if snap else 0.0,
+            "pct_chg":     snap.pct_chg     if snap else 0.0,
+            "open":        snap.open        if snap else 0.0,
+            "high":        snap.high        if snap else 0.0,
+            "upper_limit": snap.upper_limit if snap else 0.0,
+            "bid_v1":      snap.bid_v1      if snap else 0,
+            "seal_amount": round(snap.seal_amount / 1e4, 1) if snap else 0.0,
+            "is_touched":  snap.is_touched  if snap else False,
+            "is_sealed":   snap.is_sealed   if snap else False,
+            "is_one_word": snap.is_one_word if snap else False,
+            "seal_state":  snap.seal_state  if snap else "",
+            "has_tick":    snap is not None,
+        })
+    result.sort(key=lambda x: (-(x["limit_times"]), -x["pct_chg"]))
+    return {"stocks": result, "total": len(result)}
+
+
+@router.get("/yesterday-limit")
+def yesterday_limit():
+    """
+    昨日所有涨停股票今日表现（兼容接口，包含首板+连板）。
+    不建议直接使用，优先用 yesterday-first-board / yesterday-consecutive。
+    """
+    first  = yesterday_first_board()["stocks"]
+    consec = yesterday_consecutive()["stocks"]
+    result = first + consec
     result.sort(key=lambda x: x["pct_chg"], reverse=True)
     return {"stocks": result, "total": len(result)}
 
@@ -207,6 +252,7 @@ def one_word_board():
     for ts, snap in cache.items():
         if not snap.is_one_word:
             continue
+        topics, news = _get_topics_and_news(ts)
         result.append({
             **_snap_to_dict(snap),
             "name":        _get_name(ts),

@@ -118,45 +118,49 @@ async def lifespan(app: FastAPI):
     # 1. 题材引擎盘前初始化
     sector_state.sector_engine = await asyncio.to_thread(build_sector_engine)
 
-    # 2. 加载昨日涨停 / 跌停数据（market 模块用）
+    # 2. 加载昨日涨停 / 跌停数据 + 全市场股票名称
+    #    优先用本地 tushare_db 缓存（127.0.0.1:8000），失败时回退到直接调 Tushare HTTP
+    from .market.tushare_local import query_local, is_available
+
     prev_date = os.getenv("QUOTE_PREV_DATE", "")
     if prev_date:
         try:
-            from .sector.tushare_client import TushareClient, load_token
-            client = TushareClient(load_token())
-            rows = client.fetch(
+            rows = query_local(
                 "limit_list_d",
                 {"trade_date": prev_date},
-                "ts_code,name,close,pct_chg,limit_times,limit,open_times,first_time"
+                ["ts_code","name","close","pct_chg","limit_times","limit","open_times","first_time"]
             )
-            client.close()
             for r in rows:
                 if r.get("limit") == "U":
+                    # limit_times 可能是字符串（SQLite 返回），统一转 int
+                    if r.get("limit_times") is not None:
+                        r["limit_times"] = int(r["limit_times"])
                     market_state.prev_limit_up[r["ts_code"]] = r
                 elif r.get("limit") == "D":
                     market_state.prev_limit_down[r["ts_code"]] = r
-            logger.info("market: 昨日涨停=%d 跌停=%d",
-                        len(market_state.prev_limit_up),
-                        len(market_state.prev_limit_down))
+            logger.info("market: 昨日涨停=%d 跌停=%d （来源: tushare_db 本地）",
+                        len(market_state.prev_limit_up), len(market_state.prev_limit_down))
         except Exception as exc:  # noqa: BLE001
             logger.warning("market: 加载昨日涨跌停失败(%s)", exc)
 
-    # 2b. 加载全市场股票名称
+    # 全市场股票名称（优先本地缓存）
     try:
-        from .sector.tushare_client import TushareClient, load_token
-        client2 = TushareClient(load_token())
-        name_rows = client2.fetch(
-            "stock_basic",
-            {"list_status": "L"},
-            "ts_code,name,symbol"
-        )
-        client2.close()
-        market_state.stock_names = {
-            r["ts_code"]: r["name"] for r in name_rows if r.get("name")
-        }
-        logger.info("market: 股票名称字典加载完成，%d 条", len(market_state.stock_names))
+        name_rows = query_local("stock_basic", {"list_status": "L"}, ["ts_code","name","symbol"])
+        market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows if r.get("name")}
+        logger.info("market: 股票名称字典加载完成，%d 条（来源: tushare_db 本地）",
+                    len(market_state.stock_names))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("market: 加载股票名称失败(%s)", exc)
+        # 本地失败，回退到直接 Tushare HTTP
+        logger.warning("market: 本地 tushare_db 读取名称失败(%s)，尝试直接回源", exc)
+        try:
+            from .sector.tushare_client import TushareClient, load_token
+            client2 = TushareClient(load_token())
+            name_rows2 = client2.fetch("stock_basic", {"list_status": "L"}, "ts_code,name,symbol")
+            client2.close()
+            market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows2 if r.get("name")}
+            logger.info("market: 名称字典回源完成，%d 条", len(market_state.stock_names))
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("market: 名称字典全部失败(%s)", exc2)
 
     # 3. tick 流同时驱动 SnapshotCache + SectorEngine
     async def quote_and_sector_run(runner) -> None:

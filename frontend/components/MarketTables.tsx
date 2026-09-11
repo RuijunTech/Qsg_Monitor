@@ -172,9 +172,9 @@ const C_UPPER:     ColDef = { key: 'upper',      label: '涨停价',    width: 7
 // ① 昨日涨停今日表现
 const COLS_YESTERDAY: ColDef[] = [
   C_STOCK,
-  { key: 'lt', label: '昨连板', width: 55,
+  { key: 'lt', label: '昨板数', width: 55,
     render: (r) => <span style={{ color: '#e67e22', fontWeight: 'bold' }}>
-      {r.limit_times ? `${r.limit_times}板` : '-'}
+      {r.limit_times ? `第${r.limit_times}板` : '-'}
     </span>
   },
   { key: 'prev_close', label: '昨收/涨停价', width: 90,
@@ -233,25 +233,28 @@ const COLS_CONSECUTIVE: ColDef[] = [
 
 // ── 数据 Hook ─────────────────────────────────────────────────────────
 function useMarketData(autoRefresh = true) {
-  const [yesterdayLimit,  setYesterdayLimit]  = useState<StockRow[]>([]);
-  const [touchedToday,    setTouchedToday]    = useState<StockRow[]>([]);
-  const [oneWordBoard,    setOneWordBoard]     = useState<StockRow[]>([]);
+  const [yesterdayFirst,  setYesterdayFirst]   = useState<StockRow[]>([]);
+  const [yesterdayConsec, setYesterdayConsec]  = useState<StockRow[]>([]);
+  const [touchedToday,    setTouchedToday]     = useState<StockRow[]>([]);
+  const [oneWordBoard,    setOneWordBoard]      = useState<StockRow[]>([]);
   const [consecutiveBoard,setConsecutiveBoard] = useState<StockRow[]>([]);
   const [loading,         setLoading]          = useState(true);
   const [lastUpdate,      setLastUpdate]       = useState('');
 
   const fetchAll = useCallback(async () => {
     try {
-      const [r1, r2, r3, r4] = await Promise.all([
-        authFetch('/market/yesterday-limit'),
+      const [r1, r2, r3, r4, r5] = await Promise.all([
+        authFetch('/market/yesterday-first-board'),
+        authFetch('/market/yesterday-consecutive'),
         authFetch('/market/touched-today'),
         authFetch('/market/one-word-board'),
         authFetch('/market/consecutive-board'),
       ]);
-      if (r1.ok) setYesterdayLimit((await r1.json()).stocks);
-      if (r2.ok) setTouchedToday((await r2.json()).stocks);
-      if (r3.ok) setOneWordBoard((await r3.json()).stocks);
-      if (r4.ok) setConsecutiveBoard((await r4.json()).stocks);
+      if (r1.ok) setYesterdayFirst((await r1.json()).stocks);
+      if (r2.ok) setYesterdayConsec((await r2.json()).stocks);
+      if (r3.ok) setTouchedToday((await r3.json()).stocks);
+      if (r4.ok) setOneWordBoard((await r4.json()).stocks);
+      if (r5.ok) setConsecutiveBoard((await r5.json()).stocks);
       setLastUpdate(new Date().toLocaleTimeString('zh-CN'));
     } catch { /* ignore */ }
     finally    { setLoading(false); }
@@ -264,13 +267,13 @@ function useMarketData(autoRefresh = true) {
     return () => clearInterval(t);
   }, [fetchAll, autoRefresh]);
 
-  return { yesterdayLimit, touchedToday, oneWordBoard, consecutiveBoard, loading, lastUpdate };
+  return { yesterdayFirst, yesterdayConsec, touchedToday, oneWordBoard, consecutiveBoard, loading, lastUpdate };
 }
 
 // ── 导出主组件 ────────────────────────────────────────────────────────
 export default function MarketTables() {
   const {
-    yesterdayLimit, touchedToday, oneWordBoard, consecutiveBoard, loading, lastUpdate,
+    yesterdayFirst, yesterdayConsec, touchedToday, oneWordBoard, consecutiveBoard, loading, lastUpdate,
   } = useMarketData();
 
   return (
@@ -288,27 +291,36 @@ export default function MarketTables() {
         note="open = 涨停价，按封单金额排序"
       />
 
-      {/* ④ 连板标的 */}
+      {/* ④ 今日连板成功 */}
       <StockTable
-        title="④ 连板标的"
+        title="④ 今日连板成功"
         rows={consecutiveBoard}
         cols={COLS_CONSECUTIVE}
         loading={loading}
         note="昨日涨停 + 今日触板，高连板排前"
       />
 
-      {/* ① 昨日涨停今日表现 */}
+      {/* ① 昨日首板今日表现 */}
       <StockTable
-        title="① 昨日涨停 — 今日表现"
-        rows={yesterdayLimit}
+        title="① 昨日首板 — 今日表现"
+        rows={yesterdayFirst}
         cols={COLS_YESTERDAY}
         loading={loading}
-        note="含炸板/跌停"
+        note="昨日首次涨停（limit_times=1）"
       />
 
-      {/* ② 今日触板 */}
+      {/* ② 昨日连板今日表现 */}
       <StockTable
-        title="② 今日触板（按涨幅）"
+        title="② 昨日连板 — 今日表现"
+        rows={yesterdayConsec}
+        cols={COLS_YESTERDAY}
+        loading={loading}
+        note="昨日连板≥2板，高板数排前"
+      />
+
+      {/* ⑤ 今日触板 */}
+      <StockTable
+        title="⑤ 今日触板（按涨幅）"
         rows={touchedToday}
         cols={COLS_TOUCHED}
         loading={loading}
