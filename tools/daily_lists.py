@@ -285,8 +285,22 @@ def main():
     parser.add_argument("--date", required=True,
                         help="前一交易日（Tushare L5/L6），如 20260909")
     parser.add_argument("--list", default="L1,L2,L3,L4,L5,L6")
+    parser.add_argument("--tick-date", default=None,
+                        help="tick 数据对应的交易日，用于查询新闻，默认为 --date +1 天")
+    parser.add_argument("--news-top", type=int, default=2,
+                        help="L4 每只股票展示新闻最多条数（默认 2）")
+    parser.add_argument("--db", default="/nas/event-stocks-cj/events.db",
+                        help="events.db 路径")
     args = parser.parse_args()
     want = set(args.list.upper().split(","))
+
+    # tick 日期：默认为 前一交易日 + 1 天（尽力覆盖当天）
+    import datetime
+    if args.tick_date:
+        tick_date = args.tick_date
+    else:
+        d = datetime.date(int(args.date[:4]), int(args.date[4:6]), int(args.date[6:]))
+        tick_date = (d + datetime.timedelta(days=1)).strftime("%Y%m%d")
 
     # Tushare 昨日数据
     print(f"[Tushare] 拉取 {args.date} 数据...", file=sys.stderr)
@@ -387,7 +401,14 @@ def main():
 
     # ── L4 ──────────────────────────────────────────────────────────
     if "L4" in want:
-        # 从 trackers 里取曾触板的股票，按状态标签分组
+        import sys as _sys
+        from pathlib import Path as _Path
+        _tools = str(_Path(__file__).parent)
+        if _tools not in _sys.path:
+            _sys.path.insert(0, _tools)
+        from query_news import query_news_for_stocks, format_news
+
+        # 触板股票分组
         touched_stocks = {code: tr for code, tr in trackers.items() if tr.touched}
 
         # 当前状态分组
@@ -424,6 +445,12 @@ def main():
                 groups["回封"].append(entry)
             else:
                 groups["触板未封"].append(entry)
+
+        # 批量查询新闻（一次查全部触板股票）
+        news_map = query_news_for_stocks(
+            list(touched_stocks.keys()), tick_date,
+            db_path=_Path(args.db), top=args.news_top,
+        )
 
         total = len(touched_stocks)
         print(f"\n{SEP2}")
@@ -467,7 +494,30 @@ def main():
             for b in BOARDS:
                 rows = sorted(by_board.get(b, []),
                               key=lambda x: x.get("first_seal_time", ""))
-                print_board_table(b, rows, col_defs_map[group_name])
+                if not rows:
+                    continue
+                rule = BOARD_RULE.get(b, "")
+                print(f"  [{b} {rule}]  {len(rows)} 只")
+                hdr = f"    {'代码':<8} {'名称':<9}"
+                for _, title, w in col_defs_map[group_name]:
+                    hdr += f" {title:>{w}}"
+                print(hdr)
+                print("    " + "─" * 68)
+                for r in rows:
+                    line = f"    {r['code']:<8} {r.get('name',''):<9}"
+                    for key, _, w in col_defs_map[group_name]:
+                        v = r.get(key, "")
+                        s = f"{v:.4f}" if isinstance(v, float) else str(v)
+                        line += f" {s:>{w}}"
+                    print(line)
+                    # 新闻展示
+                    ts   = to_ts_code(r["code"])
+                    news = news_map.get(ts, [])
+                    if news:
+                        print(format_news(news, tick_date, indent="      "))
+                    else:
+                        print("      (无历史关联新闻)")
+                print()
 
     # ── L5 ──────────────────────────────────────────────────────────
     if "L5" in want:
