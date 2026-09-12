@@ -1,331 +1,446 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  useReactTable,
+  getCoreRowModel,
+  getSortedRowModel,
+  flexRender,
+  createColumnHelper,
+  type SortingState,
+} from '@tanstack/react-table';
 import { authFetch } from '@/lib/authClient';
 
-// ── 类型 ──────────────────────────────────────────────────────────────
+// ── 类型（与后端 /market/stocks 返回一致）────────────────────────────
 export interface StockRow {
-  ts_code:      string;
-  code?:        string;
-  name:         string;
-  price:        number;
-  pct_chg:      number;
-  open?:        number;
-  high?:        number;
-  upper_limit?: number;
-  bid_v1?:      number;
-  bid_p1?:      number;
-  seal_amount?: number;
-  is_touched?:  boolean;
-  is_sealed?:   boolean;
-  is_one_word?: boolean;
-  seal_state?:  string;
-  has_tick?:    boolean;
-  limit_times?: number;
-  prev_close?:  number;
-  // 连板专属
-  prev_times?:  number;
-  today_n?:     number;
-  stage?:       string;
-  // 题材/新闻
-  topics?:      string[];
-  news?:        string;
-  [key: string]: unknown;
+  ts_code: string;
+  code: string;
+  name: string;
+  has_tick: boolean;
+  price: number;
+  pct_chg: number;
+  upper_limit: number;
+  prev_close: number;
+  open: number;
+  high: number;
+  low: number;
+  bid_p1: number;
+  bid_v1: number;
+  ask_p1: number;
+  ask_v1: number;
+  seal_state: string;
+  seal_amount: number;      // 万元
+  first_touch_time: string;
+  first_seal_time: string;
+  is_touched: boolean;
+  is_sealed: boolean;
+  is_one_word: boolean;
+  limit_times: number;
+  prev_close_hist: number;
+  prev_times: number;
+  today_n: number;
+  stage: string;
+  auction_status: boolean;
+  topics: string[];
+  news: string;
 }
 
-// ── 工具函数 ──────────────────────────────────────────────────────────
-const pctColor = (v: number) => v > 0 ? '#c0392b' : v < 0 ? '#27ae60' : '#777';
-const pctStr   = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(2)}%`;
-const fmtAmt   = (v?: number) => {
+// ── 工具 ─────────────────────────────────────────────────────────────
+const pctColor = (v: number) => (v > 0 ? '#c0392b' : v < 0 ? '#27ae60' : '#777');
+const pctStr = (v: number) => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+const fmtAmt = (v?: number) => {
   if (!v) return '-';
-  if (v >= 10000) return `${(v / 10000).toFixed(1)}亿`;
-  if (v >= 1)     return `${v.toFixed(0)}万`;
-  return `${v.toFixed(2)}万`;
+  if (v >= 10000) return (v / 10000).toFixed(2) + '亿';
+  if (v >= 1) return v.toFixed(0) + '万';
+  return v.toFixed(1) + '万';
 };
-
-/** 股票代码列：6位纯数字 + 中文名（必须都有） */
-const StockCell = ({ row }: { row: StockRow }) => {
-  const code = (row.code || row.ts_code.split('.')[0]).replace(/\.(SH|SZ|BJ)$/i, '');
-  const name = row.name || '';
-  return (
-    <span>
-      <span style={{ fontWeight: 'bold', fontFamily: 'monospace' }}>{code}</span>
-      {name && <span style={{ marginLeft: 5, color: '#333' }}>{name}</span>}
-    </span>
-  );
+const fmtVol = (v?: number) => {
+  if (!v) return '-';
+  if (v >= 100000000) return (v / 100000000).toFixed(2) + '亿';
+  if (v >= 10000) return (v / 10000).toFixed(1) + '万';
+  return String(v);
 };
+const shortTime = (t?: string) => (t ? t.slice(0, 5) : '-');
 
-/** 涨幅列 */
-const PctCell = ({ v }: { v: number }) => (
-  <span style={{ color: pctColor(v), fontWeight: 'bold' }}>{pctStr(v)}</span>
+// ── 单元格 ───────────────────────────────────────────────────────────
+const StockCell = ({ code, name }: { code: string; name: string }) => (
+  <span className="inline-flex items-center gap-1">
+    <span className="font-mono font-bold text-[13px]">{code}</span>
+    <span className="text-[12px] text-gray-700">{name}</span>
+  </span>
 );
 
-/** 封板状态 */
-const SealTag = ({ s }: { s?: string }) => {
-  if (!s) return null;
-  const color = s.includes('首封') ? '#c0392b'
-              : s.includes('炸板') ? '#e67e22'
-              : s.includes('回封') ? '#8e44ad'
-              : '#888';
-  return <span style={{ color, fontSize: 11, marginLeft: 3 }}>{s}</span>;
-};
+const PctCell = ({ v }: { v: number }) => (
+  <span className="font-mono font-semibold tabular-nums" style={{ color: pctColor(v) }}>
+    {pctStr(v)}
+  </span>
+);
 
-/** 题材标签列表 */
-const TopicsCell = ({ topics }: { topics?: string[] }) => {
-  if (!topics?.length) return <span style={{ color: '#ccc' }}>-</span>;
+const sealColor = (s: string) =>
+  s.includes('首封') ? '#c0392b'
+    : s.includes('炸板') ? '#e67e22'
+    : s.includes('回封') ? '#8e44ad'
+    : s.includes('触板') ? '#f39c12'
+    : '#999';
+
+const SealTag = ({ s }: { s?: string }) => {
+  if (!s) return <span className="text-gray-300">-</span>;
   return (
-    <span>
-      {topics.slice(0, 2).map((t, i) => (
-        <span key={i} style={{
-          display: 'inline-block', background: '#eef4ff', color: '#2471a3',
-          borderRadius: 3, padding: '1px 5px', fontSize: 11,
-          marginRight: 3, whiteSpace: 'nowrap',
-        }}>{t}</span>
-      ))}
+    <span
+      className="inline-block rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap"
+      style={{ background: sealColor(s) + '18', color: sealColor(s) }}
+    >
+      {s}
     </span>
   );
 };
 
-/** 新闻列 */
-const NewsCell = ({ news }: { news?: string }) => {
-  if (!news) return <span style={{ color: '#ccc' }}>-</span>;
-  return <span style={{ fontSize: 12, color: '#555' }} title={news}>{news}</span>;
+const TopicsCell = ({ topics }: { topics?: string[] }) => {
+  if (!topics?.length) return <span className="text-gray-300">-</span>;
+  return (
+    <span className="flex flex-wrap gap-0.5">
+      {topics.slice(0, 2).map((t, i) => (
+        <span
+          key={i}
+          className="inline-block rounded bg-blue-50 px-1 py-0.5 text-[11px] text-blue-700 whitespace-nowrap"
+        >
+          {t}
+        </span>
+      ))}
+      {topics.length > 2 && <span className="text-[11px] text-gray-400">+{topics.length - 2}</span>}
+    </span>
+  );
 };
 
-// ── 列定义类型 ────────────────────────────────────────────────────────
-interface ColDef {
-  key:    string;
-  label:  string;
-  width?: number | string;
-  render: (row: StockRow) => React.ReactNode;
+const NewsCell = ({ news }: { news?: string }) =>
+  news ? (
+    <span className="block max-w-[220px] truncate text-[12px] text-gray-600" title={news}>
+      {news}
+    </span>
+  ) : (
+    <span className="text-gray-300">-</span>
+  );
+
+const StageTag = ({ stage }: { stage?: string }) => {
+  if (!stage) return <span className="text-gray-300">-</span>;
+  const isToday = /\d+进\d+/.test(stage);
+  return (
+    <span
+      className="inline-block rounded px-1.5 py-0.5 text-[11px] font-bold text-white whitespace-nowrap"
+      style={{ background: isToday ? '#c0392b' : '#b5895a' }}
+    >
+      {stage}
+    </span>
+  );
+};
+
+const TimeCell = ({ t }: { t?: string }) => (
+  <span className="font-mono text-[12px] text-gray-600 tabular-nums">{shortTime(t)}</span>
+);
+
+const AuctionTag = ({ on }: { on: boolean }) =>
+  on ? (
+    <span className="inline-block rounded bg-orange-100 px-1.5 py-0.5 text-[11px] font-bold text-orange-600">竞价涨停</span>
+  ) : (
+    <span className="text-gray-300">-</span>
+  );
+
+// ── 列定义 ───────────────────────────────────────────────────────────
+const ch = createColumnHelper<StockRow>();
+
+const COLUMNS = [
+  ch.accessor('code', {
+    id: 'stock',
+    header: '股票',
+    cell: (i) => <StockCell code={i.row.original.code} name={i.row.original.name} />,
+  }),
+  ch.accessor('price', {
+    header: '现价',
+    cell: (i) => <span className="font-mono tabular-nums">{i.getValue().toFixed(2)}</span>,
+  }),
+  ch.accessor('pct_chg', {
+    header: '涨幅',
+    cell: (i) => <PctCell v={i.getValue()} />,
+  }),
+  ch.accessor('upper_limit', {
+    header: '涨停价',
+    cell: (i) => <span className="font-mono text-[12px] text-gray-500 tabular-nums">{i.getValue().toFixed(2)}</span>,
+  }),
+  ch.accessor('prev_close', {
+    header: '昨收',
+    cell: (i) => <span className="font-mono text-[12px] text-gray-500 tabular-nums">{i.getValue().toFixed(2)}</span>,
+  }),
+  ch.accessor('seal_state', {
+    header: '封板状态',
+    cell: (i) => <SealTag s={i.getValue()} />,
+  }),
+  ch.accessor('seal_amount', {
+    header: '封单金额',
+    cell: (i) => <span className="font-mono text-[12px] font-semibold text-red-600 tabular-nums">{fmtAmt(i.getValue())}</span>,
+  }),
+  ch.accessor('bid_p1', {
+    header: '买一价',
+    cell: (i) => <span className="font-mono text-[12px] text-gray-600 tabular-nums">{i.getValue() ? i.getValue().toFixed(2) : '-'}</span>,
+  }),
+  ch.accessor('bid_v1', {
+    header: '买一量',
+    cell: (i) => <span className="font-mono text-[12px] text-gray-600 tabular-nums">{fmtVol(i.getValue())}</span>,
+  }),
+  ch.accessor('stage', {
+    header: '连板',
+    cell: (i) => <StageTag stage={i.getValue()} />,
+  }),
+  ch.accessor('first_touch_time', {
+    header: '首触',
+    cell: (i) => <TimeCell t={i.getValue()} />,
+  }),
+  ch.accessor('first_seal_time', {
+    header: '首封',
+    cell: (i) => <TimeCell t={i.getValue()} />,
+  }),
+  ch.accessor('auction_status', {
+    header: '竞价',
+    cell: (i) => <AuctionTag on={i.getValue()} />,
+  }),
+  ch.accessor('topics', {
+    header: '题材',
+    cell: (i) => <TopicsCell topics={i.getValue()} />,
+  }),
+  ch.accessor('news', {
+    header: '新闻事件',
+    cell: (i) => <NewsCell news={i.getValue()} />,
+  }),
+];
+
+// ── 筛选分类 ─────────────────────────────────────────────────────────
+type FilterKey = 'all' | 'sealed' | 'oneword' | 'consecutive' | 'touched' | 'zhaban' | 'auction';
+
+const FILTERS: { key: FilterKey; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'sealed', label: '封板' },
+  { key: 'oneword', label: '一字板' },
+  { key: 'consecutive', label: '连板' },
+  { key: 'touched', label: '触板' },
+  { key: 'zhaban', label: '炸板' },
+  { key: 'auction', label: '竞价涨停' },
+];
+
+function matchFilter(row: StockRow, f: FilterKey): boolean {
+  switch (f) {
+    case 'sealed': return row.is_sealed;
+    case 'oneword': return row.is_one_word;
+    case 'consecutive': return row.limit_times >= 1;
+    case 'touched': return row.is_touched;
+    case 'zhaban': return row.seal_state.includes('炸板');
+    case 'auction': return row.auction_status;
+    default: return true;
+  }
 }
 
-// ── 通用表格 ──────────────────────────────────────────────────────────
-function StockTable({ title, rows, cols, loading, note }: {
-  title:   string;
-  rows:    StockRow[];
-  cols:    ColDef[];
-  loading: boolean;
-  note?:   string;
-}) {
+// ── 数据 hook ────────────────────────────────────────────────────────
+function useMarketStocks() {
+  const [stocks, setStocks] = useState<StockRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [lastUpdate, setLastUpdate] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    async function fetchAll() {
+      try {
+        const resp = await authFetch('/market/stocks');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (alive) {
+          setStocks(data.stocks ?? []);
+          setLastUpdate(new Date().toLocaleTimeString('zh-CN'));
+        }
+      } catch { /* ignore */ }
+      finally { if (alive) setLoading(false); }
+    }
+    fetchAll();
+    const t = setInterval(fetchAll, 3000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+
+  return { stocks, loading, lastUpdate };
+}
+
+// ── 详情抽屉（点行展开，走势图占位 #34）─────────────────────────────
+function StockDetail({ row, onClose }: { row: StockRow | null; onClose: () => void }) {
+  if (!row) return null;
+  const kv: [string, React.ReactNode][] = [
+    ['代码', <span key="c" className="font-mono">{row.ts_code}</span>],
+    ['现价', <span key="p" className="font-mono">{row.price.toFixed(2)}</span>],
+    ['涨幅', <PctCell v={row.pct_chg} />],
+    ['涨停价', <span key="u" className="font-mono">{row.upper_limit.toFixed(2)}</span>],
+    ['昨收', <span key="pc" className="font-mono">{row.prev_close.toFixed(2)}</span>],
+    ['今开', <span key="o" className="font-mono">{row.open.toFixed(2)}</span>],
+    ['最高', <span key="h" className="font-mono">{row.high.toFixed(2)}</span>],
+    ['最低', <span key="l" className="font-mono">{row.low.toFixed(2)}</span>],
+    ['封板状态', <SealTag s={row.seal_state} />],
+    ['封单金额', <span key="sa" className="font-mono text-red-600">{fmtAmt(row.seal_amount)}</span>],
+    ['买一', <span key="b1" className="font-mono">{row.bid_p1.toFixed(2)} × {fmtVol(row.bid_v1)}</span>],
+    ['卖一', <span key="a1" className="font-mono">{row.ask_p1.toFixed(2)} × {fmtVol(row.ask_v1)}</span>],
+    ['连板阶段', <StageTag stage={row.stage} />],
+    ['首触时间', <TimeCell t={row.first_touch_time} />],
+    ['首封时间', <TimeCell t={row.first_seal_time} />],
+    ['竞价涨停', <AuctionTag on={row.auction_status} />],
+    ['题材', <TopicsCell topics={row.topics} />],
+    ['新闻', <span key="n" className="text-[12px] text-gray-600">{row.news || '-'}</span>],
+  ];
   return (
-    <div style={{ marginBottom: 28 }}>
-      <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 6 }}>
-        <h2 style={{ margin: 0, fontSize: 15, fontWeight: 'bold' }}>{title}</h2>
-        <span style={{ background: '#f0f0f0', borderRadius: 8, padding: '1px 8px', fontSize: 12, color: '#666' }}>
-          {loading ? '加载中…' : `${rows.length} 只`}
-        </span>
-        {note && <span style={{ fontSize: 12, color: '#aaa' }}>{note}</span>}
+    <div className="fixed inset-y-0 right-0 z-50 flex w-[380px] flex-col border-l border-gray-200 bg-white shadow-xl">
+      <div className="flex items-center justify-between border-b border-gray-100 px-4 py-3">
+        <div className="flex items-center gap-2">
+          <span className="font-mono font-bold">{row.code}</span>
+          <span className="text-gray-700">{row.name}</span>
+        </div>
+        <button onClick={onClose} className="text-gray-400 hover:text-gray-600">✕</button>
       </div>
-      <div style={{ overflowX: 'auto' }}>
-        <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 13 }}>
-          <thead>
-            <tr style={{ background: '#f8f8f8', borderBottom: '2px solid #e0e0e0' }}>
-              {cols.map(c => (
-                <th key={c.key} style={{
-                  padding: '5px 8px', textAlign: 'left',
-                  whiteSpace: 'nowrap', fontWeight: 600, color: '#444',
-                  width: c.width,
-                }}>{c.label}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length === 0 && !loading && (
-              <tr><td colSpan={cols.length}
-                style={{ padding: '12px 8px', color: '#aaa', textAlign: 'center' }}>
-                暂无数据（非交易时段或尚未发生）
-              </td></tr>
-            )}
-            {rows.map((row, i) => (
-              <tr key={row.ts_code}
-                style={{
-                  background: i % 2 === 0 ? '#fff' : '#fafafa',
-                  borderBottom: '1px solid #efefef',
-                }}>
-                {cols.map(c => (
-                  <td key={c.key} style={{ padding: '4px 8px', whiteSpace: 'nowrap' }}>
-                    {c.render(row)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      {/* 走势图占位（#34 分钟 bar 数据层落地后接入） */}
+      <div className="flex h-40 items-center justify-center border-b border-gray-100 bg-gray-50 text-[12px] text-gray-400">
+        当日走势图（分钟K线待 #34 bar 数据层）
+      </div>
+      <div className="flex-1 overflow-y-auto p-4">
+        <dl className="space-y-2">
+          {kv.map(([k, v]) => (
+            <div key={k} className="flex items-center justify-between text-[13px]">
+              <dt className="text-gray-500">{k}</dt>
+              <dd className="text-right">{v}</dd>
+            </div>
+          ))}
+        </dl>
       </div>
     </div>
   );
 }
 
-// ── 各表格列定义 ──────────────────────────────────────────────────────
-
-/** 公共列 */
-const C_STOCK:     ColDef = { key: 'stock',      label: '股票',     width: 160, render: (r) => <StockCell row={r} /> };
-const C_PRICE:     ColDef = { key: 'price',      label: '现价',     width: 70,  render: (r) => <span>{(r.price||0).toFixed(2)}</span> };
-const C_PCT:       ColDef = { key: 'pct_chg',    label: '涨幅',     width: 70,  render: (r) => <PctCell v={r.pct_chg} /> };
-const C_SEAL_ST:   ColDef = { key: 'seal_state', label: '封板状态',  width: 90,  render: (r) => <SealTag s={r.seal_state} /> };
-const C_SEAL_AMT:  ColDef = { key: 'seal_amt',   label: '封单金额',  width: 80,  render: (r) => <>{fmtAmt(r.seal_amount)}</> };
-const C_TOPICS:    ColDef = { key: 'topics',     label: '题材',     width: 180, render: (r) => <TopicsCell topics={r.topics} /> };
-const C_NEWS:      ColDef = { key: 'news',       label: '新闻事件',  width: 220, render: (r) => <NewsCell news={r.news} /> };
-const C_UPPER:     ColDef = { key: 'upper',      label: '涨停价',    width: 70,  render: (r) => <span style={{color:'#999'}}>{(r.upper_limit||0).toFixed(2)}</span> };
-
-// ① 昨日涨停今日表现
-const COLS_YESTERDAY: ColDef[] = [
-  C_STOCK,
-  { key: 'lt', label: '昨板数', width: 55,
-    render: (r) => <span style={{ color: '#e67e22', fontWeight: 'bold' }}>
-      {r.limit_times ? `第${r.limit_times}板` : '-'}
-    </span>
-  },
-  { key: 'prev_close', label: '昨收/涨停价', width: 90,
-    render: (r) => <span style={{ color: '#888' }}>{(r.prev_close||0).toFixed(2)}</span>
-  },
-  C_PRICE, C_PCT, C_SEAL_ST, C_SEAL_AMT,
-  { key: 'has_tick', label: '行情', width: 40,
-    render: (r) => r.has_tick
-      ? <span style={{ color: 'green' }}>✓</span>
-      : <span style={{ color: '#ddd' }}>—</span>
-  },
-];
-
-// ② 今日触板
-const COLS_TOUCHED: ColDef[] = [
-  C_STOCK,
-  C_PCT, C_PRICE, C_UPPER, C_SEAL_ST, C_SEAL_AMT,
-  { key: 'lt2', label: '昨连板', width: 55,
-    render: (r) => r.limit_times
-      ? <span style={{ color: '#e67e22' }}>{r.limit_times}板</span>
-      : <span style={{ color: '#ccc' }}>-</span>
-  },
-];
-
-// ③ 开盘涨停（一字板）
-const COLS_ONE_WORD: ColDef[] = [
-  C_STOCK,
-  C_PCT, C_PRICE, C_SEAL_AMT,
-  { key: 'bv1', label: '买一(万股)', width: 80,
-    render: (r) => r.bid_v1 ? <span>{(r.bid_v1/10000).toFixed(0)}</span> : <span style={{color:'#ccc'}}>-</span>
-  },
-  { key: 'lt3', label: '昨连板', width: 55,
-    render: (r) => r.limit_times
-      ? <span style={{ color: '#e67e22' }}>{r.limit_times}板</span>
-      : <span style={{ color: '#ccc' }}>-</span>
-  },
-  C_TOPICS, C_NEWS,
-];
-
-// ④ 连板标的
-const COLS_CONSECUTIVE: ColDef[] = [
-  C_STOCK,
-  { key: 'stage', label: '进板', width: 65,
-    render: (r) => <span style={{
-      color: '#fff', background: r.today_n && r.today_n >= 3 ? '#c0392b' : '#e67e22',
-      borderRadius: 4, padding: '1px 7px', fontWeight: 'bold', fontSize: 12,
-    }}>{r.stage || '-'}</span>
-  },
-  C_PRICE, C_PCT,
-  { key: 'prev_close2', label: '昨收', width: 70,
-    render: (r) => <span style={{ color: '#888' }}>{(r.prev_close||0).toFixed(2)}</span>
-  },
-  C_SEAL_ST, C_SEAL_AMT,
-  C_TOPICS, C_NEWS,
-];
-
-// ── 数据 Hook ─────────────────────────────────────────────────────────
-function useMarketData(autoRefresh = true) {
-  const [yesterdayFirst,  setYesterdayFirst]   = useState<StockRow[]>([]);
-  const [yesterdayConsec, setYesterdayConsec]  = useState<StockRow[]>([]);
-  const [touchedToday,    setTouchedToday]     = useState<StockRow[]>([]);
-  const [oneWordBoard,    setOneWordBoard]      = useState<StockRow[]>([]);
-  const [consecutiveBoard,setConsecutiveBoard] = useState<StockRow[]>([]);
-  const [loading,         setLoading]          = useState(true);
-  const [lastUpdate,      setLastUpdate]       = useState('');
-
-  const fetchAll = useCallback(async () => {
-    try {
-      const [r1, r2, r3, r4, r5] = await Promise.all([
-        authFetch('/market/yesterday-first-board'),
-        authFetch('/market/yesterday-consecutive'),
-        authFetch('/market/touched-today'),
-        authFetch('/market/one-word-board'),
-        authFetch('/market/consecutive-board'),
-      ]);
-      if (r1.ok) setYesterdayFirst((await r1.json()).stocks);
-      if (r2.ok) setYesterdayConsec((await r2.json()).stocks);
-      if (r3.ok) setTouchedToday((await r3.json()).stocks);
-      if (r4.ok) setOneWordBoard((await r4.json()).stocks);
-      if (r5.ok) setConsecutiveBoard((await r5.json()).stocks);
-      setLastUpdate(new Date().toLocaleTimeString('zh-CN'));
-    } catch { /* ignore */ }
-    finally    { setLoading(false); }
-  }, []);
-
-  useEffect(() => {
-    fetchAll();
-    if (!autoRefresh) return;
-    const t = setInterval(fetchAll, 3000);
-    return () => clearInterval(t);
-  }, [fetchAll, autoRefresh]);
-
-  return { yesterdayFirst, yesterdayConsec, touchedToday, oneWordBoard, consecutiveBoard, loading, lastUpdate };
-}
-
-// ── 导出主组件 ────────────────────────────────────────────────────────
+// ── 主组件 ───────────────────────────────────────────────────────────
 export default function MarketTables() {
-  const {
-    yesterdayFirst, yesterdayConsec, touchedToday, oneWordBoard, consecutiveBoard, loading, lastUpdate,
-  } = useMarketData();
+  const { stocks, loading, lastUpdate } = useMarketStocks();
+  const [filter, setFilter] = useState<FilterKey>('all');
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const [columnVisibility, setColumnVisibility] = useState({});
+  const [selected, setSelected] = useState<StockRow | null>(null);
+
+  const filtered = useMemo(
+    () => stocks.filter((r) => matchFilter(r, filter)),
+    [stocks, filter]
+  );
+
+  const table = useReactTable({
+    data: filtered,
+    columns: COLUMNS,
+    state: { sorting, columnVisibility },
+    onSortingChange: setSorting,
+    onColumnVisibilityChange: setColumnVisibility,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+  });
 
   return (
     <div>
-      <div style={{ fontSize: 12, color: '#aaa', marginBottom: 14 }}>
-        页面本地时间：{lastUpdate || '—'}（每3秒自动刷新；回放当前时间见顶部模式栏）
+      {/* 工具栏 */}
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <span className="text-[12px] text-gray-400">
+          页面本地时间 {lastUpdate || '—'} · {filtered.length} 只（每3秒刷新）
+        </span>
+        <span className="mx-1 h-4 w-px bg-gray-200" />
+        {FILTERS.map((f) => (
+          <button
+            key={f.key}
+            onClick={() => setFilter(f.key)}
+            className={
+              'rounded px-2.5 py-1 text-[12px] transition ' +
+              (filter === f.key ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200')
+            }
+          >
+            {f.label}
+          </button>
+        ))}
+        <span className="mx-1 h-4 w-px bg-gray-200" />
+        {/* 列设置 */}
+        <details className="relative">
+          <summary className="cursor-pointer rounded bg-gray-100 px-2.5 py-1 text-[12px] text-gray-600 hover:bg-gray-200">
+            列设置 ⚙
+          </summary>
+          <div className="absolute left-0 top-full z-30 mt-1 w-44 rounded border border-gray-200 bg-white p-2 shadow-lg">
+            {table.getAllLeafColumns().map((col) => (
+              <label key={col.id} className="flex items-center gap-2 py-1 text-[12px]">
+                <input
+                  type="checkbox"
+                  checked={col.getIsVisible()}
+                  onChange={col.getToggleVisibilityHandler()}
+                  disabled={col.id === 'stock'}
+                />
+                {typeof col.columnDef.header === 'string' ? col.columnDef.header : col.id}
+              </label>
+            ))}
+          </div>
+        </details>
       </div>
 
-      {/* ③ 开盘涨停（一字板）*/}
-      <StockTable
-        title="③ 开盘涨停（一字板）"
-        rows={oneWordBoard}
-        cols={COLS_ONE_WORD}
-        loading={loading}
-        note="open = 涨停价，按封单金额排序"
-      />
+      {/* 表格 */}
+      <div className="overflow-auto rounded border border-gray-200" style={{ maxHeight: 'calc(100vh - 180px)' }}>
+        <table className="w-full border-collapse text-[13px]">
+          <thead className="sticky top-0 z-20 bg-gray-50">
+            {table.getHeaderGroups().map((hg) => (
+              <tr key={hg.id} className="border-b-2 border-gray-200">
+                {hg.headers.map((header) => (
+                  <th
+                    key={header.id}
+                    onClick={header.column.getToggleSortingHandler()}
+                    className={
+                      'cursor-pointer select-none whitespace-nowrap px-2 py-1.5 text-left font-semibold text-gray-600 ' +
+                      (header.column.id === 'stock' ? 'sticky left-0 z-10 bg-gray-50' : '')
+                    }
+                  >
+                    <span className="inline-flex items-center gap-0.5">
+                      {flexRender(header.column.columnDef.header, header.getContext())}
+                      {header.column.getIsSorted()
+                        ? (header.column.getIsSorted() === 'asc' ? ' ↑' : ' ↓')
+                        : ''}
+                    </span>
+                  </th>
+                ))}
+              </tr>
+            ))}
+          </thead>
+          <tbody>
+            {loading && filtered.length === 0 ? (
+              <tr><td colSpan={COLUMNS.length} className="px-2 py-6 text-center text-gray-400">加载中…</td></tr>
+            ) : filtered.length === 0 ? (
+              <tr><td colSpan={COLUMNS.length} className="px-2 py-6 text-center text-gray-400">暂无数据（非交易时段或尚未发生）</td></tr>
+            ) : (
+              table.getRowModel().rows.map((row) => (
+                <tr
+                  key={row.id}
+                  onClick={() => setSelected(row.original)}
+                  className={
+                    'cursor-pointer border-b border-gray-100 transition hover:bg-blue-50 ' +
+                    (row.index % 2 === 0 ? 'bg-white' : 'bg-gray-50/50')
+                  }
+                >
+                  {row.getVisibleCells().map((cell) => (
+                    <td
+                      key={cell.id}
+                      className={
+                        'whitespace-nowrap px-2 py-1 ' +
+                        (cell.column.id === 'stock' ? 'sticky left-0 z-10 bg-inherit' : '')
+                      }
+                    >
+                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                    </td>
+                  ))}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
 
-      {/* ④ 今日连板成功 */}
-      <StockTable
-        title="④ 今日连板成功"
-        rows={consecutiveBoard}
-        cols={COLS_CONSECUTIVE}
-        loading={loading}
-        note="昨日涨停 + 今日触板，高连板排前"
-      />
-
-      {/* ① 昨日首板今日表现 */}
-      <StockTable
-        title="① 昨日首板 — 今日表现"
-        rows={yesterdayFirst}
-        cols={COLS_YESTERDAY}
-        loading={loading}
-        note="昨日首次涨停（limit_times=1）"
-      />
-
-      {/* ② 昨日连板今日表现 */}
-      <StockTable
-        title="② 昨日连板 — 今日表现"
-        rows={yesterdayConsec}
-        cols={COLS_YESTERDAY}
-        loading={loading}
-        note="昨日连板≥2板，高板数排前"
-      />
-
-      {/* ⑤ 今日触板 */}
-      <StockTable
-        title="⑤ 今日触板（按涨幅）"
-        rows={touchedToday}
-        cols={COLS_TOUCHED}
-        loading={loading}
-        note="9:30后 high ≥ 涨停价"
-      />
+      {/* 详情抽屉 */}
+      {selected && <StockDetail row={selected} onClose={() => setSelected(null)} />}
     </div>
   );
 }
