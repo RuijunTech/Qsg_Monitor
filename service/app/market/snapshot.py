@@ -87,7 +87,13 @@ class TickSnapshotCache:
         open_px = self._open_cache.get(code, tick.open)
 
         # 实时价格（连续竞价用 price，集合竞价用 bid_p1 估算）
-        price = tick.price if tick.price > 0 else tick.bid_p1
+        # 收盘集合竞价（14:57-15:00）：price 冻结，用 bid_p1
+        tick_time = tick.time[:8]
+        is_auction = ("09:15:00" <= tick_time < "09:30:00") or ("14:57:00" <= tick_time < "15:00:01")
+        if is_auction:
+            price = tick.bid_p1 if tick.bid_p1 > 0 else tick.price
+        else:
+            price = tick.price if tick.price > 0 else tick.bid_p1
 
         # 衍生
         pct_chg     = (price / tick.pre_close - 1) * 100 if tick.pre_close > 0 else 0.0

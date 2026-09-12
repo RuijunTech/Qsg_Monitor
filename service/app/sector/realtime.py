@@ -29,16 +29,23 @@ def _classify_session(t: str) -> str:
     """Map HH:MM:SS.mmm tick time string to session label.
 
     Uses tick.time exclusively — no system clock dependency.
+    
+    Sessions:
+    - auction: 09:15-09:30 (opening auction) or 14:57-15:00 (closing auction)
+    - continuous: 09:30-11:30, 13:00-14:57 (continuous trading)
+    - break: 11:30-13:00 (lunch break)
     """
     ts = t[:8]  # strip milliseconds if present
     if "09:15:00" <= ts < "09:30:00":
-        return "auction"
+        return "auction"  # opening auction
     if "09:30:00" <= ts < "11:30:00":
         return "continuous"
     if "11:30:00" <= ts < "13:00:00":
         return "break"
-    if "13:00:00" <= ts < "15:00:01":
+    if "13:00:00" <= ts < "14:57:00":
         return "continuous"
+    if "14:57:00" <= ts < "15:00:01":
+        return "auction"  # closing auction
     return "unknown"
 
 
@@ -96,8 +103,14 @@ def _safe_bid_v1(raw: int, ts_code: str) -> int:
     return masked
 
 
-def _effective_price(price: float, bid_p1: float) -> float:
-    """Return bid_p1 as fallback when price is 0 (auction phase)."""
+def _effective_price(price: float, bid_p1: float, session: str) -> float:
+    """Return effective price for the current session.
+    
+    - Auction (09:15-09:30, 14:57-15:00): use bid_p1 as fallback when price is 0 or stale
+    - Continuous: use latest trade price
+    """
+    if session == "auction":
+        return bid_p1 if bid_p1 > 0.0 else price
     return price if price > 0.0 else bid_p1
 
 
@@ -189,7 +202,7 @@ class RealtimeCache:
         bid_v1 = _safe_bid_v1(tick.bid_v1, ts)
         ask_v1 = _safe_bid_v1(tick.ask_v1, ts)
         session = _classify_session(tick.time)  # tick.time ONLY — no system clock
-        price = _effective_price(tick.price, tick.bid_p1)
+        price = _effective_price(tick.price, tick.bid_p1, session)
 
         # Write scalar fields
         rt.pre_close   = tick.pre_close
