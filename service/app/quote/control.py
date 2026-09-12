@@ -118,6 +118,14 @@ class QuoteControl:
         self._task = None
         self._source = None
 
+    def _reset_cache(self) -> None:
+        """模式切换时清空 market 快照缓存（含 latest_tick_time）。"""
+        try:
+            from ..market import state as market_state
+            market_state.tick_cache.reset()
+        except Exception:  # noqa: BLE001
+            logger.warning("quote control: 重置快照缓存失败")
+
     async def switch(self, mode: str, date: str = "", speed: float = 0.0) -> QuoteModeState:
         """运行时切换模式。live 忽略 date/speed；replay 需要 date（有对应 CSV）。"""
         if mode not in VALID_MODES:
@@ -130,6 +138,8 @@ class QuoteControl:
         async with self._lock:
             source, csv_path = self._build_source(mode, date, speed)
             await self._stop_task()
+            # 切换模式时重置快照缓存，避免上一次回放的最新 tick 时间/数据残留。
+            self._reset_cache()
             self._source = source
             self._task = asyncio.create_task(self._run(source))
             self._state = QuoteModeState(mode=mode, date=date, speed=speed, csv_path=csv_path)

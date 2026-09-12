@@ -279,7 +279,7 @@ export default function MarketTables() {
   return (
     <div>
       <div style={{ fontSize: 12, color: '#aaa', marginBottom: 14 }}>
-        最后更新：{lastUpdate || '—'}（每3秒自动刷新）
+        页面本地时间：{lastUpdate || '—'}（每3秒自动刷新；回放当前时间见顶部模式栏）
       </div>
 
       {/* ③ 开盘涨停（一字板）*/}

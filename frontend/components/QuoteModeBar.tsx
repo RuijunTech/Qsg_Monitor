@@ -10,6 +10,7 @@ interface QuoteMode {
   speed: number;
   csv_path: string;
   running: boolean;
+  latest_tick_time: string;  // 最新 tick 交易所时间（回放当前时间）
   available_dates: string[];
 }
 
@@ -34,14 +35,19 @@ export default function QuoteModeBar() {
       if (!resp.ok) return;
       const data: QuoteMode = await resp.json();
       setState(data);
-      if (!date && data.available_dates.length > 0) setDate(data.available_dates[0]);
+      setDate(prev => prev || (data.available_dates[0] ?? ''));
       if (data.mode === 'replay') setSpeed(data.speed);
     } catch {
       /* 忽略：后端未就绪时静默 */
     }
-  }, [date]);
+  }, []);
 
-  useEffect(() => { load(); }, [load]);
+  // 初次加载 + 定时轮询（让“回放当前时间”随 最新 tick 推进）
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+  }, [load]);
 
   async function switchMode(mode: 'live' | 'replay') {
     setBusy(true);
@@ -67,6 +73,8 @@ export default function QuoteModeBar() {
   }
 
   const isReplay = state?.mode === 'replay';
+  // 回放当前时间 = 最新 tick 交易所时间（去掉毫秒）
+  const tickTime = (state?.latest_tick_time || '').split('.')[0];
   const badge = state?.mode === 'live'
     ? <span style={{ color: '#27ae60', fontWeight: 'bold' }}>● 实时</span>
     : isReplay
@@ -81,6 +89,15 @@ export default function QuoteModeBar() {
     }}>
       <span style={{ fontWeight: 'bold', color: '#555' }}>行情模式</span>
       {badge}
+      {isReplay && (
+        <span style={{
+          display: 'inline-flex', alignItems: 'center', gap: 4,
+          padding: '2px 8px', background: '#fff4e6', border: '1px solid #ffd8a8',
+          borderRadius: 4, color: '#d9480f', fontFamily: 'monospace', fontWeight: 'bold',
+        }}>
+          回放当前时间 {tickTime || '—'}
+        </span>
+      )}
       <span style={{ width: 1, height: 18, background: '#ddd' }} />
 
       <button

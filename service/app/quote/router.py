@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import state as app_state
+from ..market import state as market_state
 from .control import list_replay_dates
 
 router = APIRouter(prefix="/quote", tags=["quote"])
@@ -24,11 +25,14 @@ class ModeSwitchRequest(BaseModel):
 def _state_dict() -> dict:
     ctrl = app_state.quote_control
     if ctrl is None:
-        return {"mode": "unknown", "running": False, "date": "", "speed": 0.0, "csv_path": ""}
+        return {"mode": "unknown", "running": False, "date": "", "speed": 0.0,
+                "csv_path": "", "latest_tick_time": ""}
     s = ctrl.state
     return {
         "mode": s.mode, "date": s.date, "speed": s.speed,
         "csv_path": s.csv_path, "running": s.running,
+        # 最新 tick 交易所时间（回放时即“回放当前时间”，区别于浏览器本地时间）
+        "latest_tick_time": market_state.tick_cache.latest_tick_time,
     }
 
 

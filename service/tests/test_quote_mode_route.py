@@ -20,6 +20,7 @@ def test_get_mode_without_control_returns_unknown():
     assert body["mode"] == "unknown"
     assert body["running"] is False
     assert "available_dates" in body
+    assert "latest_tick_time" in body
 
 
 def test_post_mode_without_control_503():

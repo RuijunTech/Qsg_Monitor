@@ -58,6 +58,9 @@ class TickSnapshotCache:
         self._cache: dict[str, StockSnapshot] = {}  # ts_code → StockSnapshot
         self._ul_cache: dict[str, float] = {}        # code → 首次 upper_limit（当日固定）
         self._open_cache: dict[str, float] = {}      # code → 首次 open（开盘价固定）
+        # 最新 tick 的交易所时间（HH:MM:SS.mmm），取所有 tick 中最大值。
+        # 回放时代表“回放当前时间”，与浏览器本地时间区分。
+        self._latest_tick_time: str = ""
 
     def update(self, tick: "QuoteTick") -> StockSnapshot:
         from ..quote.codes import to_ts_code
@@ -109,6 +112,10 @@ class TickSnapshotCache:
         snap.is_one_word  = is_one_word
         snap.tick_count  += 1
 
+        # 记录全局最新 tick 时间（取最大，避免乱序 tick 回跳）
+        if tick.time and tick.time > self._latest_tick_time:
+            self._latest_tick_time = tick.time
+
         return snap
 
     def get(self, ts_code: str) -> StockSnapshot | None:
@@ -118,11 +125,17 @@ class TickSnapshotCache:
         """返回当前所有快照（只读视图）。"""
         return dict(self._cache)
 
+    @property
+    def latest_tick_time(self) -> str:
+        """最新 tick 的交易所时间；尚无 tick 时为空串。"""
+        return self._latest_tick_time
+
     def reset(self) -> None:
         """日初清空（每日 09:00 前调用）。"""
         self._cache.clear()
         self._ul_cache.clear()
         self._open_cache.clear()
+        self._latest_tick_time = ""
 
     @property
     def count(self) -> int:
