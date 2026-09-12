@@ -66,6 +66,28 @@ def fetch_prev_limit_codes(trade_date: str) -> set[str]:
         return set()
 
 
+def fetch_sector_codes(trade_date: str) -> set[str]:
+    """获取指定交易日所有题材成分股的 6 位代码集合（用于题材指数拟合）。"""
+    try:
+        token = load_token()
+        resp = httpx.post("https://api.tushare.pro", json={
+            "api_name": "kpl_concept_cons",
+            "token": token,
+            "params": {"trade_date": trade_date},
+            "fields": "con_code",
+        }, timeout=30)
+        data = resp.json()["data"]
+        codes = set()
+        for row in data["items"]:
+            con_code = row[0]  # e.g. 000001.SZ
+            if con_code and len(con_code) >= 6:
+                codes.add(con_code.split(".")[0])
+        return codes
+    except Exception as e:
+        print(f"  ⚠ Tushare 题材数据获取失败: {e}，只导出涨停股")
+        return set()
+
+
 # ── quote_export 调用 ─────────────────────────────────────────────────
 QUOTE_EXPORT = "/srv/quote/bin/quote_export"
 
@@ -139,6 +161,7 @@ def main():
     parser.add_argument("--dbdir", required=True, help="MDBX 目录（含 mdbx.dat）")
     parser.add_argument("--out", required=True, help="输出目录")
     parser.add_argument("--prev-date", help="前一交易日，如 20260909（用于打印连板信息）")
+    parser.add_argument("--trade-date", help="当前交易日 YYYYMMDD（用于获取题材成分股，未指定则从 --out 路径推断）")
     parser.add_argument("--keep-full", action="store_true", help="保留全量 CSV（默认删除）")
     args = parser.parse_args()
 
@@ -155,9 +178,21 @@ def main():
         prev_codes = fetch_prev_limit_codes(args.prev_date)
         print(f"  昨日涨停 {len(prev_codes)} 只")
 
+    # 推断当日交易日（用于获取题材成分股）
+    trade_date = args.trade_date
+    if not trade_date:
+        # 从 --out 路径推断，如 /nas/.../20260911/ → 20260911
+        out_basename = os.path.basename(args.out.rstrip('/'))
+        if out_basename.isdigit() and len(out_basename) == 8:
+            trade_date = out_basename
+        else:
+            print("  ⚠ 无法推断交易日期，未指定 --trade-date 且 --out 路径非 YYYYMMDD")
+
     print(f"\n{'='*60}")
     print(f"数据库：{args.dbdir}")
     print(f"输出目录：{args.out}")
+    if trade_date:
+        print(f"交易日期：{trade_date}")
     print(f"{'='*60}")
 
     with tempfile.TemporaryDirectory(prefix="qsg_export_",
@@ -166,20 +201,35 @@ def main():
         print("\n[1/4] 导出全量 tick CSV（临时）...")
         full_tick = run_export(args.dbdir, "tick", tmp_dir)
 
-        # ── Step 2: 扫描找涨停代码 ──────────────────────────────────
-        print("\n[2/4] 扫描涨停标的...")
+        # ── Step 2: 扫描找涨停代码 + 获取题材成分股 ──────────────────
+        print("\n[2/5] 扫描涨停标的...")
         limit_codes = collect_limit_codes(full_tick)
         print(f"  今日触及涨停：{len(limit_codes)} 只")
         print(f"  代码样本：{sorted(limit_codes)[:10]}")
 
         if not limit_codes:
-            print("  未发现涨停标的，退出")
+            print("  未发现涨停标的，但将继续获取题材成分股")
+
+        print("\n[3/5] 获取题材成分股...")
+        sector_codes = set()
+        if trade_date:
+            sector_codes = fetch_sector_codes(trade_date)
+            print(f"  题材成分股：{len(sector_codes)} 只")
+        else:
+            print("  ⚠ 未指定交易日期，跳过题材成分股获取")
+
+        # 合并涨停股 + 题材成分股
+        all_codes = limit_codes | sector_codes
+        print(f"  合并后总计：{len(all_codes)} 只（涨停 {len(limit_codes)} + 题材 {len(sector_codes)}）")
+
+        if not all_codes:
+            print("  未发现任何目标股票，退出")
             sys.exit(0)
 
-        # ── Step 3: 过滤写出 limit_tick.csv ─────────────────────────
+        # ── Step 4: 过滤写出 limit_tick.csv ─────────────────────────
         tick_out = os.path.join(args.out, "limit_tick.csv")
-        print(f"\n[3/4] 过滤 tick → {tick_out}...")
-        n_tick = filter_csv(full_tick, tick_out, limit_codes, code_col="code")
+        print(f"\n[4/5] 过滤 tick → {tick_out}...")
+        n_tick = filter_csv(full_tick, tick_out, all_codes, code_col="code")
         print(f"  写入 {n_tick:,} 条 tick")
 
         if args.keep_full:
@@ -189,11 +239,11 @@ def main():
             print(f"  全量 tick 已保留到 {full_keep}")
         # tempfile.TemporaryDirectory 退出时自动删除 tmp_dir
 
-        # ── Step 4: 导出全量 order，过滤 ────────────────────────────
-        print("\n[4/4] 导出全量 order CSV（临时）并过滤...")
+        # ── Step 5: 导出全量 order，过滤 ────────────────────────────
+        print("\n[5/5] 导出全量 order CSV（临时）并过滤...")
         full_order = run_export(args.dbdir, "order", tmp_dir)
         order_out = os.path.join(args.out, "limit_order.csv")
-        n_order = filter_csv(full_order, order_out, limit_codes, code_col="code")
+        n_order = filter_csv(full_order, order_out, all_codes, code_col="code")
         print(f"  写入 {n_order:,} 条 order")
 
     print(f"\n{'='*60}")

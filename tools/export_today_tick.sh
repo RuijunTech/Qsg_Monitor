@@ -42,6 +42,7 @@ echo "  导出 tick CSV（limit_tick + tick）..." | tee -a "$LOG_FILE"
 "$VENV_PYTHON" -u "$PROJECT_ROOT/tools/export_limit_ticks.py" \
     --dbdir "$TMP_MDBX" \
     --out "$OUT_DIR" \
+    --trade-date "$TRADE_DATE" \
     ${PREV_DATE:+--prev-date "$PREV_DATE"} \
     2>&1 | tee -a "$LOG_FILE"
 
