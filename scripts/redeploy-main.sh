@@ -22,13 +22,13 @@ if [[ -n "$(git -C "$DEV_DIR" status --porcelain)" ]]; then
     exit 1
 fi
 
-echo "▶ [2/4] main fast-forward 到 dev ..."
-# main worktree 可能带有仅存在于 main 的端口配置提交；先确认 dev 是 main 的后代
-if git -C "$MAIN_DIR" merge-base --is-ancestor main dev; then
-    git -C "$MAIN_DIR" merge dev --ff-only
-else
-    echo "✗ main 与 dev 已分叉（main 有 dev 缺失的提交），无法 ff-only 合并。" >&2
-    echo "  请手动处理：git -C $MAIN_DIR log --oneline dev..main" >&2
+echo "▶ [2/4] 将 dev 合并进 main ..."
+# main 带有仅属于 main 的部署提交（端口/systemd/脚本），与 dev 天然分叉，
+# 所以用常规合并而非 ff-only。冲突时中止，保护正在对外的 main。
+if ! git -C "$MAIN_DIR" merge dev --no-edit -m "chore(main): merge dev for redeploy"; then
+    echo "✗ dev→main 合并冲突，已中止。main 服务保持旧版不受影响。" >&2
+    git -C "$MAIN_DIR" merge --abort 2>/dev/null || true
+    echo "  请手动解冲突：git -C $MAIN_DIR merge dev" >&2
     exit 1
 fi
 
