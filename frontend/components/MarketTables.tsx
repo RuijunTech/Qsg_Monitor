@@ -8,6 +8,7 @@ import {
   flexRender,
   createColumnHelper,
   type SortingState,
+  type VisibilityState,
 } from '@tanstack/react-table';
 import { authFetch } from '@/lib/authClient';
 
@@ -63,13 +64,6 @@ const fmtVol = (v?: number) => {
 const shortTime = (t?: string) => (t ? t.slice(0, 5) : '-');
 
 // ── 单元格 ───────────────────────────────────────────────────────────
-const StockCell = ({ code, name }: { code: string; name: string }) => (
-  <span className="inline-flex items-center gap-1">
-    <span className="font-mono font-bold text-[13px]">{code}</span>
-    <span className="text-[12px] text-gray-700">{name}</span>
-  </span>
-);
-
 const PctCell = ({ v }: { v: number }) => (
   <span className="font-mono font-semibold tabular-nums" style={{ color: pctColor(v) }}>
     {pctStr(v)}
@@ -150,9 +144,14 @@ const ch = createColumnHelper<StockRow>();
 
 const COLUMNS = [
   ch.accessor('code', {
-    id: 'stock',
-    header: '股票',
-    cell: (i) => <StockCell code={i.row.original.code} name={i.row.original.name} />,
+    id: 'code',
+    header: '代码',
+    cell: (i) => <span className="font-mono text-[13px] font-bold">{i.getValue()}</span>,
+  }),
+  ch.accessor('name', {
+    id: 'name',
+    header: '名称',
+    cell: (i) => <span className="text-[13px] text-gray-800">{i.getValue()}</span>,
   }),
   ch.accessor('price', {
     header: '现价',
@@ -237,6 +236,21 @@ function matchFilter(row: StockRow, f: FilterKey): boolean {
   }
 }
 
+// ── 密度（行距/列距）────────────────────────────────────────────────
+type Density = 'compact' | 'normal' | 'relaxed';
+
+const CELL_PAD: Record<Density, string> = {
+  compact: 'px-1.5 py-0.5',
+  normal: 'px-3 py-2',
+  relaxed: 'px-4 py-3',
+};
+
+const DENSITY_OPTIONS: { key: Density; label: string }[] = [
+  { key: 'compact', label: '紧凑' },
+  { key: 'normal', label: '默认' },
+  { key: 'relaxed', label: '宽松' },
+];
+
 // ── 数据 hook ────────────────────────────────────────────────────────
 function useMarketStocks() {
   const [stocks, setStocks] = useState<StockRow[]>([]);
@@ -320,7 +334,12 @@ export default function MarketTables() {
   const { stocks, loading, lastUpdate } = useMarketStocks();
   const [filter, setFilter] = useState<FilterKey>('all');
   const [sorting, setSorting] = useState<SortingState>([]);
-  const [columnVisibility, setColumnVisibility] = useState({});
+  const [density, setDensity] = useState<Density>('normal');
+  const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({
+    bid_p1: false,
+    bid_v1: false,
+    auction_status: false,
+  });
   const [selected, setSelected] = useState<StockRow | null>(null);
 
   const filtered = useMemo(
@@ -337,6 +356,8 @@ export default function MarketTables() {
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
   });
+
+  const pad = CELL_PAD[density];
 
   return (
     <div>
@@ -359,6 +380,22 @@ export default function MarketTables() {
           </button>
         ))}
         <span className="mx-1 h-4 w-px bg-gray-200" />
+        {/* 密度调节 */}
+        <div className="flex items-center overflow-hidden rounded border border-gray-200">
+          {DENSITY_OPTIONS.map((d) => (
+            <button
+              key={d.key}
+              onClick={() => setDensity(d.key)}
+              className={
+                'px-2.5 py-1 text-[12px] transition ' +
+                (density === d.key ? 'bg-gray-700 text-white' : 'bg-white text-gray-600 hover:bg-gray-100')
+              }
+            >
+              {d.label}
+            </button>
+          ))}
+        </div>
+        <span className="mx-1 h-4 w-px bg-gray-200" />
         {/* 列设置 */}
         <details className="relative">
           <summary className="cursor-pointer rounded bg-gray-100 px-2.5 py-1 text-[12px] text-gray-600 hover:bg-gray-200">
@@ -371,7 +408,7 @@ export default function MarketTables() {
                   type="checkbox"
                   checked={col.getIsVisible()}
                   onChange={col.getToggleVisibilityHandler()}
-                  disabled={col.id === 'stock'}
+                  disabled={col.id === 'code'}
                 />
                 {typeof col.columnDef.header === 'string' ? col.columnDef.header : col.id}
               </label>
@@ -381,18 +418,18 @@ export default function MarketTables() {
       </div>
 
       {/* 表格 */}
-      <div className="overflow-auto rounded border border-gray-200" style={{ maxHeight: 'calc(100vh - 180px)' }}>
+      <div className="overflow-auto rounded border border-gray-300" style={{ maxHeight: 'calc(100vh - 180px)' }}>
         <table className="w-full border-collapse text-[13px]">
-          <thead className="sticky top-0 z-20 bg-gray-50">
+          <thead className="sticky top-0 z-20">
             {table.getHeaderGroups().map((hg) => (
-              <tr key={hg.id} className="border-b-2 border-gray-200">
+              <tr key={hg.id} className="bg-gray-100">
                 {hg.headers.map((header) => (
                   <th
                     key={header.id}
                     onClick={header.column.getToggleSortingHandler()}
                     className={
-                      'cursor-pointer select-none whitespace-nowrap px-2 py-1.5 text-left font-semibold text-gray-600 ' +
-                      (header.column.id === 'stock' ? 'sticky left-0 z-10 bg-gray-50' : '')
+                      'cursor-pointer select-none whitespace-nowrap border-b-2 border-r border-gray-200 px-3 py-2 text-left font-semibold text-gray-600 last:border-r-0 ' +
+                      (header.column.id === 'code' ? 'sticky left-0 z-10 bg-gray-100' : '')
                     }
                   >
                     <span className="inline-flex items-center gap-0.5">
@@ -408,16 +445,16 @@ export default function MarketTables() {
           </thead>
           <tbody>
             {loading && filtered.length === 0 ? (
-              <tr><td colSpan={COLUMNS.length} className="px-2 py-6 text-center text-gray-400">加载中…</td></tr>
+              <tr><td colSpan={COLUMNS.length} className="border-b border-gray-100 px-3 py-6 text-center text-gray-400">加载中…</td></tr>
             ) : filtered.length === 0 ? (
-              <tr><td colSpan={COLUMNS.length} className="px-2 py-6 text-center text-gray-400">暂无数据（非交易时段或尚未发生）</td></tr>
+              <tr><td colSpan={COLUMNS.length} className="border-b border-gray-100 px-3 py-6 text-center text-gray-400">暂无数据（非交易时段或尚未发生）</td></tr>
             ) : (
               table.getRowModel().rows.map((row) => (
                 <tr
                   key={row.id}
                   onClick={() => setSelected(row.original)}
                   className={
-                    'cursor-pointer border-b border-gray-100 transition hover:bg-blue-50 ' +
+                    'cursor-pointer transition hover:bg-blue-50 ' +
                     (row.index % 2 === 0 ? 'bg-white' : 'bg-gray-50/50')
                   }
                 >
@@ -425,8 +462,8 @@ export default function MarketTables() {
                     <td
                       key={cell.id}
                       className={
-                        'whitespace-nowrap px-2 py-1 ' +
-                        (cell.column.id === 'stock' ? 'sticky left-0 z-10 bg-inherit' : '')
+                        'whitespace-nowrap border-b border-r border-gray-100 last:border-r-0 ' + pad + ' ' +
+                        (cell.column.id === 'code' ? 'sticky left-0 z-10 bg-inherit' : '')
                       }
                     >
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
