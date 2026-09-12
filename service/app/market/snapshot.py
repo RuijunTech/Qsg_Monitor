@@ -66,8 +66,15 @@ class TickSnapshotCache:
         from ..quote.codes import to_ts_code
         ts    = to_ts_code(tick.code)
         code  = tick.code
-        bv1   = int(float(tick.bid_v1)) & 0xFFFFFFFF
-        av1   = int(float(tick.ask_v1)) & 0xFFFFFFFF
+        # Shanghai Exchange: bid_v1/ask_v1 are 100x inflated, divide by 100
+        bv1_raw = int(float(tick.bid_v1)) & 0xFFFFFFFF
+        av1_raw = int(float(tick.ask_v1)) & 0xFFFFFFFF
+        if ts.endswith('.SH'):
+            bv1 = bv1_raw // 100
+            av1 = av1_raw // 100
+        else:
+            bv1 = bv1_raw
+            av1 = av1_raw
 
         # 涨停价首次出现后固定（不随 tick 变化）
         if tick.upper_limit > 0 and code not in self._ul_cache:

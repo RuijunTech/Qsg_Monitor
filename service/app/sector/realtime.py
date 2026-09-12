@@ -6,6 +6,8 @@ Provides:
 
 Domain rules (CRITICAL):
     * bid_v1 / ask_v1 are in SHARES; read with ``& 0xFFFFFFFF`` for int32 overflow.
+    * DATA QUALITY: Shanghai Exchange (.SH) bid_v1/ask_v1 are 100x inflated in raw data.
+      Must divide by 100 to get correct share count. Shenzhen (.SZ) values are correct.
     * upper_limit MUST come from tick.upper_limit — never self-calculated.
     * session classification MUST use tick.time, NOT the system clock.
     * Seal state machine (continuous session only, 9:30+):
@@ -80,9 +82,18 @@ class StockRealtime:
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
-def _safe_bid_v1(raw: int) -> int:
-    """Apply 0xFFFFFFFF mask to handle int32 overflow in bid_v1 / ask_v1."""
-    return int(raw) & 0xFFFFFFFF
+def _safe_bid_v1(raw: int, ts_code: str) -> int:
+    """Apply 0xFFFFFFFF mask and exchange-specific correction.
+    
+    Data quality issue: Shanghai Exchange (.SH) bid_v1/ask_v1 are 100x inflated.
+    - .SH stocks: divide by 100 to get correct share count
+    - .SZ stocks: use raw value (already in shares)
+    """
+    masked = int(raw) & 0xFFFFFFFF
+    # Shanghai Exchange: bid_v1 is 100x too large
+    if ts_code.endswith('.SH'):
+        return masked // 100
+    return masked
 
 
 def _effective_price(price: float, bid_p1: float) -> float:
@@ -175,8 +186,8 @@ class RealtimeCache:
             self._ul_cache[ts] = tick.upper_limit
         ul = self._ul_cache.get(ts, tick.upper_limit)
 
-        bid_v1 = _safe_bid_v1(tick.bid_v1)
-        ask_v1 = _safe_bid_v1(tick.ask_v1)
+        bid_v1 = _safe_bid_v1(tick.bid_v1, ts)
+        ask_v1 = _safe_bid_v1(tick.ask_v1, ts)
         session = _classify_session(tick.time)  # tick.time ONLY — no system clock
         price = _effective_price(tick.price, tick.bid_p1)
 
