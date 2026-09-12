@@ -21,6 +21,9 @@ const SPEED_OPTIONS = [
   { label: '1x', value: 1 },
   { label: '2x', value: 2 },
   { label: '4x', value: 4 },
+  { label: '5x', value: 5 },
+  { label: '10x', value: 10 },
+  { label: '100x', value: 100 },
 ];
 
 /** 行情模式切换条：实时 / 回放（日期 + 加速倍率），运行时热切换（issue #31）。 */
