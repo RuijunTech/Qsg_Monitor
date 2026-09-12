@@ -316,3 +316,14 @@ def get_snapshot(ts_code: str):
     if snap is None:
         return {"ts_code": ts_code, "has_tick": False}
     return {**_snap_to_dict(snap), "has_tick": True}
+
+
+@router.get("/auction-limit-up")
+def get_auction_limit_up() -> dict:
+    """集合竞价涨停列表（09:15-09:25 有效）。
+    
+    返回当前竞价涨停股票，09:25 后清空。
+    """
+    from .auction import get_auction_limit_list
+    stocks = get_auction_limit_list()
+    return {"stocks": stocks, "total": len(stocks)}
