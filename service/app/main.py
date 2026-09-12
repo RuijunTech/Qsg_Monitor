@@ -75,12 +75,13 @@ def build_sector_engine():
 
 
 def _consume_tick(tick) -> None:
-    """单个 tick 的处理：三条件报警 + market 快照缓存 + 题材引擎。
+    """单个 tick 的处理：三条件报警 + market 快照缓存 + 题材引擎 + 集合竞价涨停。
 
     供 QuoteControl 注入；与旧 quote_and_sector_run 的处理顺序一致。
     单步失败不中断整体消费。
     """
     from .market import state as _mkt
+    from .market.auction import update_auction_limit
     from .sector import state as _sector
 
     try:
@@ -90,6 +91,10 @@ def _consume_tick(tick) -> None:
         pass
     try:
         _mkt.tick_cache.update(tick)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        update_auction_limit(tick)
     except Exception:  # noqa: BLE001
         pass
     if _sector.sector_engine is not None:
