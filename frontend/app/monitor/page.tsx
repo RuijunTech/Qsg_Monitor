@@ -7,6 +7,7 @@ import { useSSEStream } from '@/lib/useSSEStream';
 import { useSectorStream } from '@/lib/useSectorStream';
 import { Subscription } from '@/lib/types';
 import MarketTables from '@/components/MarketTables';
+import QuoteModeBar from '@/components/QuoteModeBar';
 
 export default function MonitorPage() {
   const router = useRouter();
@@ -59,6 +60,9 @@ export default function MonitorPage() {
             : <span style={{ color: '#aaa' }}>○ 题材未连接</span>}
         </span>
       </div>
+
+      {/* 行情模式切换条（实时/回放，issue #31） */}
+      <QuoteModeBar />
 
       {/* Tab 切换 */}
       <div style={{ display: 'flex', borderBottom: '1px solid #ddd', marginBottom: 20, gap: 4 }}>

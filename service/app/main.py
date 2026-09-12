@@ -16,10 +16,9 @@ from .ai_generation.routes import router as ai_router
 from .auth.routes import router as auth_router
 from .datasources.routes import router as datasources_router
 from .ingress.mock_source import MockAggregationSource
-from .quote.csv_replay import CsvReplayQuoteSource
-from .quote.live_json import LiveJsonQuoteSource
+from .quote.control import QuoteControl
 from .quote.prev_limit import load_prev_limit_up
-from .quote.runner import QuoteRunner
+from .quote.router import router as quote_router
 from .sse.endpoint import router as sse_router
 from .sector.router import router as sector_router
 from .sector import state as sector_state
@@ -74,43 +73,29 @@ def build_sector_engine():
         return None
 
 
-def build_quote_runner() -> QuoteRunner:
-    """Assemble a QuoteRunner from env vars.
+def _consume_tick(tick) -> None:
+    """单个 tick 的处理：三条件报警 + market 快照缓存 + 题材引擎。
 
-    模式优先级：
-      1. QUOTE_REPLAY_CSV 已设定 → CSV 回放模式（开发测试）
-      2. 否则          → LiveJsonQuoteSource 实时模式（生产，自动断线重连）
-
-    共同环境变量：
-      QUOTE_PREV_DATE   – 昨日交易日，如 '20260909'，用于连板判定（可选）
-    CSV 模式额外：
-      QUOTE_REPLAY_DELAY – tick 间隔秒数，默认 0
-    实时模式额外：
-      QUOTE_LIVE_HOST   – JSON 流地址，默认 127.0.0.1
-      QUOTE_LIVE_PORT   – JSON 流端口，默认 51567
-      QUOTE_LIVE_RETRY  – 断线重连间隔秒数，默认 5
+    供 QuoteControl 注入；与旧 quote_and_sector_run 的处理顺序一致。
+    单步失败不中断整体消费。
     """
-    # 共同：连板所需昨日涨停数据
-    prev_date = os.getenv("QUOTE_PREV_DATE")
-    if prev_date:
-        mapping = load_prev_limit_up(prev_date)
-        state.quote_engine.set_prev_limit_up(mapping)
+    from .market import state as _mkt
+    from .sector import state as _sector
 
-    csv_path = os.getenv("QUOTE_REPLAY_CSV")
-    if csv_path:
-        # 模式 1：CSV 回放
-        delay = float(os.getenv("QUOTE_REPLAY_DELAY", "0"))
-        source: CsvReplayQuoteSource | LiveJsonQuoteSource = CsvReplayQuoteSource(csv_path, delay=delay)
-        logger.info("quote runner: CSV 回放模式  %s  delay=%.3fs", csv_path, delay)
-    else:
-        # 模式 2：实时 JSON 流
-        host = os.getenv("QUOTE_LIVE_HOST", "127.0.0.1")
-        port = int(os.getenv("QUOTE_LIVE_PORT", "51567"))
-        retry = float(os.getenv("QUOTE_LIVE_RETRY", "5"))
-        source = LiveJsonQuoteSource(host=host, port=port, retry_delay=retry)
-        logger.info("quote runner: 实时模式  %s:%s  retry=%.1fs", host, port, retry)
-
-    return QuoteRunner(source, state.quote_engine, state.bus)
+    try:
+        for alert in state.quote_engine.evaluate(tick):
+            state.bus.publish(alert)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        _mkt.tick_cache.update(tick)
+    except Exception:  # noqa: BLE001
+        pass
+    if _sector.sector_engine is not None:
+        try:
+            _sector.sector_engine.process(tick)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @asynccontextmanager
@@ -162,35 +147,16 @@ async def lifespan(app: FastAPI):
         except Exception as exc2:  # noqa: BLE001
             logger.warning("market: 名称字典全部失败(%s)", exc2)
 
-    # 3. tick 流同时驱动 SnapshotCache + SectorEngine
-    async def quote_and_sector_run(runner) -> None:
-        async for tick in runner._source.stream():
-            # 三条件报警
-            try:
-                for alert in runner._engine.evaluate(tick):
-                    runner._bus.publish(alert)
-            except Exception:  # noqa: BLE001
-                pass
-            # tick 快照缓存（market 模块，常驻服务端）
-            try:
-                market_state.tick_cache.update(tick)
-            except Exception:  # noqa: BLE001
-                pass
-            # 题材指数引擎
-            if sector_state.sector_engine is not None:
-                try:
-                    sector_state.sector_engine.process(tick)
-                except Exception:  # noqa: BLE001
-                    pass
+    # 3. tick 流由 QuoteControl 管理（支持运行时 live/replay 热切换，issue #31）
+    state.quote_control = QuoteControl(consume=_consume_tick)
 
     source     = MockAggregationSource(state.bus)
     mock_task  = asyncio.create_task(source.run())
-    qrunner    = build_quote_runner()
-    quote_task = asyncio.create_task(quote_and_sector_run(qrunner))
+    await state.quote_control.start_initial()
     yield
     mock_task.cancel()
-    quote_task.cancel()
-    await asyncio.gather(mock_task, quote_task, return_exceptions=True)
+    await state.quote_control.shutdown()
+    await asyncio.gather(mock_task, return_exceptions=True)
 
 
 def create_app() -> FastAPI:
@@ -216,6 +182,7 @@ def create_app() -> FastAPI:
     app.include_router(datasources_router)
     app.include_router(sector_router)
     app.include_router(market_router)
+    app.include_router(quote_router)
 
     @app.get("/")
     def root() -> dict:

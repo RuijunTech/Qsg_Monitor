@@ -14,6 +14,9 @@ bus = RecordBus()
 store = InMemorySubscriptionStore()
 quote_engine = QuoteConditionEngine()
 
+# 行情运行控制器（issue #31：运行时 live/replay 热切换）；由 lifespan 启动时注入。
+quote_control = None  # type: ignore[assignment]
+
 # M7 AI 生成
 artifact_store = InMemoryArtifactStore()
 catalog = MetadataCatalog()

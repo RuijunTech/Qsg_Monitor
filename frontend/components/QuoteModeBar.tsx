@@ -1,0 +1,122 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { authFetch } from '@/lib/authClient';
+
+// 后端 /quote/mode 返回结构
+interface QuoteMode {
+  mode: string;          // live | replay | unknown
+  date: string;
+  speed: number;
+  csv_path: string;
+  running: boolean;
+  available_dates: string[];
+}
+
+const SPEED_OPTIONS = [
+  { label: '极速', value: 0 },
+  { label: '1x', value: 1 },
+  { label: '2x', value: 2 },
+  { label: '4x', value: 4 },
+];
+
+/** 行情模式切换条：实时 / 回放（日期 + 加速倍率），运行时热切换（issue #31）。 */
+export default function QuoteModeBar() {
+  const [state, setState] = useState<QuoteMode | null>(null);
+  const [date, setDate] = useState('');
+  const [speed, setSpeed] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const resp = await authFetch('/quote/mode');
+      if (!resp.ok) return;
+      const data: QuoteMode = await resp.json();
+      setState(data);
+      if (!date && data.available_dates.length > 0) setDate(data.available_dates[0]);
+      if (data.mode === 'replay') setSpeed(data.speed);
+    } catch {
+      /* 忽略：后端未就绪时静默 */
+    }
+  }, [date]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function switchMode(mode: 'live' | 'replay') {
+    setBusy(true);
+    setError('');
+    try {
+      const body = mode === 'replay' ? { mode, date, speed } : { mode };
+      const resp = await authFetch('/quote/mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!resp.ok) {
+        const detail = await resp.json().catch(() => ({}));
+        setError(detail.detail || `切换失败 (${resp.status})`);
+        return;
+      }
+      setState(await resp.json());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const isReplay = state?.mode === 'replay';
+  const badge = state?.mode === 'live'
+    ? <span style={{ color: '#27ae60', fontWeight: 'bold' }}>● 实时</span>
+    : isReplay
+      ? <span style={{ color: '#e67e22', fontWeight: 'bold' }}>● 回放 {state?.date} {state?.speed ? `${state.speed}x` : '极速'}</span>
+      : <span style={{ color: '#aaa' }}>○ 未就绪</span>;
+
+  return (
+    <div style={{
+      display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
+      padding: '8px 12px', background: '#f7f9fb', border: '1px solid #e3e8ee',
+      borderRadius: 6, marginBottom: 16, fontSize: 13,
+    }}>
+      <span style={{ fontWeight: 'bold', color: '#555' }}>行情模式</span>
+      {badge}
+      <span style={{ width: 1, height: 18, background: '#ddd' }} />
+
+      <button
+        onClick={() => switchMode('live')}
+        disabled={busy}
+        style={btnStyle(state?.mode === 'live')}
+      >实时</button>
+
+      <select value={date} onChange={(e) => setDate(e.target.value)} style={selStyle}>
+        {(state?.available_dates ?? []).length === 0 && <option value="">无回放数据</option>}
+        {(state?.available_dates ?? []).map(d => <option key={d} value={d}>{d}</option>)}
+      </select>
+
+      <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))} style={selStyle}>
+        {SPEED_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+
+      <button
+        onClick={() => switchMode('replay')}
+        disabled={busy || !date}
+        style={btnStyle(isReplay)}
+      >回放此日</button>
+
+      {busy && <span style={{ color: '#888' }}>切换中…</span>}
+      {error && <span style={{ color: '#c0392b' }}>{error}</span>}
+    </div>
+  );
+}
+
+const btnStyle = (active: boolean): React.CSSProperties => ({
+  padding: '4px 12px', cursor: 'pointer', fontSize: 13,
+  border: '1px solid', borderColor: active ? '#2980b9' : '#ccc',
+  color: active ? '#fff' : '#333', background: active ? '#2980b9' : '#fff',
+  borderRadius: 4,
+});
+
+const selStyle: React.CSSProperties = {
+  padding: '4px 6px', fontSize: 13, border: '1px solid #ccc', borderRadius: 4,
+};
