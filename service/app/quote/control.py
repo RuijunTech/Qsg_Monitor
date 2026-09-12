@@ -210,6 +210,12 @@ class QuoteControl:
                 app_state.quote_engine.set_prev_limit_up(load_prev_limit_up(prev_date))
             except Exception:  # noqa: BLE001
                 logger.warning("quote control: 加载昨日涨停失败 prev_date=%s", prev_date)
+
+        # 开盘检查清单（异步调用，不阻塞启动）
+        today = os.getenv("SECTOR_TODAY", "")
+        if today:
+            asyncio.create_task(self._run_open_checklist(today))
+
         async with self._lock:
             if csv_env and Path(csv_env).exists():
                 speed = float(os.getenv("QUOTE_REPLAY_SPEED", "0"))
@@ -222,6 +228,13 @@ class QuoteControl:
             self._source = source
             self._task = asyncio.create_task(self._run(source))
             logger.info("quote control: 初始模式 %s（csv=%s）", self._state.mode, self._state.csv_path)
+
+    async def _run_open_checklist(self, trade_date: str) -> None:
+        from ..ops.checklist import run_open_checklist
+        try:
+            await asyncio.to_thread(run_open_checklist, trade_date)
+        except Exception:  # noqa: BLE001
+            logger.exception("quote control: 开盘检查清单失败 date=%s", trade_date)
 
     async def shutdown(self) -> None:
         async with self._lock:

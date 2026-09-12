@@ -19,6 +19,7 @@ from .ingress.mock_source import MockAggregationSource
 from .quote.control import QuoteControl
 from .quote.prev_limit import load_prev_limit_up
 from .quote.router import router as quote_router
+from .ops.router import router as ops_router
 from .sse.endpoint import router as sse_router
 from .sector.router import router as sector_router
 from .sector import state as sector_state
@@ -183,6 +184,7 @@ def create_app() -> FastAPI:
     app.include_router(sector_router)
     app.include_router(market_router)
     app.include_router(quote_router)
+    app.include_router(ops_router)
 
     @app.get("/")
     def root() -> dict:
