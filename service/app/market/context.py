@@ -48,7 +48,8 @@ def load_prev_limit(prev_date: str) -> dict[str, int]:
     market_state.prev_limit_down.clear()
     prev_up_times: dict[str, int] = {}
     try:
-        rows = query_local("limit_list_d", {"trade_date": prev_date}, _PREV_LIMIT_FIELDS)
+        # tushare_db 不支持 fields 过滤，总是返回所有字段
+        rows = query_local("limit_list_d", {"trade_date": prev_date})
         for r in rows:
             if r.get("limit") == "U":
                 if r.get("limit_times") is not None:
@@ -71,7 +72,8 @@ def load_stock_names() -> None:
     from .tushare_local import query_local
 
     try:
-        rows = query_local("stock_basic", {"list_status": "L"}, ["ts_code", "name", "symbol"])
+        # tushare_db 不支持 fields 过滤，总是返回所有字段
+        rows = query_local("stock_basic", {"list_status": "L"})
         market_state.stock_names = {r["ts_code"]: r["name"] for r in rows if r.get("name")}
         logger.info("context: 股票名称字典 %d 条（tushare_db 本地）", len(market_state.stock_names))
     except Exception as exc:  # noqa: BLE001
