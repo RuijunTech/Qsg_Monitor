@@ -19,6 +19,9 @@ node_modules/
 *.local
 .env.local
 frontend/.env.*.local
+# 实际环境配置（含密钥/对外端口），只保留 .env.example 作模板
+service/.env.main
+service/.env.dev
 
 # SDD 工作区（临时调度产物）
 .superpowers/
