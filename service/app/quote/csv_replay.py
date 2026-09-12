@@ -37,11 +37,61 @@ def parse_tick_time_ms(t: str) -> int | None:
         return None
 
 
+class ReplayControl:
+    """回放运行时控制（暂停/继续 + 极速快进到指定时刻）。
+
+    - paused：暂停时 source 阻塞在 wait_if_paused，不再吐 tick。
+    - seek_to_ms：目标时刻（当日毫秒）；未达时 source 极速回放（不 sleep），
+      到达后自动暂停。“快进到某时刻”用回放而非直提，保证中途状态正确。
+    """
+
+    def __init__(self) -> None:
+        self._resume = asyncio.Event()
+        self._resume.set()  # 默认非暂停
+        self.seek_to_ms: int | None = None
+
+    @property
+    def paused(self) -> bool:
+        return not self._resume.is_set()
+
+    def pause(self) -> None:
+        self._resume.clear()
+
+    def resume(self) -> None:
+        self.seek_to_ms = None
+        self._resume.set()
+
+    def seek(self, target_ms: int) -> None:
+        """设定极速快进目标；同时解除暂停以便 source 开始推进。"""
+        self.seek_to_ms = target_ms
+        self._resume.set()
+
+    async def wait_if_paused(self) -> None:
+        await self._resume.wait()
+
+    def is_seeking(self) -> bool:
+        return self.seek_to_ms is not None
+
+    def reached_seek(self, cur_ms: int | None) -> bool:
+        """当前 tick 是否已到达/越过快进目标；到达则暂停并清除目标。"""
+        if self.seek_to_ms is None or cur_ms is None:
+            return False
+        if cur_ms >= self.seek_to_ms:
+            self.seek_to_ms = None
+            self._resume.clear()  # 到达目标后自动暂停
+            return True
+        return False
+
+
 class CsvReplayQuoteSource(QuoteSource):
-    def __init__(self, csv_path: str, delay: float = 0.0, speed: float = 0.0) -> None:
+    def __init__(
+        self, csv_path: str, delay: float = 0.0, speed: float = 0.0,
+        control: "ReplayControl | None" = None,
+    ) -> None:
         self._csv_path = csv_path
         self._delay = delay
         self._speed = speed
+        self._control = control
 
     async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
         prev_ms: int | None = None
@@ -51,16 +101,23 @@ class CsvReplayQuoteSource(QuoteSource):
                 tick = parse_tick_row(row)
                 if tick is None:  # quote_export 每 5 万行插入的重复列头行
                     continue
-                await self._pace(tick, prev_ms)
                 cur_ms = parse_tick_time_ms(tick.time)
+                # 暂停：阻塞到被 resume/seek 唤醒
+                if self._control is not None:
+                    await self._control.wait_if_paused()
+                await self._pace(tick, prev_ms, cur_ms)
                 if cur_ms is not None:
                     prev_ms = cur_ms
                 yield tick
+                # 快进到达目标时刻：本 tick 已吐出，随即自动暂停
+                if self._control is not None:
+                    self._control.reached_seek(cur_ms)
 
-    async def _pace(self, tick: QuoteTick, prev_ms: int | None) -> None:
-        """按配置节奏 sleep：speed 优先（按 tick.time 差值 / speed），否则固定 delay。"""
+    async def _pace(self, tick: QuoteTick, prev_ms: int | None, cur_ms: int | None) -> None:
+        """按配置节奏 sleep；快进（seeking）时不 sleep（极速）。"""
+        if self._control is not None and self._control.is_seeking():
+            return
         if self._speed > 0:
-            cur_ms = parse_tick_time_ms(tick.time)
             if prev_ms is not None and cur_ms is not None and cur_ms > prev_ms:
                 gap = (cur_ms - prev_ms) / 1000.0 / self._speed
                 await asyncio.sleep(min(gap, MAX_GAP_SECONDS))

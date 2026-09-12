@@ -44,6 +44,9 @@ def test_resolve_replay_csv(tmp_path):
 async def test_switch_to_replay_runs_and_consumes(tmp_path, monkeypatch):
     root = _make_replay_root(tmp_path, ["20260911"])
     monkeypatch.setattr(ctrl_mod, "REPLAY_ROOT", root)
+    # 避免切换时走真实 Tushare 上下文加载
+    import app.market.context as ctx
+    monkeypatch.setattr(ctx, "load_for_trade_date", lambda d: None)
 
     seen = []
     control = QuoteControl(consume=lambda tick: seen.append(tick.code))
@@ -75,3 +78,43 @@ async def test_switch_replay_missing_data(tmp_path, monkeypatch):
     control = QuoteControl(consume=lambda t: None)
     with pytest.raises(FileNotFoundError):
         await control.switch("replay", date="20260101", speed=1.0)
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_seek(tmp_path, monkeypatch):
+    root = _make_replay_root(tmp_path, ["20260911"])
+    monkeypatch.setattr(ctrl_mod, "REPLAY_ROOT", root)
+    import app.market.context as ctx
+    monkeypatch.setattr(ctx, "load_for_trade_date", lambda d: None)
+
+    control = QuoteControl(consume=lambda t: None)
+    await control.switch("replay", date="20260911", speed=0.0)
+
+    st = await control.pause()
+    assert st.paused is True
+    st = await control.resume()
+    assert st.paused is False
+
+    st = await control.seek("09:31")
+    assert st.seeking is True or st.paused is True  # seek 中或已到达
+    await control.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_seek_rejects_when_not_replay():
+    control = QuoteControl(consume=lambda t: None)
+    with pytest.raises(ValueError):
+        await control.seek("09:31")
+
+
+@pytest.mark.asyncio
+async def test_seek_rejects_bad_time(tmp_path, monkeypatch):
+    root = _make_replay_root(tmp_path, ["20260911"])
+    monkeypatch.setattr(ctrl_mod, "REPLAY_ROOT", root)
+    import app.market.context as ctx
+    monkeypatch.setattr(ctx, "load_for_trade_date", lambda d: None)
+    control = QuoteControl(consume=lambda t: None)
+    await control.switch("replay", date="20260911", speed=0.0)
+    with pytest.raises(ValueError):
+        await control.seek("not-a-time")
+    await control.shutdown()

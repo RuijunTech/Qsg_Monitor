@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from .csv_replay import CsvReplayQuoteSource
+from .csv_replay import CsvReplayQuoteSource, ReplayControl, parse_tick_time_ms
 from .live_json import LiveJsonQuoteSource
 from .prev_limit import load_prev_limit_up
 from .source import QuoteSource
@@ -30,6 +30,17 @@ REPLAY_ROOT = Path(os.getenv("QUOTE_REPLAY_ROOT", "/nas/qsg_monitor/csv/live-quo
 REPLAY_FILE_CANDIDATES = ("limit_tick.csv", "tick.csv", "tick_100k.csv")
 
 VALID_MODES = ("live", "replay")
+
+
+def _normalize_time(t: str) -> str:
+    """把 HH:MM / HH:MM:SS 补全为 HH:MM:SS.000 供 parse_tick_time_ms 解析。"""
+    t = t.strip()
+    parts = t.split(":")
+    if len(parts) == 2:
+        return f"{parts[0]}:{parts[1]}:00.000"
+    if len(parts) == 3 and "." not in parts[2]:
+        return f"{t}.000"
+    return t
 
 
 def list_replay_dates(root: Path | None = None) -> list[str]:
@@ -65,6 +76,8 @@ class QuoteModeState:
     speed: float = 0.0
     csv_path: str = ""
     running: bool = False
+    paused: bool = False
+    seeking: bool = False
 
 
 class QuoteControl:
@@ -79,13 +92,17 @@ class QuoteControl:
         self._source: Optional[QuoteSource] = None
         self._state = QuoteModeState()
         self._lock = asyncio.Lock()
+        self._replay_ctl: Optional[ReplayControl] = None
 
     @property
     def state(self) -> QuoteModeState:
         s = self._state
+        rc = self._replay_ctl
         return QuoteModeState(
-            mode=s.mode, date=s.date, speed=s.speed,
-            csv_path=s.csv_path, running=self._task is not None and not self._task.done(),
+            mode=s.mode, date=s.date, speed=s.speed, csv_path=s.csv_path,
+            running=self._task is not None and not self._task.done(),
+            paused=rc.paused if rc is not None else False,
+            seeking=rc.is_seeking() if rc is not None else False,
         )
 
     def _build_source(self, mode: str, date: str, speed: float) -> tuple[QuoteSource, str]:
@@ -94,8 +111,10 @@ class QuoteControl:
             csv_path = resolve_replay_csv(date, REPLAY_ROOT)
             if csv_path is None:
                 raise FileNotFoundError(f"回放数据不存在：{REPLAY_ROOT / date}")
-            return CsvReplayQuoteSource(str(csv_path), speed=speed), str(csv_path)
+            self._replay_ctl = ReplayControl()
+            return CsvReplayQuoteSource(str(csv_path), speed=speed, control=self._replay_ctl), str(csv_path)
         # live
+        self._replay_ctl = None
         host = os.getenv("QUOTE_LIVE_HOST", "127.0.0.1")
         port = int(os.getenv("QUOTE_LIVE_PORT", "51567"))
         retry = float(os.getenv("QUOTE_LIVE_RETRY", "5"))
@@ -140,12 +159,45 @@ class QuoteControl:
             await self._stop_task()
             # 切换模式时重置快照缓存，避免上一次回放的最新 tick 时间/数据残留。
             self._reset_cache()
+            # 回放：按所选交易日加载对应上下文（前一交易日连板集合 + 题材成分）。
+            if mode == "replay":
+                await self._load_replay_context(date)
             self._source = source
             self._task = asyncio.create_task(self._run(source))
             self._state = QuoteModeState(mode=mode, date=date, speed=speed, csv_path=csv_path)
             logger.info("quote control: 切换到 %s（date=%s speed=%s csv=%s）",
                         mode, date, speed, csv_path)
             return self.state
+
+    async def _load_replay_context(self, trade_date: str) -> None:
+        """按回放交易日加载上下文（阻塞调用放到线程避免卡事件循环）。"""
+        from ..market.context import load_for_trade_date
+        try:
+            await asyncio.to_thread(load_for_trade_date, trade_date)
+        except Exception:  # noqa: BLE001
+            logger.exception("quote control: 加载回放上下文失败 date=%s", trade_date)
+
+    async def pause(self) -> QuoteModeState:
+        """暂停回放（仅 replay 有效）。"""
+        if self._replay_ctl is not None:
+            self._replay_ctl.pause()
+        return self.state
+
+    async def resume(self) -> QuoteModeState:
+        """继续回放。"""
+        if self._replay_ctl is not None:
+            self._replay_ctl.resume()
+        return self.state
+
+    async def seek(self, target_time: str) -> QuoteModeState:
+        """极速快进到指定时刻（HH:MM 或 HH:MM:SS）后自动暂停（仅 replay）。"""
+        if self._replay_ctl is None:
+            raise ValueError("当前非回放模式，不支持快进")
+        target_ms = parse_tick_time_ms(_normalize_time(target_time))
+        if target_ms is None:
+            raise ValueError(f"目标时刻非法：{target_time!r}（应为 HH:MM 或 HH:MM:SS）")
+        self._replay_ctl.seek(target_ms)
+        return self.state
 
     async def start_initial(self) -> None:
         """按环境变量决定启动模式（兼容旧 .env）：有 QUOTE_REPLAY_CSV → replay，否则 live。"""

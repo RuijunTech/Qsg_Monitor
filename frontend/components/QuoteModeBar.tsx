@@ -10,6 +10,8 @@ interface QuoteMode {
   speed: number;
   csv_path: string;
   running: boolean;
+  paused: boolean;
+  seeking: boolean;
   latest_tick_time: string;  // 最新 tick 交易所时间（回放当前时间）
   available_dates: string[];
 }
@@ -26,6 +28,7 @@ export default function QuoteModeBar() {
   const [state, setState] = useState<QuoteMode | null>(null);
   const [date, setDate] = useState('');
   const [speed, setSpeed] = useState(0);
+  const [seekTime, setSeekTime] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -49,19 +52,18 @@ export default function QuoteModeBar() {
     return () => clearInterval(t);
   }, [load]);
 
-  async function switchMode(mode: 'live' | 'replay') {
+  async function post(path: string, body?: object) {
     setBusy(true);
     setError('');
     try {
-      const body = mode === 'replay' ? { mode, date, speed } : { mode };
-      const resp = await authFetch('/quote/mode', {
+      const resp = await authFetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: body ? JSON.stringify(body) : undefined,
       });
       if (!resp.ok) {
         const detail = await resp.json().catch(() => ({}));
-        setError(detail.detail || `切换失败 (${resp.status})`);
+        setError(detail.detail || `操作失败 (${resp.status})`);
         return;
       }
       setState(await resp.json());
@@ -72,13 +74,22 @@ export default function QuoteModeBar() {
     }
   }
 
+  function switchMode(mode: 'live' | 'replay') {
+    return post('/quote/mode', mode === 'replay' ? { mode, date, speed } : { mode });
+  }
+
   const isReplay = state?.mode === 'replay';
+  const paused = state?.paused === true;
+  const seeking = state?.seeking === true;
   // 回放当前时间 = 最新 tick 交易所时间（去掉毫秒）
   const tickTime = (state?.latest_tick_time || '').split('.')[0];
   const badge = state?.mode === 'live'
     ? <span style={{ color: '#27ae60', fontWeight: 'bold' }}>● 实时</span>
     : isReplay
-      ? <span style={{ color: '#e67e22', fontWeight: 'bold' }}>● 回放 {state?.date} {state?.speed ? `${state.speed}x` : '极速'}</span>
+      ? <span style={{ color: '#e67e22', fontWeight: 'bold' }}>
+          ● 回放 {state?.date} {state?.speed ? `${state.speed}x` : '极速'}
+          {seeking ? ' · 快进中' : paused ? ' · 已暂停' : ''}
+        </span>
       : <span style={{ color: '#aaa' }}>○ 未就绪</span>;
 
   return (
@@ -121,7 +132,29 @@ export default function QuoteModeBar() {
         style={btnStyle(isReplay)}
       >回放此日</button>
 
-      {busy && <span style={{ color: '#888' }}>切换中…</span>}
+      {isReplay && (
+        <>
+          <span style={{ width: 1, height: 18, background: '#ddd' }} />
+          {paused
+            ? <button onClick={() => post('/quote/resume')} disabled={busy} style={btnStyle(false)}>▶ 继续</button>
+            : <button onClick={() => post('/quote/pause')} disabled={busy} style={btnStyle(false)}>∣∣ 暂停</button>}
+          <input
+            type="text"
+            value={seekTime}
+            onChange={(e) => setSeekTime(e.target.value)}
+            placeholder="HH:MM"
+            style={{ ...selStyle, width: 70, fontFamily: 'monospace' }}
+          />
+          <button
+            onClick={() => post('/quote/seek', { time: seekTime })}
+            disabled={busy || !seekTime}
+            style={btnStyle(false)}
+            title="极速回放到此时刻后暂停"
+          >⏩ 快进至</button>
+        </>
+      )}
+
+      {busy && <span style={{ color: '#888' }}>处理中…</span>}
       {error && <span style={{ color: '#c0392b' }}>{error}</span>}
     </div>
   );

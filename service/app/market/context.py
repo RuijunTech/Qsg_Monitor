@@ -1,0 +1,138 @@
+"""按交易日加载市场上下文：昨日涨停/跌停 + 全市场股票名称。
+
+live 与 replay 共用。replay 切换到某交易日时，用该日的"昨日"(前一交易日)重新加载
+连板判定所需的涨停集合，保证回放上下文与所选日期一致（issue #31 问题3）。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from ..quote.codes import to_ts_code
+from . import state as market_state
+
+logger = logging.getLogger(__name__)
+
+_PREV_LIMIT_FIELDS = [
+    "ts_code", "name", "close", "pct_chg",
+    "limit_times", "limit", "open_times", "first_time",
+]
+
+
+def prev_trade_date(trade_date: str) -> Optional[str]:
+    """返回 trade_date 的前一交易日（YYYYMMDD）；失败返回 None。"""
+    try:
+        from ..sector.tushare_client import TushareClient, load_token
+        client = TushareClient(load_token())
+        # 取 trade_date 之前最近 2 个交易日，[0] 是 trade_date 本身或最近日
+        dates = client.get_trade_dates("20260101", trade_date, n=2)
+        client.close()
+        # dates 降序：[trade_date, prev_date, ...]，前一交易日是索引 1
+        if len(dates) >= 2:
+            return dates[1]
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("context: 计算前一交易日失败 trade_date=%s (%s)", trade_date, exc)
+        return None
+
+
+def load_prev_limit(prev_date: str) -> dict[str, int]:
+    """加载 prev_date 收盘涨停/跌停到 market_state，并返回 {ts_code: limit_times}。
+
+    优先本地 tushare_db（127.0.0.1:8000），失败降级为空。
+    """
+    from .tushare_local import query_local
+
+    market_state.prev_limit_up.clear()
+    market_state.prev_limit_down.clear()
+    prev_up_times: dict[str, int] = {}
+    try:
+        rows = query_local("limit_list_d", {"trade_date": prev_date}, _PREV_LIMIT_FIELDS)
+        for r in rows:
+            if r.get("limit") == "U":
+                if r.get("limit_times") is not None:
+                    r["limit_times"] = int(r["limit_times"])
+                market_state.prev_limit_up[r["ts_code"]] = r
+                prev_up_times[r["ts_code"]] = r.get("limit_times") or 1
+            elif r.get("limit") == "D":
+                market_state.prev_limit_down[r["ts_code"]] = r
+        logger.info("context: 昨日涨停=%d 跌停=%d (prev_date=%s)",
+                    len(market_state.prev_limit_up), len(market_state.prev_limit_down), prev_date)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("context: 加载昨日涨跌停失败 prev_date=%s (%s)", prev_date, exc)
+    return prev_up_times
+
+
+def load_stock_names() -> None:
+    """加载全市场股票名称到 market_state（幂等，已加载则跳过）。"""
+    if market_state.stock_names:
+        return
+    from .tushare_local import query_local
+
+    try:
+        rows = query_local("stock_basic", {"list_status": "L"}, ["ts_code", "name", "symbol"])
+        market_state.stock_names = {r["ts_code"]: r["name"] for r in rows if r.get("name")}
+        logger.info("context: 股票名称字典 %d 条（tushare_db 本地）", len(market_state.stock_names))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("context: 本地读取名称失败(%s)，尝试直接回源", exc)
+        try:
+            from ..sector.tushare_client import TushareClient, load_token
+            client = TushareClient(load_token())
+            rows = client.fetch("stock_basic", {"list_status": "L"}, "ts_code,name,symbol")
+            client.close()
+            market_state.stock_names = {r["ts_code"]: r["name"] for r in rows if r.get("name")}
+            logger.info("context: 名称字典回源完成 %d 条", len(market_state.stock_names))
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("context: 名称字典全部失败(%s)", exc2)
+
+
+def load_for_trade_date(trade_date: str) -> None:
+    """回放某交易日时加载对应上下文：前一交易日的连板集合 + 名称字典 + 题材引擎。
+
+    - 昨日涨停写入 market_state 与 quote_engine（连板判定）。
+    - 题材引擎按 trade_date 重建（成分/热度以该日为准）。
+    失败均降级，不阻断回放。
+    """
+    from .. import state as app_state
+
+    load_stock_names()
+
+    prev = prev_trade_date(trade_date)
+    if prev:
+        prev_up_times = load_prev_limit(prev)
+        try:
+            app_state.quote_engine.set_prev_limit_up(prev_up_times)
+        except Exception:  # noqa: BLE001
+            logger.warning("context: 写入 quote_engine 连板集合失败")
+
+    _rebuild_sector_engine(trade_date)
+
+
+def _rebuild_sector_engine(today: str) -> None:
+    """按指定交易日重建 SectorEngine（题材成分/热度以该日为准）。"""
+    from ..sector import state as sector_state
+    try:
+        from ..sector.tushare_client import TushareClient, load_token
+        from ..sector.topic_window import TopicWindow
+        from ..sector.hist_cache import HistCache
+        from ..sector.engine import SectorEngine
+        import os
+
+        token = load_token()
+        client = TushareClient(token)
+        window_days = int(os.getenv("SECTOR_WINDOW", "10"))
+        trade_dates = client.get_trade_dates("20260101", today, n=5)
+        if not trade_dates:
+            logger.warning("context: 题材重建无交易日 today=%s", today)
+            client.close()
+            return
+        limit_date = trade_dates[1] if len(trade_dates) > 1 else trade_dates[0]
+        tw = TopicWindow.build(client, today=today, window_days=window_days)
+        hc = HistCache.build(client, trade_dates=trade_dates, limit_date=limit_date)
+        fmv = {ts: h.float_mv for ts, h in hc.data.items()}
+        client.close()
+        sector_state.sector_engine = SectorEngine(topic_window=tw, hist_cache=hc, float_mv_map=fmv)
+        logger.info("context: 题材引擎按 %s 重建完成，题材=%d", today, len(tw.topics))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("context: 题材引擎重建失败 today=%s (%s)", today, exc)

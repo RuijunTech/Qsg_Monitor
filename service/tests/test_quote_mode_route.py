@@ -21,6 +21,8 @@ def test_get_mode_without_control_returns_unknown():
     assert body["running"] is False
     assert "available_dates" in body
     assert "latest_tick_time" in body
+    assert body["paused"] is False
+    assert body["seeking"] is False
 
 
 def test_post_mode_without_control_503():
@@ -40,6 +42,8 @@ def test_post_mode_switch_replay(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setattr(ctrl_mod, "REPLAY_ROOT", tmp_path)
+    import app.market.context as ctx
+    monkeypatch.setattr(ctx, "load_for_trade_date", lambda d: None)
     state.quote_control = QuoteControl(consume=lambda t: None)
     try:
         client = TestClient(app)
