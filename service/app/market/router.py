@@ -327,3 +327,89 @@ def get_auction_limit_up() -> dict:
     from .auction import get_auction_limit_list
     stocks = get_auction_limit_list()
     return {"stocks": stocks, "total": len(stocks)}
+
+
+@router.get("/stocks")
+def list_stocks() -> dict:
+    """统一行情列表：合并所有关注股票的完整字段（issue #33）。
+
+    关注集合 = 昨日涨停 ∪ 今日触板/封板/一字板 ∪ 竞价涨停。
+    每行合并：market 快照 + sector 实时（封板状态机）+ 连板 + 题材/新闻 + 竞价。
+    """
+    cache = mkt.tick_cache.get_all()
+    rt_all = {}
+    eng = sector_state.sector_engine
+    if eng is not None:
+        try:
+            rt_all = eng.all_rt()
+        except Exception:  # noqa: BLE001
+            rt_all = {}
+
+    # 关注集合
+    watch: set[str] = set(mkt.prev_limit_up.keys())
+    watch |= set(mkt.auction_limit_up.keys())
+    for ts, snap in cache.items():
+        if snap.is_touched or snap.is_sealed or snap.is_one_word:
+            watch.add(ts)
+
+    stocks = [_build_stock_row(ts, cache.get(ts), rt_all.get(ts)) for ts in watch]
+    # 排序：封板优先 → 涨幅降序
+    stocks.sort(key=lambda x: (not x["is_sealed"], -x["pct_chg"]))
+    return {"stocks": stocks, "total": len(stocks)}
+
+
+def _build_stock_row(ts_code: str, snap, rt) -> dict:
+    """合并单只股票的关注字段（snapshot + realtime + 连板 + 题材 + 竞价）。"""
+    row: dict = {
+        "ts_code": ts_code,
+        "code": snap.code if snap else ts_code.split(".")[0],
+        "name": _get_name(ts_code),
+        "has_tick": snap is not None,
+        # 价格
+        "price": snap.price if snap else 0.0,
+        "pct_chg": snap.pct_chg if snap else 0.0,
+        "upper_limit": snap.upper_limit if snap else 0.0,
+        "prev_close": snap.pre_close if snap else 0.0,
+        "open": snap.open if snap else 0.0,
+        "high": snap.high if snap else 0.0,
+        "low": snap.low if snap else 0.0,
+        # 盘口
+        "bid_p1": snap.bid_p1 if snap else 0.0,
+        "bid_v1": snap.bid_v1 if snap else 0,
+        "ask_p1": snap.ask_p1 if snap else 0.0,
+        "ask_v1": snap.ask_v1 if snap else 0,
+        # 封板（状态机优先来自 sector realtime）
+        "seal_state": (getattr(rt, "seal_state", "") or "") if rt else (snap.seal_state if snap else ""),
+        "seal_amount": round(snap.seal_amount / 1e4, 1) if snap else 0.0,  # 万元
+        "first_touch_time": getattr(rt, "first_touch_time", "") if rt else "",
+        "first_seal_time": getattr(rt, "first_seal_time", "") if rt else "",
+        # 形态
+        "is_touched": snap.is_touched if snap else False,
+        "is_sealed": snap.is_sealed if snap else False,
+        "is_one_word": snap.is_one_word if snap else False,
+        # 连板
+        "limit_times": mkt.prev_limit_up.get(ts_code, {}).get("limit_times") or 0,
+        "prev_close_hist": mkt.prev_limit_up.get(ts_code, {}).get("close") or 0.0,
+    }
+
+    # 进板阶段（昨日连板 + 今日触板 → N进M）
+    prev_times = row["limit_times"]
+    if prev_times >= 1:
+        today_n = prev_times + 1
+        row["prev_times"] = prev_times
+        row["today_n"] = today_n
+        row["stage"] = f"{prev_times}进{today_n}" if row["is_touched"] else f"昨日{prev_times}板"
+    else:
+        row["prev_times"] = 0
+        row["today_n"] = 0
+        row["stage"] = ""
+
+    # 竞价涨停状态
+    row["auction_status"] = ts_code in mkt.auction_limit_up
+
+    # 题材 + 新闻
+    topics, news = _get_topics_and_news(ts_code)
+    row["topics"] = topics
+    row["news"] = news
+
+    return row

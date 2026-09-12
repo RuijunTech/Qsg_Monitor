@@ -80,6 +80,10 @@ class SectorEngine:
         _merge_rt(result, rt)
         return result
 
+    def all_rt(self) -> dict[str, "StockRealtime"]:
+        """返回所有实时缓存（只读副本），供统一行情端点合并。"""
+        return self._rt_cache.get_all()
+
     def all_indices(self) -> dict:
         """返回所有已缓存指数快照（只读副本）。"""
         return self._idx_engine.all_indices()

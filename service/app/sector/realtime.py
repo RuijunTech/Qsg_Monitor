@@ -185,6 +185,10 @@ class RealtimeCache:
     def get(self, ts_code: str) -> StockRealtime | None:
         return self._cache.get(ts_code)
 
+    def get_all(self) -> dict[str, StockRealtime]:
+        """返回所有已缓存股票的实时状态（只读副本）。"""
+        return dict(self._cache)
+
     def reset(self) -> None:
         """Clear all intraday state (call at daily restart)."""
         self._cache.clear()
