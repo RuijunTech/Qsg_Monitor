@@ -22,6 +22,9 @@ class QuoteTick(BaseModel):
     upper_limit: float
     lower_limit: float
     recv_idx: int
+    # 累计成交量和成交额（用于计算增量）
+    acc_volume: int = 0      # 累计成交量（股）
+    acc_turover: float = 0.0 # 累计成交额（元）
     # 买卖一档
     bid_p1: float = 0.0   # 委买价一档
     bid_v1: int   = 0     # 委买量一档（股，非手）

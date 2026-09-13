@@ -2,7 +2,8 @@
 
 支持：
 - 创建 bars_1m 表
-- 批量插入 bar 数据
+- 批量插入 bar 数据（从 DataFrame）
+- DuckDB 直接从 CSV 聚合（零内存占用）
 - 按 code + 时间范围查询
 """
 
@@ -44,7 +45,7 @@ class BarStorage:
             """)
 
     def insert_bars(self, bars: pd.DataFrame, trade_date: str):
-        """批量插入 bar 数据
+        """批量插入 bar 数据（使用 INSERT OR REPLACE 避免重复键冲突）
         
         Args:
             bars: DataFrame with columns: code, time, open, high, low, close, volume, amount
@@ -59,10 +60,8 @@ class BarStorage:
         bars = bars[['code', 'trade_date', 'time', 'open', 'high', 'low', 'close', 'volume', 'amount']]
         
         with duckdb.connect(str(self.db_path)) as con:
-            # 删除当日旧数据（支持重新聚合）
-            con.execute("DELETE FROM bars_1m WHERE trade_date = ?", [trade_date])
-            # 插入新数据
-            con.execute("INSERT INTO bars_1m SELECT * FROM bars")
+            # 使用 INSERT OR REPLACE 避免重复键冲突（流式聚合会多次调用）
+            con.execute("INSERT OR REPLACE INTO bars_1m SELECT * FROM bars")
 
     def query_bars(
         self,
@@ -108,3 +107,82 @@ class BarStorage:
             """).df()
         
         return result['trade_date'].tolist() if not result.empty else []
+    
+    def aggregate_from_csv_direct(self, csv_path: Path, trade_date: str) -> int:
+        """DuckDB 直接从 CSV 聚合（零内存占用，适合大文件）
+        
+        Args:
+            csv_path: CSV 文件路径
+            trade_date: 交易日期 YYYYMMDD
+        
+        Returns:
+            聚合的 bar 数量
+        """
+        with duckdb.connect(str(self.db_path)) as con:
+            # 删除当日旧数据
+            con.execute("DELETE FROM bars_1m WHERE trade_date = ?", [trade_date])
+            
+            # DuckDB 直接扫描 CSV 并聚合（流式处理，不加载到内存）
+            con.execute(f"""
+                INSERT INTO bars_1m
+                WITH tick_data AS (
+                    SELECT 
+                        code,
+                        substr(CAST(time AS VARCHAR), 1, 5) || ':00' as minute,
+                        time,
+                        price,
+                        high,
+                        low,
+                        acc_volume,
+                        acc_turover,
+                        ROW_NUMBER() OVER (PARTITION BY code, substr(CAST(time AS VARCHAR), 1, 5) ORDER BY time ASC) as first_row,
+                        ROW_NUMBER() OVER (PARTITION BY code, substr(CAST(time AS VARCHAR), 1, 5) ORDER BY time DESC) as last_row
+                    FROM read_csv_auto('{csv_path}', types={{'code': 'VARCHAR'}})
+                ),
+                minute_bars AS (
+                    SELECT
+                        code,
+                        minute,
+                        MAX(CASE WHEN first_row = 1 THEN price END) as open,
+                        MAX(high) as high,
+                        MIN(low) as low,
+                        MAX(CASE WHEN last_row = 1 THEN price END) as close,
+                        MAX(acc_volume) as max_volume,
+                        MAX(acc_turover) as max_amount
+                    FROM tick_data
+                    GROUP BY code, minute
+                ),
+                with_increments AS (
+                    SELECT
+                        code,
+                        minute,
+                        open,
+                        high,
+                        low,
+                        close,
+                        max_volume - LAG(max_volume, 1, 0) OVER (PARTITION BY code ORDER BY minute) as volume,
+                        max_amount - LAG(max_amount, 1, 0) OVER (PARTITION BY code ORDER BY minute) as amount
+                    FROM minute_bars
+                )
+                SELECT
+                    code,
+                    '{trade_date}' as trade_date,
+                    minute as time,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                    amount
+                FROM with_increments
+                ORDER BY code, time
+            """)
+            
+            # 获取插入的行数
+            result = con.execute("""
+                SELECT COUNT(*) as count
+                FROM bars_1m
+                WHERE trade_date = ?
+            """, [trade_date]).fetchone()
+            
+            return result[0] if result else 0

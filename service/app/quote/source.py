@@ -24,6 +24,8 @@ def parse_tick_row(row: dict[str, str]) -> QuoteTick | None:
         upper_limit=float(row["upper_limit"]),
         lower_limit=float(row["lower_limit"]),
         recv_idx=int(row["recv_idx"]),
+        acc_volume=int(row.get("acc_volume") or 0),
+        acc_turover=float(row.get("acc_turover") or 0),
         bid_p1=float(row.get("bid_p1") or 0),
         bid_v1=int(float(row.get("bid_v1") or 0)) & 0xFFFFFFFF,  # int32→uint32
         ask_p1=float(row.get("ask_p1") or 0),
