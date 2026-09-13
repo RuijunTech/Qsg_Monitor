@@ -42,6 +42,9 @@ export interface StockRow {
   today_n: number;
   stage: string;
   auction_status: boolean;
+  // #49 集合竞价挂单强弱
+  pending_vol_spread: number | null;  // 挂单量差（股）
+  pending_amt_spread: number | null;  // 挂单金额差（万元）
   topics: string[];
   news: string;
 }
@@ -174,8 +177,18 @@ const COLUMNS = [
     cell: (i) => <SealTag s={i.getValue()} />,
   }),
   ch.accessor('seal_amount', {
-    header: '封单金额',
-    cell: (i) => <span className="font-mono text-[12px] font-semibold text-red-600 tabular-nums">{fmtAmt(i.getValue())}</span>,
+    header: '封单/挂单差',
+    cell: (i) => {
+      const row = i.row.original;
+      // 集合竞价时显示挂单金额差
+      if (row.auction_status && row.pending_amt_spread !== null) {
+        const val = row.pending_amt_spread;
+        const color = val > 0 ? 'text-red-600' : val < 0 ? 'text-green-600' : 'text-gray-600';
+        return <span className={`font-mono text-[12px] font-semibold ${color} tabular-nums`}>{fmtAmt(val)}</span>;
+      }
+      // 连续竞价时显示封单金额
+      return <span className="font-mono text-[12px] font-semibold text-red-600 tabular-nums">{fmtAmt(i.getValue())}</span>;
+    },
   }),
   ch.accessor('bid_p1', {
     header: '买一价',

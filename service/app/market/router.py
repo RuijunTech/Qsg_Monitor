@@ -137,6 +137,9 @@ def _snap_to_dict(snap) -> dict:
         "is_one_word": snap.is_one_word,
         "seal_state":  snap.seal_state,
         "tick_count":  snap.tick_count,
+        # #49 集合竞价挂单强弱
+        "pending_vol_spread": snap.pending_vol_spread,
+        "pending_amt_spread": snap.pending_amt_spread,
     }
 
 

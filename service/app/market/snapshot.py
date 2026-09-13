@@ -33,12 +33,17 @@ class StockSnapshot:
     bid_v1:        int   = 0    # 买一量（股）
     ask_p1:        float = 0.0
     ask_v1:        int   = 0
+    bid_v2:        int   = 0    # 买二量（#49 集合竞价挂单强弱）
+    ask_v2:        int   = 0    # 卖二量
     # 衍生字段（每 tick 更新）
     pct_chg:       float = 0.0  # 实时涨幅 %
     seal_amount:   float = 0.0  # 封单金额 = bid_p1 × bid_v1（元）
     is_touched:    bool  = False # 今日曾触板（high >= upper_limit）
     is_sealed:     bool  = False # 当前封板（price >= ul AND bid_v1 > 0）
     is_one_word:   bool  = False # 开盘一字板（open >= upper_limit）
+    # 集合竞价挂单强弱（#49，仅 auction_status 时有值）
+    pending_vol_spread: int | None   = None  # 挂单量差（bid_v2 - ask_v2）
+    pending_amt_spread: float | None = None  # 挂单金额差（万元）
     # 封板状态（来自 SectorEngine realtime cache，可选）
     seal_state:    str   = ""
     # tick 计数，用于调试
@@ -69,12 +74,18 @@ class TickSnapshotCache:
         # Shanghai Exchange: bid_v1/ask_v1 are 100x inflated, divide by 100
         bv1_raw = int(float(tick.bid_v1)) & 0xFFFFFFFF
         av1_raw = int(float(tick.ask_v1)) & 0xFFFFFFFF
+        bv2_raw = int(float(tick.bid_v2)) & 0xFFFFFFFF
+        av2_raw = int(float(tick.ask_v2)) & 0xFFFFFFFF
         if ts.endswith('.SH'):
             bv1 = bv1_raw // 100
             av1 = av1_raw // 100
+            bv2 = bv2_raw // 100
+            av2 = av2_raw // 100
         else:
             bv1 = bv1_raw
             av1 = av1_raw
+            bv2 = bv2_raw
+            av2 = av2_raw
 
         # 涨停价首次出现后固定（不随 tick 变化）
         if tick.upper_limit > 0 and code not in self._ul_cache:
@@ -102,6 +113,14 @@ class TickSnapshotCache:
         seal_amount = tick.bid_p1 * bv1 if is_sealed else 0.0
         is_one_word = (open_px >= ul > 0)
 
+        # 集合竞价挂单强弱（#49）
+        pending_vol_spread: int | None = None
+        pending_amt_spread: float | None = None
+        if is_auction and tick.bid_p1 == tick.ask_p1 == ul > 0:
+            # 集合竞价涨停：买一 = 卖一 = 涨停价
+            pending_vol_spread = bv2 - av2
+            pending_amt_spread = pending_vol_spread * tick.bid_p1 / 10000  # 万元
+
         if ts not in self._cache:
             self._cache[ts] = StockSnapshot(ts_code=ts, code=code)
 
@@ -118,11 +137,15 @@ class TickSnapshotCache:
         snap.bid_v1       = bv1
         snap.ask_p1       = tick.ask_p1
         snap.ask_v1       = av1
+        snap.bid_v2       = bv2
+        snap.ask_v2       = av2
         snap.pct_chg      = round(pct_chg, 2)
         snap.seal_amount  = seal_amount
         snap.is_touched   = is_touched
         snap.is_sealed    = is_sealed
         snap.is_one_word  = is_one_word
+        snap.pending_vol_spread = pending_vol_spread
+        snap.pending_amt_spread = pending_amt_spread
         snap.tick_count  += 1
 
         # 记录全局最新 tick 时间（取最大，避免乱序 tick 回跳）
