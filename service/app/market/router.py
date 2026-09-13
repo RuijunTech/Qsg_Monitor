@@ -416,3 +416,37 @@ def _build_stock_row(ts_code: str, snap, rt) -> dict:
     row["news"] = news
 
     return row
+
+
+@router.get("/bars")
+def get_bars(
+    code: str,
+    trade_date: str,
+    start_time: str | None = None,
+    end_time: str | None = None
+) -> dict:
+    """查询指定股票的分钟 K 线数据
+    
+    Args:
+        code: 股票代码（6位）
+        trade_date: 交易日期 YYYYMMDD
+        start_time: 起始时间 HH:MM:SS，默认 09:15:00
+        end_time: 结束时间 HH:MM:SS，默认 15:00:00
+    
+    Returns:
+        {"code": "600519", "trade_date": "20260911", "bars": [{time, open, high, low, close, volume, amount}, ...]}
+    """
+    from .bar_storage import BarStorage
+    
+    storage = BarStorage()
+    bars_df = storage.query_bars(code, trade_date, start_time, end_time)
+    
+    # DataFrame → list of dict
+    bars = bars_df.to_dict('records') if not bars_df.empty else []
+    
+    return {
+        "code": code,
+        "trade_date": trade_date,
+        "bars": bars,
+        "total": len(bars)
+    }
