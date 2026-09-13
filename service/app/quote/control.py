@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 
 # 回放 CSV 根目录：<root>/<YYYYMMDD>/<file>
 REPLAY_ROOT = Path(os.getenv("QUOTE_REPLAY_ROOT", "/nas/qsg_monitor/csv/live-quote"))
-# 回放文件优先级：涨停子集优先（体积小），无则退回全量 tick。
-REPLAY_FILE_CANDIDATES = ("limit_tick.csv", "tick.csv", "tick_100k.csv")
+# 回放文件优先级：全量 tick 优先（支持全市场回放），无则退回涨停子集。
+REPLAY_FILE_CANDIDATES = ("tick.csv", "limit_tick.csv", "tick_100k.csv")
 
 VALID_MODES = ("live", "replay")
 
