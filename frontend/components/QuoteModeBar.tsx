@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { authFetch } from '@/lib/authClient';
 
 // 后端 /quote/mode 返回结构
@@ -34,6 +34,7 @@ export default function QuoteModeBar() {
   const [seekTime, setSeekTime] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const isFirstLoadRef = useRef(true);
 
   const load = useCallback(async () => {
     try {
@@ -42,7 +43,11 @@ export default function QuoteModeBar() {
       const data: QuoteMode = await resp.json();
       setState(data);
       setDate(prev => prev || (data.available_dates[0] ?? ''));
-      if (data.mode === 'replay') setSpeed(data.speed);
+      // 只在首次加载时同步 speed，后续轮询不覆盖用户选择（fix #47）
+      if (data.mode === 'replay' && isFirstLoadRef.current) {
+        setSpeed(data.speed);
+        isFirstLoadRef.current = false;
+      }
     } catch {
       /* 忽略：后端未就绪时静默 */
     }
