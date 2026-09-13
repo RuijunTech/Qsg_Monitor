@@ -10,6 +10,7 @@
   "dependencies": {
     "@tailwindcss/postcss": "^4.3.3",
     "@tanstack/react-table": "^8.21.3",
+    "lightweight-charts": "^5.2.1",
     "next": "^15.1.0",
     "postcss": "^8.5.28",
     "react": "^19.0.0",

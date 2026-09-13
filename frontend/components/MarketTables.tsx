@@ -11,6 +11,7 @@ import {
   type VisibilityState,
 } from '@tanstack/react-table';
 import { authFetch } from '@/lib/authClient';
+import StockChart from './StockChart';
 
 // ── 类型（与后端 /market/stocks 返回一致）────────────────────────────
 export interface StockRow {
@@ -294,6 +295,24 @@ function useMarketStocks() {
 
 // ── 详情抽屉（点行展开，走势图占位 #34）─────────────────────────────
 function StockDetail({ row, onClose }: { row: StockRow | null; onClose: () => void }) {
+  const [bars, setBars] = useState<any[]>([]);
+  const [loadingBars, setLoadingBars] = useState(false);
+
+  // 加载 K 线数据
+  useEffect(() => {
+    if (!row) return;
+    
+    setLoadingBars(true);
+    fetch(`/api/market/bars?code=${row.code}&trade_date=20260911`)
+      .then(res => res.json())
+      .then(data => setBars(data.bars || []))
+      .catch(err => {
+        console.error('加载 K 线数据失败:', err);
+        setBars([]);
+      })
+      .finally(() => setLoadingBars(false));
+  }, [row]);
+
   if (!row) return null;
   const kv: [string, React.ReactNode][] = [
     ['代码', <span key="c" className="font-mono">{row.ts_code}</span>],
@@ -324,9 +343,15 @@ function StockDetail({ row, onClose }: { row: StockRow | null; onClose: () => vo
         </div>
         <button onClick={onClose} className="text-gray-400 hover:text-gray-600">✕</button>
       </div>
-      {/* 走势图占位（#34 分钟 bar 数据层落地后接入） */}
-      <div className="flex h-40 items-center justify-center border-b border-gray-100 bg-gray-50 text-[12px] text-gray-400">
-        当日走势图（分钟K线待 #34 bar 数据层）
+      {/* 走势图（#34 分钟 K 线） */}
+      <div className="border-b border-gray-100 bg-white p-4">
+        {loadingBars ? (
+          <div className="flex h-64 items-center justify-center text-gray-400">
+            加载中...
+          </div>
+        ) : (
+          <StockChart code={row.code} tradeDate="20260911" bars={bars} height={280} />
+        )}
       </div>
       <div className="flex-1 overflow-y-auto p-4">
         <dl className="space-y-2">
