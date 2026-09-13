@@ -31,7 +31,9 @@ class QuoteTick(BaseModel):
     ask_p1: float = 0.0   # 委卖价一档
     ask_v1: int   = 0     # 委卖量一档（股，非手）
     # 买卖二档（#49 集合竞价挂单强弱）
+    bid_p2: float = 0.0   # 委买价二档
     bid_v2: int   = 0     # 委买量二档
+    ask_p2: float = 0.0   # 委卖价二档
     ask_v2: int   = 0     # 委卖量二档
 
 

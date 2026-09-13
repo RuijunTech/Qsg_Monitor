@@ -275,6 +275,12 @@ class StreamingBarAggregator:
         
         self.windows[key].add_tick(tick)
         
+        # 实时更新内存存储（未完成 bar）
+        from .memory_bar_store import memory_bar_store
+        current_bar = self.windows[key].to_bar()
+        current_bar['completed'] = False
+        await memory_bar_store.update_current_bar(tick.code, self.trade_date, current_bar)
+        
         # 检查是否需要 flush 已完成的分钟
         if self.last_minute is not None and minute > self.last_minute:
             await self._flush_completed_windows(minute)
@@ -283,6 +289,8 @@ class StreamingBarAggregator:
     
     async def _flush_completed_windows(self, current_minute: str):
         """flush 所有已完成的分钟窗口"""
+        from .memory_bar_store import memory_bar_store
+        
         completed = [
             (key, win) for key, win in self.windows.items()
             if key[1] < current_minute
@@ -290,7 +298,12 @@ class StreamingBarAggregator:
         
         for key, window in completed:
             bar = window.to_bar()
+            bar['completed'] = True
+            
+            # 同时写入 DuckDB 和内存存储
             await self.bar_sink.write(bar)
+            await memory_bar_store.save_completed_bar(key[0], self.trade_date, bar)
+            
             del self.windows[key]
     
     async def _flush_all_windows(self):

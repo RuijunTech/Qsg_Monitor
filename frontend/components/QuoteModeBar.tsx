@@ -9,6 +9,7 @@ interface QuoteMode {
   date: string;
   speed: number;
   csv_path: string;
+  data_type?: string;    // "full" | "limit_only" | "test" | "missing" | "live"
   running: boolean;
   paused: boolean;
   seeking: boolean;
@@ -28,9 +29,28 @@ const SPEED_OPTIONS = [
 
 /** 行情模式切换条：实时 / 回放（日期 + 加速倍率），运行时热切换（issue #31）。 */
 export default function QuoteModeBar() {
-  const [state, setState] = useState<QuoteMode | null>(null);
-  const [date, setDate] = useState('');
-  const [speed, setSpeed] = useState(0);
+  // 从 localStorage 恢复状态
+  const [state, setState] = useState<QuoteMode | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const saved = localStorage.getItem('quote_mode_state');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  
+  const [date, setDate] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return localStorage.getItem('quote_mode_date') || '';
+  });
+  
+  const [speed, setSpeed] = useState(() => {
+    if (typeof window === 'undefined') return 0;
+    const saved = localStorage.getItem('quote_mode_speed');
+    return saved ? Number(saved) : 0;
+  });
+  
   const [seekTime, setSeekTime] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -42,6 +62,12 @@ export default function QuoteModeBar() {
       if (!resp.ok) return;
       const data: QuoteMode = await resp.json();
       setState(data);
+      
+      // 保存到 localStorage
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('quote_mode_state', JSON.stringify(data));
+      }
+      
       setDate(prev => prev || (data.available_dates[0] ?? ''));
       // 只在首次加载时同步 speed，后续轮询不覆盖用户选择（fix #47）
       if (data.mode === 'replay' && isFirstLoadRef.current) {
@@ -59,6 +85,19 @@ export default function QuoteModeBar() {
     const t = setInterval(load, 2000);
     return () => clearInterval(t);
   }, [load]);
+  
+  // 保存 date 和 speed 到 localStorage
+  useEffect(() => {
+    if (typeof window !== 'undefined' && date) {
+      localStorage.setItem('quote_mode_date', date);
+    }
+  }, [date]);
+  
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('quote_mode_speed', String(speed));
+    }
+  }, [speed]);
 
   async function post(path: string, body?: object) {
     setBusy(true);
@@ -142,6 +181,25 @@ export default function QuoteModeBar() {
 
       {isReplay && (
         <>
+          <span style={{ width: 1, height: 18, background: '#ddd' }} />
+          
+          {/* 数据源显示 */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11 }}>
+            <div style={{ color: '#666' }}>
+              数据源: {state?.csv_path ? state.csv_path.split('/').pop() : '-'}
+            </div>
+            {state?.data_type === 'limit_only' && (
+              <div style={{ color: '#d9480f', fontWeight: 'bold' }}>
+                ⚠️ 降级模式（仅涨停股票）
+              </div>
+            )}
+            {state?.data_type === 'test' && (
+              <div style={{ color: '#f59f00', fontWeight: 'bold' }}>
+                ⚠️ 测试数据（前10万条）
+              </div>
+            )}
+          </div>
+          
           <span style={{ width: 1, height: 18, background: '#ddd' }} />
           {paused
             ? <button onClick={() => post('/quote/resume')} disabled={busy} style={btnStyle(false)}>▶ 继续</button>

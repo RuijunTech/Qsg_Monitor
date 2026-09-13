@@ -26,6 +26,7 @@ from .sector import state as sector_state
 from .market.router import router as market_router
 from .market import state as market_state
 from .subscriptions.routes import router as subs_router
+from .system.health import router as system_router
 
 logger = logging.getLogger(__name__)
 
@@ -75,13 +76,14 @@ def build_sector_engine():
 
 
 def _consume_tick(tick) -> None:
-    """单个 tick 的处理：三条件报警 + market 快照缓存 + 题材引擎 + 集合竞价涨停。
+    """单个 tick 的处理：三条件报警 + market 快照缓存 + 题材引擎 + 集合竞价涨停 + K线聚合。
 
     供 QuoteControl 注入；与旧 quote_and_sector_run 的处理顺序一致。
     单步失败不中断整体消费。
     """
     from .market import state as _mkt
     from .market.auction import update_auction_limit
+    from .market.async_bar_cache import async_bar_aggregator
     from .sector import state as _sector
 
     try:
@@ -102,6 +104,10 @@ def _consume_tick(tick) -> None:
             _sector.sector_engine.process(tick)
         except Exception:  # noqa: BLE001
             pass
+    try:
+        async_bar_aggregator.update(tick)  # 异步，不阻塞
+    except Exception:  # noqa: BLE001
+        pass
 
 
 @asynccontextmanager
@@ -190,6 +196,7 @@ def create_app() -> FastAPI:
     app.include_router(market_router)
     app.include_router(quote_router)
     app.include_router(ops_router)
+    app.include_router(system_router)
 
     @app.get("/")
     def root() -> dict:

@@ -22,6 +22,7 @@ export default function MonitorPage() {
     const t = getToken();
     if (!t) { router.push('/login'); return; }
     setToken(t);
+    refreshSubs();
   }, [router]);
 
   async function refreshSubs() {
@@ -61,7 +62,7 @@ export default function MonitorPage() {
         </span>
       </div>
 
-      {/* 行情模式切换条（实时/回放，issue #31） */}
+      {/* 行情模式切换条（实时/回放，统一控制，issue #31） */}
       <QuoteModeBar />
 
       {/* Tab 切换 */}
@@ -76,7 +77,9 @@ export default function MonitorPage() {
       </div>
 
       {/* ── Tab: 市场列表 ── */}
-      {activeTab === 'market' && <MarketTables />}
+      {activeTab === 'market' && (
+        <MarketTables />
+      )}
 
       {/* ── Tab: 题材指数 ── */}
       {activeTab === 'sector' && (

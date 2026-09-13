@@ -2,14 +2,14 @@
  * 股票分钟 K 线图组件（#34）
  * 
  * 使用 Lightweight Charts 渲染分钟 bar 数据
- * 功能：缩放、十字光标、时间范围选择
+ * 功能：缩放、十字光标、实时更新（2秒轮询）
  */
 
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
 import { createChart } from 'lightweight-charts';
-import type { IChartApi, CandlestickData, Time } from 'lightweight-charts';
+import type { IChartApi, Time } from 'lightweight-charts';
 
 interface Bar {
   time: string;  // "HH:MM:SS"
@@ -24,22 +24,47 @@ interface Bar {
 interface StockChartProps {
   code: string;
   tradeDate: string;
-  bars: Bar[];
   height?: number;
 }
 
-export default function StockChart({ code, tradeDate, bars, height = 400 }: StockChartProps) {
+export default function StockChart({ code, tradeDate, height = 400 }: StockChartProps) {
   const chartContainerRef = useRef<HTMLDivElement>(null);
-  const chartRef = useRef<any>(null);
-  const [loading, setLoading] = useState(false);
+  const chartRef = useRef<IChartApi | null>(null);
+  const seriesRef = useRef<any>(null);
+  const [bars, setBars] = useState<Bar[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [lastUpdate, setLastUpdate] = useState<string>('');
 
+  // 实时轮询 bar 数据（2秒间隔）
   useEffect(() => {
-    if (!chartContainerRef.current || bars.length === 0) return;
+    const fetchBars = async () => {
+      try {
+        const res = await fetch(
+          `/api/market/bars?code=${code}&trade_date=${tradeDate}&start_time=09:30:00&end_time=15:00:00`
+        );
+        const data = await res.json();
+        setBars(data.bars || []);
+        setLastUpdate(new Date().toLocaleTimeString());
+        setLoading(false);
+      } catch (err) {
+        console.error('获取 K 线失败:', err);
+        setLoading(false);
+      }
+    };
 
-    // 创建图表
+    fetchBars(); // 立即获取一次
+    const interval = setInterval(fetchBars, 2000); // 每 2 秒刷新
+
+    return () => clearInterval(interval);
+  }, [code, tradeDate]);
+
+  // 初始化图表（只创建一次）
+  useEffect(() => {
+    if (!chartContainerRef.current) return;
+
     const chart = createChart(chartContainerRef.current, {
       width: chartContainerRef.current.clientWidth,
-      height,
+      height: height,
       layout: {
         background: { color: '#ffffff' },
         textColor: '#333',
@@ -48,20 +73,12 @@ export default function StockChart({ code, tradeDate, bars, height = 400 }: Stoc
         vertLines: { color: '#f0f0f0' },
         horzLines: { color: '#f0f0f0' },
       },
-      crosshair: {
-        mode: 1, // 正常十字光标
-      },
       timeScale: {
         timeVisible: true,
         secondsVisible: false,
-        borderColor: '#d1d4dc',
       },
-      rightPriceScale: {
-        borderColor: '#d1d4dc',
-      },
-    } as any);
+    });
 
-    // 添加 K 线序列
     const candlestickSeries = (chart as any).addCandlestickSeries({
       upColor: '#ef5350',
       downColor: '#26a69a',
@@ -70,21 +87,8 @@ export default function StockChart({ code, tradeDate, bars, height = 400 }: Stoc
       wickDownColor: '#26a69a',
     });
 
-    // 转换数据格式
-    const chartData: any[] = bars.map(bar => ({
-      time: `${tradeDate.slice(0,4)}-${tradeDate.slice(4,6)}-${tradeDate.slice(6,8)} ${bar.time}`,
-      open: bar.open,
-      high: bar.high,
-      low: bar.low,
-      close: bar.close,
-    }));
-
-    candlestickSeries.setData(chartData);
-
-    // 自适应
-    (chart as any).timeScale().fitContent();
-
     chartRef.current = chart;
+    seriesRef.current = candlestickSeries;
 
     // 响应式调整
     const handleResize = () => {
@@ -100,8 +104,34 @@ export default function StockChart({ code, tradeDate, bars, height = 400 }: Stoc
     return () => {
       window.removeEventListener('resize', handleResize);
       chart.remove();
+      chartRef.current = null;
+      seriesRef.current = null;
     };
-  }, [code, tradeDate, bars, height]);
+  }, [height]);
+
+  // 更新图表数据
+  useEffect(() => {
+    if (!seriesRef.current || bars.length === 0) return;
+
+    const chartData = bars.map(bar => ({
+      time: `${tradeDate.slice(0,4)}-${tradeDate.slice(4,6)}-${tradeDate.slice(6,8)} ${bar.time}` as Time,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+    }));
+
+    seriesRef.current.setData(chartData);
+    chartRef.current?.timeScale().fitContent();
+  }, [bars, tradeDate]);
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center h-full text-gray-400">
+        加载 K 线中...
+      </div>
+    );
+  }
 
   if (bars.length === 0) {
     return (
@@ -113,10 +143,19 @@ export default function StockChart({ code, tradeDate, bars, height = 400 }: Stoc
 
   return (
     <div className="relative">
-      <div className="mb-2 text-sm text-gray-600">
-        {code} - {tradeDate} ({bars.length} 根 bar)
+      <div className="mb-2 text-sm text-gray-600 flex justify-between items-center">
+        <span>
+          {code} - {tradeDate} ({bars.length} 根 bar)
+        </span>
+        <span className="text-xs text-gray-400">
+          实时更新 · 最后刷新: {lastUpdate}
+        </span>
       </div>
-      <div ref={chartContainerRef} className="border border-gray-200 rounded" />
+      <div 
+        ref={chartContainerRef} 
+        className="border border-gray-200 rounded" 
+        style={{ height: `${height}px` }}
+      />
     </div>
   );
 }

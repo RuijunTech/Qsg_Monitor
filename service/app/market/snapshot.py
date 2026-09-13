@@ -33,7 +33,9 @@ class StockSnapshot:
     bid_v1:        int   = 0    # 买一量（股）
     ask_p1:        float = 0.0
     ask_v1:        int   = 0
-    bid_v2:        int   = 0    # 买二量（#49 集合竞价挂单强弱）
+    bid_p2:        float = 0.0  # 买二价（#49 集合竞价挂单强弱）
+    bid_v2:        int   = 0    # 买二量
+    ask_p2:        float = 0.0  # 卖二价
     ask_v2:        int   = 0    # 卖二量
     # 衍生字段（每 tick 更新）
     pct_chg:       float = 0.0  # 实时涨幅 %
@@ -118,8 +120,12 @@ class TickSnapshotCache:
         pending_amt_spread: float | None = None
         if is_auction and tick.bid_p1 == tick.ask_p1 == ul > 0:
             # 集合竞价涨停：买一 = 卖一 = 涨停价
-            pending_vol_spread = bv2 - av2
-            pending_amt_spread = pending_vol_spread * tick.bid_p1 / 10000  # 万元
+            # 使用买一+买二 vs 卖一+卖二 计算强弱
+            pending_vol_spread = (bv1 + bv2) - (av1 + av2)
+            # 金额差（万元）= (买一价*买一量 + 买二价*买二量) - (卖一价*卖一量 + 卖二价*卖二量)
+            bid_amt = (tick.bid_p1 * bv1 + tick.bid_p2 * bv2) / 10000
+            ask_amt = (tick.ask_p1 * av1 + tick.ask_p2 * av2) / 10000
+            pending_amt_spread = bid_amt - ask_amt
 
         if ts not in self._cache:
             self._cache[ts] = StockSnapshot(ts_code=ts, code=code)
@@ -137,7 +143,9 @@ class TickSnapshotCache:
         snap.bid_v1       = bv1
         snap.ask_p1       = tick.ask_p1
         snap.ask_v1       = av1
+        snap.bid_p2       = tick.bid_p2
         snap.bid_v2       = bv2
+        snap.ask_p2       = tick.ask_p2
         snap.ask_v2       = av2
         snap.pct_chg      = round(pct_chg, 2)
         snap.seal_amount  = seal_amount

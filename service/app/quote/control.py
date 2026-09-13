@@ -57,14 +57,45 @@ def list_replay_dates(root: Path | None = None) -> list[str]:
     return sorted(dates, reverse=True)
 
 
-def resolve_replay_csv(date: str, root: Path = REPLAY_ROOT) -> Optional[Path]:
-    """按候选优先级返回某日期的回放 CSV 路径；找不到返回 None。"""
+def resolve_replay_csv(date: str, root: Path = REPLAY_ROOT) -> tuple[Optional[Path], str]:
+    """按候选优先级返回某日期的回放 CSV 路径；找不到返回 None。
+    
+    Returns:
+        (csv_path, data_type):
+            - (path, "full"): 全市场数据 (tick.csv)
+            - (path, "limit_only"): 仅涨停股票 (limit_tick.csv)
+            - (path, "test"): 测试数据 (tick_100k.csv)
+            - (None, "missing"): 数据不存在
+    """
     day_dir = root / date
-    for name in REPLAY_FILE_CANDIDATES:
-        candidate = day_dir / name
-        if candidate.exists():
-            return candidate
-    return None
+    
+    # 1. 优先：全市场数据
+    tick_csv = day_dir / "tick.csv"
+    if tick_csv.exists():
+        logger.info(f"✅ 使用全市场数据: {tick_csv} (size={tick_csv.stat().st_size / 1024 / 1024:.1f}MB)")
+        return tick_csv, "full"
+    
+    # 2. 降级：仅涨停股票
+    limit_tick_csv = day_dir / "limit_tick.csv"
+    if limit_tick_csv.exists():
+        logger.warning(
+            f"⚠️  降级到涨停股票数据: {limit_tick_csv} "
+            f"(size={limit_tick_csv.stat().st_size / 1024 / 1024:.1f}MB, 全市场数据 {tick_csv} 不存在)"
+        )
+        return limit_tick_csv, "limit_only"
+    
+    # 3. 测试数据
+    test_csv = day_dir / "tick_100k.csv"
+    if test_csv.exists():
+        logger.warning(
+            f"⚠️  使用测试数据: {test_csv} "
+            f"(size={test_csv.stat().st_size / 1024 / 1024:.1f}MB, 仅前10万条)"
+        )
+        return test_csv, "test"
+    
+    # 4. 完全失败
+    logger.error(f"❌ 回放数据不存在: {date}, 目录={day_dir}")
+    return None, "missing"
 
 
 @dataclass
@@ -75,6 +106,7 @@ class QuoteModeState:
     date: str = ""
     speed: float = 0.0
     csv_path: str = ""
+    data_type: str = "unknown"  # "full" | "limit_only" | "test" | "missing" | "live"
     running: bool = False
     paused: bool = False
     seeking: bool = False
@@ -105,20 +137,20 @@ class QuoteControl:
             seeking=rc.is_seeking() if rc is not None else False,
         )
 
-    def _build_source(self, mode: str, date: str, speed: float) -> tuple[QuoteSource, str]:
-        """根据模式构建 QuoteSource，返回 (source, csv_path)。"""
+    def _build_source(self, mode: str, date: str, speed: float) -> tuple[QuoteSource, str, str]:
+        """根据模式构建 QuoteSource，返回 (source, csv_path, data_type)。"""
         if mode == "replay":
-            csv_path = resolve_replay_csv(date, REPLAY_ROOT)
+            csv_path, data_type = resolve_replay_csv(date, REPLAY_ROOT)
             if csv_path is None:
                 raise FileNotFoundError(f"回放数据不存在：{REPLAY_ROOT / date}")
             self._replay_ctl = ReplayControl()
-            return CsvReplayQuoteSource(str(csv_path), speed=speed, control=self._replay_ctl), str(csv_path)
+            return CsvReplayQuoteSource(str(csv_path), speed=speed, control=self._replay_ctl), str(csv_path), data_type
         # live
         self._replay_ctl = None
         host = os.getenv("QUOTE_LIVE_HOST", "127.0.0.1")
         port = int(os.getenv("QUOTE_LIVE_PORT", "51567"))
         retry = float(os.getenv("QUOTE_LIVE_RETRY", "5"))
-        return LiveJsonQuoteSource(host=host, port=port, retry_delay=retry), ""
+        return LiveJsonQuoteSource(host=host, port=port, retry_delay=retry), "", "live"
 
     async def _run(self, source: QuoteSource) -> None:
         async for tick in source.stream():
@@ -144,6 +176,23 @@ class QuoteControl:
             market_state.tick_cache.reset()
         except Exception:  # noqa: BLE001
             logger.warning("quote control: 重置快照缓存失败")
+    
+    def _persist_state(self) -> None:
+        """持久化当前状态到 SQLite。"""
+        try:
+            from .state_store import quote_state_store
+            quote_state_store.save_state(
+                mode=self._state.mode,
+                date=self._state.date,
+                speed=self._state.speed,
+                csv_path=self._state.csv_path,
+                data_type=self._state.data_type,
+                running=self._state.running,
+                paused=self._state.paused,
+                latest_tick_time=""  # 将在定期更新
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("quote control: 持久化状态失败")
 
     async def switch(self, mode: str, date: str = "", speed: float = 0.0) -> QuoteModeState:
         """运行时切换模式。live 忽略 date/speed；replay 需要 date（有对应 CSV）。"""
@@ -155,7 +204,7 @@ class QuoteControl:
             if speed < 0:
                 raise ValueError(f"加速倍率非法：{speed}")
         async with self._lock:
-            source, csv_path = self._build_source(mode, date, speed)
+            source, csv_path, data_type = self._build_source(mode, date, speed)
             await self._stop_task()
             # 切换模式时重置快照缓存，避免上一次回放的最新 tick 时间/数据残留。
             self._reset_cache()
@@ -164,9 +213,13 @@ class QuoteControl:
                 await self._load_replay_context(date)
             self._source = source
             self._task = asyncio.create_task(self._run(source))
-            self._state = QuoteModeState(mode=mode, date=date, speed=speed, csv_path=csv_path)
-            logger.info("quote control: 切换到 %s（date=%s speed=%s csv=%s）",
-                        mode, date, speed, csv_path)
+            self._state = QuoteModeState(mode=mode, date=date, speed=speed, csv_path=csv_path, data_type=data_type)
+            
+            # 持久化状态
+            self._persist_state()
+            
+            logger.info("quote control: 切换到 %s（date=%s speed=%s csv=%s data_type=%s）",
+                        mode, date, speed, csv_path, data_type)
             return self.state
 
     async def _load_replay_context(self, trade_date: str) -> None:
@@ -221,13 +274,14 @@ class QuoteControl:
                 speed = float(os.getenv("QUOTE_REPLAY_SPEED", "0"))
                 delay = float(os.getenv("QUOTE_REPLAY_DELAY", "0"))
                 source: QuoteSource = CsvReplayQuoteSource(csv_env, delay=delay, speed=speed)
-                self._state = QuoteModeState(mode="replay", speed=speed, csv_path=csv_env)
+                self._state = QuoteModeState(mode="replay", speed=speed, csv_path=csv_env, data_type="env")
             else:
-                source, _ = self._build_source("live", "", 0.0)
-                self._state = QuoteModeState(mode="live")
+                source, _, data_type = self._build_source("live", "", 0.0)
+                self._state = QuoteModeState(mode="live", data_type=data_type)
             self._source = source
             self._task = asyncio.create_task(self._run(source))
-            logger.info("quote control: 初始模式 %s（csv=%s）", self._state.mode, self._state.csv_path)
+            logger.info("quote control: 初始模式 %s（csv=%s data_type=%s）", 
+                        self._state.mode, self._state.csv_path, self._state.data_type)
 
     async def _run_open_checklist(self, trade_date: str) -> None:
         from ..ops.checklist import run_open_checklist

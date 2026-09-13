@@ -5,7 +5,8 @@ import sqlite3
 from pathlib import Path
 from collections import defaultdict
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
 
 from . import state as mkt
 from ..sector import state as sector_state
@@ -131,6 +132,10 @@ def _snap_to_dict(snap) -> dict:
         "bid_v1":      snap.bid_v1,
         "ask_p1":      snap.ask_p1,
         "ask_v1":      snap.ask_v1,
+        "bid_p2":      snap.bid_p2,
+        "bid_v2":      snap.bid_v2,
+        "ask_p2":      snap.ask_p2,
+        "ask_v2":      snap.ask_v2,
         "seal_amount": round(snap.seal_amount / 1e4, 1),  # 万元
         "is_touched":  snap.is_touched,
         "is_sealed":   snap.is_sealed,
@@ -449,4 +454,310 @@ def get_bars(
         "trade_date": trade_date,
         "bars": bars,
         "total": len(bars)
+    }
+
+
+@router.get("/bars/realtime")
+def get_realtime_bars(
+    code: str,
+    trade_date: str,
+    start_time: str | None = None,
+    end_time: str | None = None
+) -> dict:
+    """查询实时 K 线数据（包含当前未完成 bar）
+    
+    适用于实盘/回放时的实时图表更新。
+    
+    Args:
+        code: 股票代码（6位）
+        trade_date: 交易日期 YYYYMMDD
+        start_time: 起始时间 HH:MM:SS，默认 09:15:00
+        end_time: 结束时间 HH:MM:SS，默认 15:00:00
+    
+    Returns:
+        {
+            "code": "600519",
+            "trade_date": "20260911",
+            "bars": [
+                {time, open, high, low, close, volume, amount, completed: true},
+                ...
+                {time, open, high, low, close, volume, amount, completed: false}  # 当前未完成
+            ],
+            "total": 242
+        }
+    """
+    from .bar_storage import BarStorage
+    from .realtime_bar import realtime_bar_cache
+    
+    storage = BarStorage()
+    
+    # 1. 查询已完成的 bar（从 DuckDB）
+    bars_df = storage.query_bars(code, trade_date, start_time, end_time)
+    bars = bars_df.to_dict('records') if not bars_df.empty else []
+    
+    # 标记已完成
+    for bar in bars:
+        bar['completed'] = True
+    
+    # 2. 添加当前未完成 bar（从内存缓存）
+    current_bar = realtime_bar_cache.get_current_bar(code)
+    if current_bar:
+        bar_time = current_bar['time']
+        # 检查是否在时间范围内
+        start = start_time or "09:15:00"
+        end = end_time or "15:00:00"
+        
+        if start <= bar_time <= end:
+            # 检查是否已存在（避免重复）
+            if not any(b['time'] == bar_time for b in bars):
+                bars.append(current_bar)
+    
+    return {
+        "code": code,
+        "trade_date": trade_date,
+        "bars": bars,
+        "total": len(bars)
+    }
+
+
+@router.get("/bars/cache-stats")
+def get_cache_stats() -> dict:
+    """获取实时 bar 缓存的统计信息（监控内存）
+    
+    Returns:
+        {
+            "window_count": 1523,
+            "total_ticks": 15230,
+            "estimated_memory_mb": 3.2,
+            "current_minute": "14:35:00"
+        }
+    """
+    from .realtime_bar import realtime_bar_cache
+    return realtime_bar_cache.get_stats()
+
+
+@router.get("/bars/realtime-v2")
+def get_realtime_bars_v2(
+    code: str,
+    trade_date: str,
+    start_time: str | None = None,
+    end_time: str | None = None
+) -> dict:
+    """查询实时 bar（从内存存储，包含未完成 bar）
+    
+    使用 MemoryBarStore，比 v1 更快、更轻量。
+    """
+    from .memory_bar_store import memory_bar_store
+    
+    # 获取所有 bar（已完成 + 当前未完成）
+    all_bars = memory_bar_store.get_realtime_bars(code, trade_date)
+    
+    # 过滤时间范围
+    start = start_time or "09:15:00"
+    end = end_time or "15:00:00"
+    
+    filtered_bars = [
+        bar for bar in all_bars
+        if start <= bar['time'] <= end
+    ]
+    
+    return {
+        "code": code,
+        "trade_date": trade_date,
+        "bars": filtered_bars,
+        "total": len(filtered_bars)
+    }
+
+
+@router.get("/bars/store-stats")
+def get_store_stats() -> dict:
+    """获取内存存储统计信息"""
+    from .memory_bar_store import memory_bar_store
+    return memory_bar_store.get_stats()
+
+
+@router.get("/events/bars")
+async def stream_bar_events(request: Request):
+    """SSE 推送 bar 更新（实时）
+    
+    前端订阅此端点，实时接收 bar 更新通知。
+    
+    示例：
+        const eventSource = new EventSource('/api/market/events/bars');
+        eventSource.addEventListener('bar_update', (e) => {
+            const data = JSON.parse(e.data);
+            console.log(data);  // {code, bar, completed}
+        });
+    """
+    from .memory_bar_store import memory_bar_store
+    import asyncio
+    import json
+    
+    # 订阅消息队列
+    queue = memory_bar_store.subscribe()
+    
+    async def event_generator():
+        try:
+            while True:
+                # 检查客户端是否断开
+                if await request.is_disconnected():
+                    break
+                
+                try:
+                    # 等待消息（30秒超时发送心跳）
+                    message = await asyncio.wait_for(queue.get(), timeout=30.0)
+                    data = json.dumps(message)
+                    yield f"event: bar_update\ndata: {data}\n\n"
+                
+                except asyncio.TimeoutError:
+                    # 发送心跳保持连接
+                    yield ": keepalive\n\n"
+        
+        finally:
+            # 清理订阅
+            memory_bar_store.unsubscribe(queue)
+    
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"  # Nginx 禁用缓冲
+        }
+    )
+
+
+@router.get("/snapshot-static")
+def get_static_snapshot(date: str) -> dict:
+    """获取静态快照（盘前数据）
+    
+    Args:
+        date: 交易日期 YYYYMMDD
+    
+    Returns:
+        {
+            "stocks": [...],
+            "date": "20260911",
+            "type": "static",
+            "total": 5000,
+            "snapshot_time": "09:15:00"
+        }
+    """
+    from pathlib import Path
+    import json
+    from fastapi import HTTPException
+    
+    snapshot_path = Path(f"/nas/qsg_monitor/snapshots/{date}/pre_open.json")
+    
+    if not snapshot_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"日期 {date} 的快照不存在，请先生成快照"
+        )
+    
+    try:
+        with open(snapshot_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        
+        stocks = data.get('stocks', [])
+        
+        return {
+            "stocks": stocks,
+            "date": date,
+            "type": "static",
+            "total": len(stocks),
+            "snapshot_time": "09:15:00",
+            "generated_at": data.get('generated_at', '')
+        }
+    
+    except json.JSONDecodeError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"快照文件损坏: {e}"
+        )
+
+
+@router.get("/data-health")
+def get_data_health() -> dict:
+    """数据健康检查
+    
+    检查项：
+    1. 昨日涨停数据是否加载
+    2. 当前快照数据是否存在
+    3. 回放状态
+    
+    Returns:
+        {
+            "all_passed": true,
+            "checks": [
+                {"check": "prev_limit_data", "passed": true, "message": "..."},
+                {"check": "snapshot_data", "passed": true, "message": "..."}
+            ]
+        }
+    """
+    from ..quote.control import quote_control
+    
+    checks = []
+    
+    # 检查昨日涨停数据
+    prev_limit_count = len(mkt.prev_limit_up)
+    prev_limit_ok = prev_limit_count > 0
+    checks.append({
+        'check': 'prev_limit_data',
+        'passed': prev_limit_ok,
+        'message': f'昨日涨停数据: {prev_limit_count} 只' if prev_limit_ok else '昨日涨停数据未加载',
+        'count': prev_limit_count
+    })
+    
+    # 检查快照数据
+    snapshot_count = len(mkt.tick_cache.get_all())
+    snapshot_ok = snapshot_count > 0
+    checks.append({
+        'check': 'snapshot_data',
+        'passed': snapshot_ok,
+        'message': f'快照数据: {snapshot_count} 只' if snapshot_ok else '快照数据为空',
+        'count': snapshot_count
+    })
+    
+    # 检查 Bar 聚合器状态
+    try:
+        from .async_bar_cache import async_bar_aggregator
+        bar_health = async_bar_aggregator.get_health()
+        checks.append({
+            'check': 'bar_aggregator',
+            'passed': bar_health['healthy'],
+            'message': 'Bar聚合器健康' if bar_health['healthy'] else f"Bar聚合器异常: {', '.join(bar_health['issues'])}",
+            'stats': bar_health['stats'],
+            'issues': bar_health['issues']
+        })
+    except Exception as e:
+        checks.append({
+            'check': 'bar_aggregator',
+            'passed': False,
+            'message': f'Bar聚合器检查失败: {e}'
+        })
+    
+    # 检查回放状态
+    if quote_control:
+        mode_info = quote_control.get_mode_info()
+        replay_running = mode_info.get('running', False)
+        checks.append({
+            'check': 'replay_status',
+            'passed': True,
+            'message': f'回放状态: {"运行中" if replay_running else "已停止"}',
+            'running': replay_running,
+            'mode': mode_info.get('mode', 'unknown')
+        })
+    
+    all_passed = all(c['passed'] for c in checks)
+    
+    return {
+        'all_passed': all_passed,
+        'timestamp': datetime.now().isoformat(),
+        'checks': checks,
+        'summary': {
+            'prev_limit_count': prev_limit_count,
+            'snapshot_count': snapshot_count,
+        }
     }

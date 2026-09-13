@@ -52,7 +52,10 @@ export interface StockRow {
 
 // ── 工具 ─────────────────────────────────────────────────────────────
 const pctColor = (v: number) => (v > 0 ? '#c0392b' : v < 0 ? '#27ae60' : '#777');
-const pctStr = (v: number) => (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+const pctStr = (v: number | null | undefined) => {
+  if (v == null) return '-';
+  return (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+};
 const fmtAmt = (v?: number) => {
   if (!v) return '-';
   if (v >= 10000) return (v / 10000).toFixed(2) + '亿';
@@ -159,7 +162,10 @@ const COLUMNS = [
   }),
   ch.accessor('price', {
     header: '现价',
-    cell: (i) => <span className="font-mono tabular-nums">{i.getValue().toFixed(2)}</span>,
+    cell: (i) => {
+      const val = i.getValue();
+      return <span className="font-mono tabular-nums">{val ? val.toFixed(2) : '-'}</span>;
+    },
   }),
   ch.accessor('pct_chg', {
     header: '涨幅',
@@ -167,11 +173,17 @@ const COLUMNS = [
   }),
   ch.accessor('upper_limit', {
     header: '涨停价',
-    cell: (i) => <span className="font-mono text-[12px] text-gray-500 tabular-nums">{i.getValue().toFixed(2)}</span>,
+    cell: (i) => {
+      const val = i.getValue();
+      return <span className="font-mono text-[12px] text-gray-500 tabular-nums">{val ? val.toFixed(2) : '-'}</span>;
+    },
   }),
   ch.accessor('prev_close', {
     header: '昨收',
-    cell: (i) => <span className="font-mono text-[12px] text-gray-500 tabular-nums">{i.getValue().toFixed(2)}</span>,
+    cell: (i) => {
+      const val = i.getValue();
+      return <span className="font-mono text-[12px] text-gray-500 tabular-nums">{val ? val.toFixed(2) : '-'}</span>;
+    },
   }),
   ch.accessor('seal_state', {
     header: '封板状态',
@@ -215,6 +227,29 @@ const COLUMNS = [
     header: '竞价',
     cell: (i) => <AuctionTag on={i.getValue()} />,
   }),
+  ch.accessor('pending_vol_spread', {
+    id: 'auction_strength',
+    header: '竞价强弱',
+    cell: (i) => {
+      const row = i.row.original;
+      if (!row.auction_status) return <span className="text-gray-400 text-[11px]">-</span>;
+      
+      const volSpread = row.pending_vol_spread || 0;
+      const amtSpread = row.pending_amt_spread || 0;
+      
+      return (
+        <div style={{ fontSize: 11, textAlign: 'right', lineHeight: 1.3 }}>
+          <div style={{ color: volSpread > 0 ? '#c0392b' : volSpread < 0 ? '#27ae60' : '#999' }}>
+            量: {(volSpread / 100).toFixed(0)}手
+          </div>
+          <div style={{ color: amtSpread > 0 ? '#c0392b' : amtSpread < 0 ? '#27ae60' : '#999' }}>
+            额: {amtSpread.toFixed(0)}万
+          </div>
+        </div>
+      );
+    },
+    enableSorting: true,
+  }),
   ch.accessor('topics', {
     header: '题材',
     cell: (i) => <TopicsCell topics={i.getValue()} />,
@@ -244,7 +279,7 @@ function matchFilter(row: StockRow, f: FilterKey): boolean {
     case 'oneword': return row.is_one_word;
     case 'consecutive': return row.limit_times >= 1;
     case 'touched': return row.is_touched;
-    case 'zhaban': return row.seal_state.includes('炸板');
+    case 'zhaban': return row.seal_state?.includes('炸板') || false;
     case 'auction': return row.auction_status;
     default: return true;
   }
@@ -295,38 +330,20 @@ function useMarketStocks() {
 
 // ── 详情抽屉（点行展开，走势图占位 #34）─────────────────────────────
 function StockDetail({ row, onClose }: { row: StockRow | null; onClose: () => void }) {
-  const [bars, setBars] = useState<any[]>([]);
-  const [loadingBars, setLoadingBars] = useState(false);
-
-  // 加载 K 线数据
-  useEffect(() => {
-    if (!row) return;
-    
-    setLoadingBars(true);
-    fetch(`/api/market/bars?code=${row.code}&trade_date=20260911`)
-      .then(res => res.json())
-      .then(data => setBars(data.bars || []))
-      .catch(err => {
-        console.error('加载 K 线数据失败:', err);
-        setBars([]);
-      })
-      .finally(() => setLoadingBars(false));
-  }, [row]);
-
   if (!row) return null;
   const kv: [string, React.ReactNode][] = [
     ['代码', <span key="c" className="font-mono">{row.ts_code}</span>],
-    ['现价', <span key="p" className="font-mono">{row.price.toFixed(2)}</span>],
+    ['现价', <span key="p" className="font-mono">{row.price ? row.price.toFixed(2) : '-'}</span>],
     ['涨幅', <PctCell v={row.pct_chg} />],
-    ['涨停价', <span key="u" className="font-mono">{row.upper_limit.toFixed(2)}</span>],
-    ['昨收', <span key="pc" className="font-mono">{row.prev_close.toFixed(2)}</span>],
-    ['今开', <span key="o" className="font-mono">{row.open.toFixed(2)}</span>],
-    ['最高', <span key="h" className="font-mono">{row.high.toFixed(2)}</span>],
-    ['最低', <span key="l" className="font-mono">{row.low.toFixed(2)}</span>],
+    ['涨停价', <span key="u" className="font-mono">{row.upper_limit ? row.upper_limit.toFixed(2) : '-'}</span>],
+    ['昨收', <span key="pc" className="font-mono">{row.prev_close ? row.prev_close.toFixed(2) : '-'}</span>],
+    ['今开', <span key="o" className="font-mono">{row.open ? row.open.toFixed(2) : '-'}</span>],
+    ['最高', <span key="h" className="font-mono">{row.high ? row.high.toFixed(2) : '-'}</span>],
+    ['最低', <span key="l" className="font-mono">{row.low ? row.low.toFixed(2) : '-'}</span>],
     ['封板状态', <SealTag s={row.seal_state} />],
     ['封单金额', <span key="sa" className="font-mono text-red-600">{fmtAmt(row.seal_amount)}</span>],
-    ['买一', <span key="b1" className="font-mono">{row.bid_p1.toFixed(2)} × {fmtVol(row.bid_v1)}</span>],
-    ['卖一', <span key="a1" className="font-mono">{row.ask_p1.toFixed(2)} × {fmtVol(row.ask_v1)}</span>],
+    ['买一', <span key="b1" className="font-mono">{row.bid_p1 ? row.bid_p1.toFixed(2) : '-'} × {fmtVol(row.bid_v1)}</span>],
+    ['卖一', <span key="a1" className="font-mono">{row.ask_p1 ? row.ask_p1.toFixed(2) : '-'} × {fmtVol(row.ask_v1)}</span>],
     ['连板阶段', <StageTag stage={row.stage} />],
     ['首触时间', <TimeCell t={row.first_touch_time} />],
     ['首封时间', <TimeCell t={row.first_seal_time} />],
@@ -345,13 +362,7 @@ function StockDetail({ row, onClose }: { row: StockRow | null; onClose: () => vo
       </div>
       {/* 走势图（#34 分钟 K 线） */}
       <div className="border-b border-gray-100 bg-white p-4">
-        {loadingBars ? (
-          <div className="flex h-64 items-center justify-center text-gray-400">
-            加载中...
-          </div>
-        ) : (
-          <StockChart code={row.code} tradeDate="20260911" bars={bars} height={280} />
-        )}
+        <StockChart code={row.code} tradeDate="20260911" height={280} />
       </div>
       <div className="flex-1 overflow-y-auto p-4">
         <dl className="space-y-2">
@@ -369,7 +380,11 @@ function StockDetail({ row, onClose }: { row: StockRow | null; onClose: () => vo
 
 // ── 主组件 ───────────────────────────────────────────────────────────
 export default function MarketTables() {
-  const { stocks, loading, lastUpdate } = useMarketStocks();
+  const { stocks: realtimeStocks, loading, lastUpdate } = useMarketStocks();
+  
+  // 使用静态快照或实时数据
+  const stocks = realtimeStocks;
+  
   const [filter, setFilter] = useState<FilterKey>('all');
   const [sorting, setSorting] = useState<SortingState>([]);
   const [density, setDensity] = useState<Density>('normal');

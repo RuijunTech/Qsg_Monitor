@@ -40,13 +40,40 @@ def prev_trade_date(trade_date: str) -> Optional[str]:
 def load_prev_limit(prev_date: str) -> dict[str, int]:
     """加载 prev_date 收盘涨停/跌停到 market_state，并返回 {ts_code: limit_times}。
 
-    优先本地 tushare_db（127.0.0.1:8000），失败降级为空。
+    优先本地缓存（/nas/qsg_monitor/cache/prev_limit/），
+    其次本地 tushare_db（127.0.0.1:8000），失败降级为空。
     """
+    from .prev_limit import load_prev_limit_from_cache
     from .tushare_local import query_local
 
     market_state.prev_limit_up.clear()
     market_state.prev_limit_down.clear()
     prev_up_times: dict[str, int] = {}
+    
+    # 优先尝试从缓存加载
+    try:
+        cache_data = load_prev_limit_from_cache(prev_date)
+        if cache_data:
+            # 缓存数据转换为 market_state 格式
+            for ts_code, info in cache_data.items():
+                limit_times = info.get('limit_times', 1)
+                market_state.prev_limit_up[ts_code] = {
+                    'ts_code': ts_code,
+                    'limit_times': limit_times,
+                    'first_time': info.get('first_time', ''),
+                    'last_time': info.get('last_time', ''),
+                    'fc_ratio': info.get('fc_ratio', 0.0),
+                    'fd_amount': info.get('fd_amount', 0.0),
+                }
+                prev_up_times[ts_code] = limit_times
+            
+            logger.info("context: 从缓存加载昨日涨停=%d (prev_date=%s)",
+                        len(market_state.prev_limit_up), prev_date)
+            return prev_up_times
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("context: 缓存加载失败(%s)，尝试 tushare_db", exc)
+    
+    # 降级到 tushare_db
     try:
         # tushare_db 不支持 fields 过滤，总是返回所有字段
         rows = query_local("limit_list_d", {"trade_date": prev_date})

@@ -30,7 +30,9 @@ def parse_tick_row(row: dict[str, str]) -> QuoteTick | None:
         bid_v1=int(float(row.get("bid_v1") or 0)) & 0xFFFFFFFF,  # int32→uint32
         ask_p1=float(row.get("ask_p1") or 0),
         ask_v1=int(float(row.get("ask_v1") or 0)) & 0xFFFFFFFF,  # int32→uint32
-        bid_v2=int(float(row.get("bid_v2") or 0)) & 0xFFFFFFFF,  # #49 集合竞价挂单强弱
+        bid_p2=float(row.get("bid_p2") or 0),  # #49 集合竞价挂单强弱
+        bid_v2=int(float(row.get("bid_v2") or 0)) & 0xFFFFFFFF,
+        ask_p2=float(row.get("ask_p2") or 0),
         ask_v2=int(float(row.get("ask_v2") or 0)) & 0xFFFFFFFF,
     )
 
