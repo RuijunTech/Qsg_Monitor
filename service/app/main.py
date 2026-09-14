@@ -63,8 +63,12 @@ def build_sector_engine():
         window_days = int(os.getenv("SECTOR_WINDOW", "10"))
         today = os.getenv("SECTOR_TODAY", "")
         if not today:
-            dates_tmp = client.get_trade_dates("20260101", "29991231", n=1)
-            today = dates_tmp[0] if dates_tmp else ""
+            # 用「今天」（Asia/Shanghai）而非 trade_cal 的最后交易日：
+            # trade_cal 可能含未来日期（如 20271231），导致题材窗口基于未来构建为空。
+            # get_trade_dates(..., today) 会自动处理非交易日（返回最近交易日）。
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
         if not today:
             logger.warning("sector: 无法获取今日日期，跳过 SectorEngine 初始化")
             return None
