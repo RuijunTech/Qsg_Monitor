@@ -35,9 +35,9 @@ class SeekRequest(BaseModel):
 def _state_dict() -> dict:
     ctrl = app_state.quote_control
     sig = app_state.signal_ingest
-    # mode 优先取 SignalIngestManager（quote-ingest 子进程，封板/K线信号）
+    # mode/date 优先取 SignalIngestManager（quote-ingest 子进程，封板/K线信号）
     mode = sig.mode if sig is not None else (ctrl.state.mode if ctrl is not None else "unknown")
-    date = ""
+    date = sig.date if sig is not None else (ctrl.state.date if ctrl is not None else "")
     speed = 0.0
     csv_path = ""
     running = False
@@ -45,7 +45,6 @@ def _state_dict() -> dict:
     seeking = False
     if ctrl is not None:
         s = ctrl.state
-        date = s.date
         speed = s.speed
         csv_path = s.csv_path
         running = s.running

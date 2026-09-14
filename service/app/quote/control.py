@@ -44,7 +44,10 @@ def _normalize_time(t: str) -> str:
 
 
 def list_replay_dates(root: Path | None = None) -> list[str]:
-    """扫描 MDBX 行情库根目录，返回有数据的交易日（YYYYMMDD），降序。"""
+    """扫描 MDBX 行情库根目录，返回有数据的交易日（YYYYMMDD），降序。
+
+    扫描结果同步存 SQLite（mdbx_dates 表），方便后续调用（回放查询可用日期）。
+    """
     root = root if root is not None else Path(MDBX_ROOT)
     if not root.exists():
         return []
@@ -54,7 +57,37 @@ def list_replay_dates(root: Path | None = None) -> list[str]:
             continue
         if (child / "mdbx.dat").exists():
             dates.append(child.name)
+    _save_mdbx_dates(root, dates)
     return sorted(dates, reverse=True)
+
+
+def _save_mdbx_dates(root: Path, dates: list[str]) -> None:
+    """把本地可用的 MDBX 日期存 SQLite（mdbx_dates 表，UPSERT）。"""
+    import sqlite3
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from pathlib import Path as _Path
+
+    db = _Path("/nas/qsg_monitor/state/immutable.db")
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS mdbx_dates ("
+            "date TEXT PRIMARY KEY, db_path TEXT, size_mb REAL, updated_at TEXT)"
+        )
+        now = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
+        for d in dates:
+            mdbx = root / d / "mdbx.dat"
+            size_mb = round(mdbx.stat().st_size / 1024 / 1024, 1) if mdbx.exists() else 0.0
+            conn.execute(
+                "INSERT OR REPLACE INTO mdbx_dates (date, db_path, size_mb, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (d, str(root / d), size_mb, now),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def resolve_replay_csv(date: str, root: Path = REPLAY_ROOT) -> tuple[Optional[Path], str]:

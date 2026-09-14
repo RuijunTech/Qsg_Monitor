@@ -102,6 +102,13 @@ DDL = [
     # 索引：按交易日+标的查封板事件
     """CREATE INDEX IF NOT EXISTS idx_seal_event_date
         ON seal_event(trade_date, ts_code)""",
+    # MDBX 可用日期（本地行情库扫描结果，方便回放查询）
+    """CREATE TABLE IF NOT EXISTS mdbx_dates (
+        date TEXT PRIMARY KEY,
+        db_path TEXT,
+        size_mb REAL,
+        updated_at TEXT
+    )""",
 ]
 
 

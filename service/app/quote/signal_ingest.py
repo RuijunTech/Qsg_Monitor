@@ -55,6 +55,10 @@ class SignalIngestManager:
         return self._mode
 
     @property
+    def date(self) -> str:
+        return self._date
+
+    @property
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
@@ -198,7 +202,12 @@ class SignalIngestManager:
         if self._proc is not None and self._proc.returncode is None:
             self._proc.terminate()
             try:
-                await self._proc.wait()
-            except Exception:  # noqa: BLE001
-                pass
+                await asyncio.wait_for(self._proc.wait(), timeout=5)
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                # terminate 超时（回放子进程 CPU 密集不响应），强制 kill
+                try:
+                    self._proc.kill()
+                    await self._proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
         self._proc = None

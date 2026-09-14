@@ -68,7 +68,11 @@ export default function QuoteModeBar() {
         localStorage.setItem('quote_mode_state', JSON.stringify(data));
       }
       
-      setDate(prev => prev || (data.available_dates[0] ?? ''));
+      // date 回退到 available_dates 内存在的日期（localStorage 可能存旧日期，如已清理的 20260911）
+      setDate(prev => {
+        if (prev && data.available_dates.includes(prev)) return prev;
+        return data.available_dates[0] ?? '';
+      });
       // 只在首次加载时同步 speed，后续轮询不覆盖用户选择（fix #47）
       if (data.mode === 'replay' && isFirstLoadRef.current) {
         setSpeed(data.speed);
