@@ -28,7 +28,7 @@ def _load_stock_status(trade_date: str) -> dict[str, dict]:
     """
     if not IMMUTABLE_DB.exists():
         return {}
-    conn = sqlite3.connect(IMMUTABLE_DB)
+    conn = sqlite3.connect(IMMUTABLE_DB, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(

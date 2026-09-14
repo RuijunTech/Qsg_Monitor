@@ -45,7 +45,7 @@ class QuoteStateStore:
     @contextmanager
     def _get_conn(self):
         """获取数据库连接（上下文管理器）"""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row  # 返回字典
         try:
             yield conn

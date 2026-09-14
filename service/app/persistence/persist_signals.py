@@ -44,7 +44,7 @@ def persist_signals(
 ) -> dict:
     """把信号落盘到 SQLite，返回统计 {kline: n, seal: n}。"""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     stats = {"kline": 0, "seal": 0}
     try:
         for sig in signals:

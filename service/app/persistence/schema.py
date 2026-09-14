@@ -113,10 +113,17 @@ DDL = [
 
 
 def init_immutable_db(db_path: str) -> None:
-    """幂等初始化不可变状态库（建表 + 索引）。"""
+    """幂等初始化不可变状态库（建表 + 索引 + WAL 模式）。
+
+    WAL 模式允许多读单写并发，busy_timeout 等待锁释放（默认 5s 太短，
+    多写方并发时易 database is locked）。
+    """
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
     try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         for ddl in DDL:
             conn.execute(ddl)
         conn.commit()

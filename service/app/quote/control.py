@@ -70,7 +70,7 @@ def _save_mdbx_dates(root: Path, dates: list[str]) -> None:
 
     db = _Path("/nas/qsg_monitor/state/immutable.db")
     db.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db))
+    conn = sqlite3.connect(str(db), timeout=30)
     try:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS mdbx_dates ("

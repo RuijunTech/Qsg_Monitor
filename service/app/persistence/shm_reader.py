@@ -44,7 +44,7 @@ class ShmSignalReader:
     # ── 游标持久化 ──────────────────────────────────────────────
     def _init_cursor_db(self) -> None:
         Path(CURSOR_DB).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(CURSOR_DB)
+        conn = sqlite3.connect(CURSOR_DB, timeout=30)
         try:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS shm_cursor ("
@@ -56,7 +56,7 @@ class ShmSignalReader:
             conn.close()
 
     def _load_cursor(self) -> int:
-        conn = sqlite3.connect(CURSOR_DB)
+        conn = sqlite3.connect(CURSOR_DB, timeout=30)
         try:
             row = conn.execute(
                 "SELECT next_send_seq FROM shm_cursor WHERE segment = ?",
@@ -67,7 +67,7 @@ class ShmSignalReader:
             conn.close()
 
     def _save_cursor(self, next_send_seq: int) -> None:
-        conn = sqlite3.connect(CURSOR_DB)
+        conn = sqlite3.connect(CURSOR_DB, timeout=30)
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO shm_cursor (segment, next_send_seq) VALUES (?, ?)",

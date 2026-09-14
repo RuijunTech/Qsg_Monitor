@@ -66,7 +66,7 @@ class MdbxCursorStore:
         self._init_db()
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         return conn
 
     def _init_db(self) -> None:
