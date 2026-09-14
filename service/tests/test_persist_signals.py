@@ -1,0 +1,77 @@
+"""persist_signals 单元测试（mock 信号，验证落盘逻辑）。"""
+
+import sqlite3
+
+from app.persistence.persist_signals import persist_signals
+from app.persistence.schema import init_immutable_db
+
+
+def _kline_signal(symbol="600000.SH", close=11.0, open_=10.0, high=11.0, low=9.5, volume=300.0):
+    return {
+        "name": "kline_1min",
+        "symbol": symbol,
+        "ts": 34_260_000_000_000,  # 纳秒
+        "values": [
+            ["value", close],
+            ["open", open_],
+            ["high", high],
+            ["low", low],
+            ["volume", volume],
+        ],
+    }
+
+
+def _seal_signal(symbol="600000.SH", event_code=1.0, first_seal_time=34_260_000_000_000, is_one_word=0.0):
+    return {
+        "name": "seal",
+        "symbol": symbol,
+        "ts": 34_260_000_000_000,
+        "values": [
+            ["value", event_code],
+            ["first_seal_time", first_seal_time],
+            ["zhaban_count", 0.0],
+            ["is_one_word", is_one_word],
+        ],
+    }
+
+
+def test_persist_kline(tmp_path):
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    stats = persist_signals([_kline_signal()], "20260914", db)
+    assert stats == {"kline": 1, "seal": 0}
+
+    conn = sqlite3.connect(db)
+    row = conn.execute(
+        "SELECT ts_code, close, open, high, low, volume FROM kline_bar WHERE trade_date='20260914'"
+    ).fetchone()
+    conn.close()
+    assert row[0] == "600000.SH"
+    assert row[1] == 11.0  # close
+    assert row[2] == 10.0  # open
+    assert row[4] == 9.5   # low
+
+
+def test_persist_seal(tmp_path):
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    stats = persist_signals([_seal_signal()], "20260914", db)
+    assert stats == {"kline": 0, "seal": 1}
+
+    conn = sqlite3.connect(db)
+    row = conn.execute(
+        "SELECT event_type, is_one_word FROM seal_event WHERE trade_date='20260914'"
+    ).fetchone()
+    conn.close()
+    assert row[0] == "first_seal"
+    assert row[1] == 0
+
+
+def test_persist_mixed(tmp_path):
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    stats = persist_signals([_kline_signal(), _seal_signal()], "20260914", db)
+    assert stats == {"kline": 1, "seal": 1}
