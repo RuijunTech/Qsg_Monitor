@@ -30,6 +30,10 @@ QUOTE_INGEST_SIGNALS = os.getenv(
 )
 QUOTE_INGEST_SEGMENT = os.getenv("QUOTE_INGEST_SEGMENT", "/dev/shm/qsg_aggregation")
 MDBX_ROOT = os.getenv("QUOTE_MDBX_ROOT", "/srv/quote/data")
+# quote-ingest 的 MDBX 消费游标目录（对应 Rust quote-ingest 的 CURSOR_DIR）
+QUOTE_INGEST_CURSOR_DIR = os.getenv(
+    "QUOTE_INGEST_CURSOR_DIR", "/nas/qsg_monitor/state/quote_ingest_cursor"
+)
 # 信号轮询间隔（秒）
 POLL_INTERVAL = float(os.getenv("QUOTE_INGEST_POLL", "0.5"))
 
@@ -62,11 +66,34 @@ class SignalIngestManager:
             cmd += ["--start", "1", "--catchup"]
         return cmd
 
+    def _resolve_start(self, mode: str, date: str) -> int:
+        """解析 quote-ingest 实际使用的起始 RecvIdx。
+
+        - replay 模式：总是 1（从头重放）
+        - live 模式：读 quote-ingest 游标文件（无则 1）
+
+        用于判断是否「从头重放」——若是，需重置 shm_reader 游标，
+        否则 send_seq 重新从 1 开始，而 shm_reader 游标残留会读不到新信号。
+        """
+        if mode == "replay":
+            return 1
+        cursor_file = os.path.join(QUOTE_INGEST_CURSOR_DIR, f"{date or self._today()}.txt")
+        try:
+            with open(cursor_file) as f:
+                return int(f.read().strip())
+        except (FileNotFoundError, ValueError):
+            return 1
+
     async def start(self, mode: str, date: str = "") -> None:
         """启动 quote-ingest 子进程 + 信号轮询。"""
         await self.stop()
+        # 从头重放（quote-ingest 从游标 1 重新生产 send_seq）时，重置 shm_reader 游标，
+        # 否则 shm_reader 游标残留会超前，读不到新信号。
+        start = self._resolve_start(mode, date)
+        if start <= 1:
+            self._reader.reset_cursor()
         cmd = self._build_cmd(mode, date)
-        logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s cmd=%s", mode, date, cmd)
+        logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s start=%d cmd=%s", mode, date, start, cmd)
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,

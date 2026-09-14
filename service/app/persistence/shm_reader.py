@@ -76,6 +76,12 @@ class ShmSignalReader:
         finally:
             conn.close()
 
+    def reset_cursor(self) -> None:
+        """重置游标为 1（quote-ingest 从头重放时调用，避免游标超前读不到新信号）。"""
+        self._cursor = 1
+        self._save_cursor(1)
+        logger.info("shm reader: 重置游标为 1（从头重放）")
+
     # ── 打开共享内存 ────────────────────────────────────────────
     def open(self) -> bool:
         """打开共享内存段（读 flink → mmap 数据）。失败返回 False。"""
