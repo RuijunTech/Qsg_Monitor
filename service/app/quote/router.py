@@ -38,17 +38,19 @@ def _state_dict() -> dict:
     # mode/date 优先取 SignalIngestManager（quote-ingest 子进程，封板/K线信号）
     mode = sig.mode if sig is not None else (ctrl.state.mode if ctrl is not None else "unknown")
     date = sig.date if sig is not None else (ctrl.state.date if ctrl is not None else "")
-    speed = 0.0
+    # speed/paused 优先取 sig（信号链路，前端回放时间从快照读 = sig 进度）
+    speed = sig.speed if sig is not None else 0.0
+    paused = sig.paused if sig is not None else False
     csv_path = ""
     running = False
-    paused = False
     seeking = False
     if ctrl is not None:
         s = ctrl.state
-        speed = s.speed
+        if sig is None:
+            speed = s.speed
+            paused = s.paused
         csv_path = s.csv_path
         running = s.running
-        paused = s.paused
         seeking = s.seeking
     return {
         "mode": mode, "date": date, "speed": speed,
@@ -96,7 +98,11 @@ async def switch_mode(req: ModeSwitchRequest) -> dict:
     sig_ingest = app_state.signal_ingest
     if sig_ingest is not None:
         try:
-            await sig_ingest.start(req.mode, date=req.date)
+            await sig_ingest.start(
+                req.mode,
+                date=req.date,
+                speed=req.speed if req.mode == "replay" else 0.0,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest 切换失败 mode=%s: %s", req.mode, exc)
     return {**_state_dict(), "available_dates": list_replay_dates()}
@@ -118,6 +124,10 @@ async def pause() -> dict:
     ctrl = app_state.quote_control
     if ctrl is None:
         raise HTTPException(status_code=503, detail="quote control 未就绪")
+    # 同步暂停信号链路（quote-ingest 子进程：SIGSTOP）
+    sig_ingest = app_state.signal_ingest
+    if sig_ingest is not None:
+        sig_ingest.pause()
     await ctrl.pause()
     return {**_state_dict(), "available_dates": list_replay_dates()}
 
@@ -128,6 +138,10 @@ async def resume() -> dict:
     ctrl = app_state.quote_control
     if ctrl is None:
         raise HTTPException(status_code=503, detail="quote control 未就绪")
+    # 同步继续信号链路（quote-ingest 子进程：SIGCONT）
+    sig_ingest = app_state.signal_ingest
+    if sig_ingest is not None:
+        sig_ingest.resume()
     await ctrl.resume()
     return {**_state_dict(), "available_dates": list_replay_dates()}
 

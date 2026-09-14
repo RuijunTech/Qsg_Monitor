@@ -10,6 +10,7 @@
 import asyncio
 import logging
 import os
+import signal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -49,6 +50,8 @@ class SignalIngestManager:
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
         self._mode = "live"  # 当前模式（供前端查询）
         self._date = ""      # 当前交易日（落 SQLite 用）
+        self._speed = 0.0    # 回放倍速（0=极速）
+        self._paused = False  # 暂停状态（SIGSTOP/SIGCONT）
 
     @property
     def mode(self) -> str:
@@ -62,11 +65,19 @@ class SignalIngestManager:
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def speed(self) -> float:
+        return self._speed
+
     @staticmethod
     def _today() -> str:
         return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
 
-    def _build_cmd(self, mode: str, date: str) -> list[str]:
+    def _build_cmd(self, mode: str, date: str, speed: float = 0.0) -> list[str]:
         """构建 quote-ingest 启动命令。"""
         db_dir = os.path.join(MDBX_ROOT, date or self._today())
         cmd = [QUOTE_INGEST_BIN, db_dir]
@@ -75,6 +86,8 @@ class SignalIngestManager:
         cmd += ["--segment", QUOTE_INGEST_SEGMENT]
         if mode == "replay":
             cmd += ["--start", "1", "--catchup"]
+            if speed > 0:
+                cmd += ["--speed", str(speed)]
         return cmd
 
     def _resolve_start(self, mode: str, date: str) -> int:
@@ -114,11 +127,12 @@ class SignalIngestManager:
         except (FileNotFoundError, OSError):
             pass
 
-    async def start(self, mode: str, date: str = "") -> None:
+    async def start(self, mode: str, date: str = "", speed: float = 0.0) -> None:
         """启动 quote-ingest 子进程 + 信号轮询。"""
         await self.stop()
         self._mode = mode
         self._date = date or self._today()
+        self._speed = speed
         # 重置共享内存段（避免模式切换时信号累积爆满）
         self._reset_segment()
         # 从头重放（quote-ingest 从游标 1 重新生产 send_seq）时，重置 shm_reader 游标，
@@ -126,7 +140,7 @@ class SignalIngestManager:
         start = self._resolve_start(mode, date)
         if start <= 1:
             self._reader.reset_cursor()
-        cmd = self._build_cmd(mode, date)
+        cmd = self._build_cmd(mode, date, speed)
         logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s start=%d cmd=%s", mode, date, start, cmd)
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -211,3 +225,23 @@ class SignalIngestManager:
                 except Exception:  # noqa: BLE001
                     pass
         self._proc = None
+
+    def pause(self) -> None:
+        """暂停回放：SIGSTOP 冻结 quote-ingest 进程（保留内存状态，SIGCONT 恢复）。"""
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                os.kill(self._proc.pid, signal.SIGSTOP)
+                self._paused = True
+                logger.info("signal ingest: 暂停回放 pid=%d", self._proc.pid)
+            except (ProcessLookupError, PermissionError) as exc:
+                logger.warning("signal ingest: 暂停失败 %s", exc)
+
+    def resume(self) -> None:
+        """继续回放：SIGCONT 解冻 quote-ingest 进程。"""
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                os.kill(self._proc.pid, signal.SIGCONT)
+                self._paused = False
+                logger.info("signal ingest: 继续回放 pid=%d", self._proc.pid)
+            except (ProcessLookupError, PermissionError) as exc:
+                logger.warning("signal ingest: 继续失败 %s", exc)
