@@ -194,15 +194,11 @@ qsg-aggregation 侧实现（或复用 hlib 的某种聚合，但当前没有现�
 3. ❌ **共享内存单槽**：需改连续追加（Phase 1 Task 1.4）
 4. ❌ **order 转换规则待定**：StepData.type 枚举语义 → Entrust/Transaction 的映射，需进一步确认（StepData 的 type 是 u8，Entrust/Transaction 的 trade_kind/order_kind 是 enum）
 
-### 建议（需用户确认后纳入 Phase 1）
+### 建议（已决策：方案 A）
 
-**方案 A（推荐）**：qsg-aggregation 侧实现「流式 Signal 驱动」，复用 hlib 的 `Signal` trait，
-但用流式方式喂数据（类似 FactorEngine.process_symbol_collect 的事件循环，但逐条实时分发，
-不做全量预加载）。tick→bar 聚合也在 qsg-aggregation 侧做。hlib_rs 只需暴露 Signal trait +
-SignalFactory（已存在），不改动 hlib_rs 核心。
+**方案 A（已选定）**：qsg-aggregation 侧实现「流式 Signal 驱动」，复用 hlib 的 `Signal` trait，
+但用流式方式喂数据（逐条实时分发，不做全量预加载）。tick→bar 聚合也在 qsg-aggregation 侧做。
+hlib_rs 只需暴露 Signal trait + SignalFactory（已存在），不改动 hlib_rs 核心。
 
-**方案 B**：在 hlib_rs 侧新增一个「流式 Signal 引擎」（类似 LiveEngine 但驱动 Signal trait），
-qsg-aggregation 调用它。需要 hlib_rs 联调（用户 Q4/Q9 已提到）。
-
-两种方案的差别：驱动循环放 qsg-aggregation（方案 A）还是 hlib_rs（方案 B）。
-方案 A 改动集中在 qsg-aggregation（我方仓库），方案 B 需改 hlib_rs（需立项联调）。
+**关键依赖问题**（Phase 1 开工前需确认）：qsg-aggregation 如何 path 依赖 hlib_rs 的
+`signal` + `market_data_types` crate（hlib_rs 是否可被外部 workspace path 引用，还是需复制类型定义）。

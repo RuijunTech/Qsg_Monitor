@@ -229,7 +229,12 @@ git commit -m "feat: lifespan 初始化不可变状态库"
 
 ## Phase 1：quote-ingest crate（qsg-aggregation 仓库）
 
-> 开工前先侦察：hlib `event_engine` 如何驱动 Signal（循环入口、tick→bar 聚合位置）、`SignalContext.emit` 在 live 下如何实时输出（当前是日末写 hdf5，需确认改造点）。
+> **已定决策（方案 A）**：流式 Signal 驱动循环在 qsg-aggregation 侧实现（复用 hlib 的 `Signal` trait，但逐条实时分发，不做全量预加载）；tick→bar 聚合也在 qsg 侧做；hlib_rs 核心不改动，仅通过 path 依赖引用其 `signal` + `market_data_types` crate。
+>
+> **开工前需补侦察的 fact**（executor 在对应 task 前自行查）：
+> - qsg-aggregation 如何 path 依赖 hlib_rs 的 `signal`/`market_data_types` crate（hlib_rs 是否可被外部 workspace path 引用，还是需复制类型定义）。
+> - MDBX `StepData.type` 枚举语义 → Entrust/Transaction 的映射规则（Task 4.1）。
+> - hlib `BarType` 枚举值（分钟/秒/日等，tick→bar 聚合时选择）。
 
 ### Task 1.1: quote-ingest 骨架 + MDBX 只读接入
 
@@ -263,20 +268,26 @@ git commit -m "feat: lifespan 初始化不可变状态库"
 - [ ] 实现转换
 - [ ] 通过 + 提交
 
-### Task 1.3: 喂 hlib Signal 的驱动循环
+### Task 1.3: qsg 侧流式 Signal 驱动循环 + tick→bar 聚合
 
 **Files:**
-- Create: `crates/quote-ingest/src/engine.rs`
+- Create: `crates/quote-ingest/src/engine.rs`（流式事件循环）
+- Create: `crates/quote-ingest/src/bar_aggregator.rs`（分钟 K线聚合）
 - Test: `crates/quote-ingest/tests/engine.rs`
+- Test: `crates/quote-ingest/tests/bar_aggregator.rs`
 
 **Interfaces:**
-- Consumes: `Signal` trait（hlib）、`SignalContext`
-- Produces: `fn drive(signals: &mut [Box<dyn Signal>], ticks: impl Iterator<Item=Tick>) -> Vec<SignalData>`
+- Consumes: `Signal` trait + `SignalFactory`（hlib `signal` crate）、`SignalContext`、`Tick`/`BarData`（`market_data_types`）
+- Produces:
+  - `StreamingEngine::new(factory: Box<dyn SignalFactory>) -> Self`
+  - `StreamingEngine::on_tick(&mut self, tick: Tick) -> Vec<SignalData>`（逐条分发，返回本次 emit 的信号）
+  - `BarAggregator::on_tick(&mut self, tick: &Tick) -> Option<BarData>`（分钟窗口切换时返回上一根完成的 bar）
 
-**Steps**:
-- [ ] 侦察 hlib event_engine 循环（确认 on_bar 聚合由引擎自动完成还是需 quote-ingest 手动聚合）
-- [ ] 写失败测试：喂 N 条 tick，断言 signal 收到 on_tick 且输出 SignalData
-- [ ] 实现驱动循环（含 tick→bar 聚合触发 on_bar）
+**Steps**（开工时按 TDD 细化，参考 hlib `FactorEngine.process_symbol_collect` 的事件分发逻辑）:
+- [ ] 写失败测试：BarAggregator 喂跨分钟 tick，断言窗口切换时 emit 上一根 bar（start_ts/end_ts/open/high/low/close/volume 正确）
+- [ ] 实现 bar_aggregator（窗口状态：当前分钟 OHLCV，跨分钟时 emit 上一根 + 归零）
+- [ ] 写失败测试：StreamingEngine 逐条喂 tick，断言 signal 收到 on_tick 且通过 ctx.emit 输出 SignalData
+- [ ] 实现 engine（逐条分发，on_start → on_tick/on_bar → 返回 emit 的 SignalData，不做全量排序）
 - [ ] 通过 + 提交
 
 ### Task 1.4: 共享内存序列化（连续追加，替代单槽 seqlock）
