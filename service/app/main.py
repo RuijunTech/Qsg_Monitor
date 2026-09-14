@@ -33,10 +33,16 @@ from .sector.router import router as sector_router
 from .sector import state as sector_state
 from .market.router import router as market_router
 from .market import state as market_state
+from .persistence.schema import init_immutable_db
 from .subscriptions.routes import router as subs_router
 from .system.health import router as system_router
 
 logger = logging.getLogger(__name__)
+
+
+def immutable_db_path() -> str:
+    """不可变状态库路径（环境变量覆盖，默认 /nas/qsg_monitor/state/immutable.db）。"""
+    return os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
 
 
 def build_sector_engine():
@@ -120,6 +126,9 @@ def _consume_tick(tick) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 0. 不可变状态库（盘前静态数据 + 盘中事件/K线）先就绪，供排查与后续 Rust 迁移对账
+    init_immutable_db(immutable_db_path())
+
     from .startup_checks import (
         check_prev_limit_data,
         check_stock_names,
