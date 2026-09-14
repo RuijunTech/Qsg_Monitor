@@ -46,6 +46,11 @@ class SignalIngestManager:
         self._poll_task: asyncio.Task | None = None
         self._reader = ShmSignalReader(QUOTE_INGEST_SEGMENT)
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
+        self._mode = "live"  # 当前模式（供前端查询）
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     @property
     def running(self) -> bool:
@@ -84,9 +89,31 @@ class SignalIngestManager:
         except (FileNotFoundError, ValueError):
             return 1
 
+    def _reset_segment(self) -> None:
+        """删除旧共享内存段（flink + shmem），让 quote-ingest 重新创建空段。
+
+        避免模式切换时信号累积爆满：replay 从头重放会向旧段追加，
+        多次切换后超过段容量（payload too large）。
+        """
+        try:
+            with open(QUOTE_INGEST_SEGMENT, "r") as f:
+                unique_id = f.read().strip()
+            shmem_path = "/dev/shm/" + unique_id.lstrip("/")
+            if os.path.exists(shmem_path):
+                os.remove(shmem_path)
+        except (FileNotFoundError, OSError):
+            pass
+        try:
+            os.remove(QUOTE_INGEST_SEGMENT)
+        except (FileNotFoundError, OSError):
+            pass
+
     async def start(self, mode: str, date: str = "") -> None:
         """启动 quote-ingest 子进程 + 信号轮询。"""
         await self.stop()
+        self._mode = mode
+        # 重置共享内存段（避免模式切换时信号累积爆满）
+        self._reset_segment()
         # 从头重放（quote-ingest 从游标 1 重新生产 send_seq）时，重置 shm_reader 游标，
         # 否则 shm_reader 游标残留会超前，读不到新信号。
         start = self._resolve_start(mode, date)
@@ -120,33 +147,35 @@ class SignalIngestManager:
 
     async def _poll_loop(self) -> None:
         """定期读共享内存信号，更新快照。"""
-        # 等子进程创建共享内存段
-        for _ in range(20):
-            if self._reader.open():
-                break
-            await asyncio.sleep(0.1)
-        else:
-            logger.warning("signal ingest: 共享内存段未就绪")
-            return
-
-        while self.running:
-            try:
-                signals = await asyncio.to_thread(self._reader.read_signals)
-                if signals:
-                    stats = apply_signals(signals)
-                    logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("signal ingest: 读信号失败 %s", exc)
-            await asyncio.sleep(POLL_INTERVAL)
-
-        # 子进程退出后，最后读一次剩余信号
         try:
-            signals = await asyncio.to_thread(self._reader.read_signals)
-            if signals:
-                apply_signals(signals)
-        except Exception:  # noqa: BLE001
-            pass
-        self._reader.close()
+            # 等子进程创建共享内存段
+            for _ in range(20):
+                if self._reader.open():
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                logger.warning("signal ingest: 共享内存段未就绪")
+                return
+
+            while self.running:
+                try:
+                    signals = await asyncio.to_thread(self._reader.read_signals, 5000)
+                    if signals:
+                        stats = apply_signals(signals)
+                        logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("signal ingest: 读信号失败 %s", exc)
+                await asyncio.sleep(POLL_INTERVAL)
+
+            # 子进程退出后，最后读一次剩余信号
+            try:
+                signals = await asyncio.to_thread(self._reader.read_signals, 5000)
+                if signals:
+                    apply_signals(signals)
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            self._reader.close()
 
     async def stop(self) -> None:
         """停止信号轮询 + 终止子进程。"""

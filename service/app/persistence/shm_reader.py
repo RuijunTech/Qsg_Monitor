@@ -38,6 +38,7 @@ class ShmSignalReader:
         self.segment_name = segment_name
         self._mm: Optional[mmap.mmap] = None
         self._cursor: Optional[int] = None
+        self._frame_pos = 0  # 上次扫描到的物理帧位置（避免每次从头扫描）
         self._init_cursor_db()
 
     # ── 游标持久化 ──────────────────────────────────────────────
@@ -79,6 +80,7 @@ class ShmSignalReader:
     def reset_cursor(self) -> None:
         """重置游标为 1（quote-ingest 从头重放时调用，避免游标超前读不到新信号）。"""
         self._cursor = 1
+        self._frame_pos = 0
         self._save_cursor(1)
         logger.info("shm reader: 重置游标为 1（从头重放）")
 
@@ -93,6 +95,7 @@ class ShmSignalReader:
             f = open(mmap_path, "rb")
             self._mm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
             self._cursor = self._load_cursor()
+            self._frame_pos = 0
             logger.info(
                 "shm reader: 打开段 %s (unique_id=%s, cursor=%d)",
                 self.segment_name, unique_id, self._cursor,
@@ -109,8 +112,12 @@ class ShmSignalReader:
             self._mm = None
 
     # ── 读取信号 ────────────────────────────────────────────────
-    def read_signals(self) -> list[dict]:
-        """从游标起读所有新信号，返回 [SignalData dict]，并推进游标。"""
+    def read_signals(self, max_count: Optional[int] = None) -> list[dict]:
+        """从游标起读新信号，返回 [SignalData dict]，并推进游标。
+
+        用 `_frame_pos` 高水位避免每次从头扫描；`max_count` 限制单次读取条数
+        （replay 极速回放时单次可产几万条，分批读避免 to_thread 阻塞）。
+        """
         if self._mm is None:
             return []
         mm = self._mm
@@ -118,8 +125,8 @@ class ShmSignalReader:
         cursor = self._cursor or 1
         out = []
         last_seq = cursor  # 最后读到的 send_seq
-        pos = 0
-        while pos + FRAME_HEADER <= write_offset:
+        pos = self._frame_pos
+        while pos + FRAME_HEADER <= write_offset and (max_count is None or len(out) < max_count):
             send_seq, plen = struct.unpack_from("<QI", mm, DATA_START + pos)
             if send_seq >= cursor:
                 payload = mm[
@@ -131,6 +138,8 @@ class ShmSignalReader:
                 except json.JSONDecodeError as exc:
                     logger.warning("shm reader: 跳过无法解析的信号帧: %s", exc)
             pos += FRAME_HEADER + plen
+        # 推进物理扫描位置（高水位）
+        self._frame_pos = pos
         # 游标推进到「最后读到的 send_seq + 1」（send_seq 全局单调递增）
         self._cursor = last_seq + 1
         self._save_cursor(self._cursor)

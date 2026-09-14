@@ -6,12 +6,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import state as app_state
 from ..market import state as market_state
 from .control import list_replay_dates
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/quote", tags=["quote"])
 
@@ -28,14 +33,27 @@ class SeekRequest(BaseModel):
 
 def _state_dict() -> dict:
     ctrl = app_state.quote_control
-    if ctrl is None:
-        return {"mode": "unknown", "running": False, "date": "", "speed": 0.0,
-                "csv_path": "", "latest_tick_time": "", "paused": False, "seeking": False}
-    s = ctrl.state
+    sig = app_state.signal_ingest
+    # mode 优先取 SignalIngestManager（quote-ingest 子进程，封板/K线信号）
+    mode = sig.mode if sig is not None else (ctrl.state.mode if ctrl is not None else "unknown")
+    date = ""
+    speed = 0.0
+    csv_path = ""
+    running = False
+    paused = False
+    seeking = False
+    if ctrl is not None:
+        s = ctrl.state
+        date = s.date
+        speed = s.speed
+        csv_path = s.csv_path
+        running = s.running
+        paused = s.paused
+        seeking = s.seeking
     return {
-        "mode": s.mode, "date": s.date, "speed": s.speed,
-        "csv_path": s.csv_path, "running": s.running,
-        "paused": s.paused, "seeking": s.seeking,
+        "mode": mode, "date": date, "speed": speed,
+        "csv_path": csv_path, "running": running,
+        "paused": paused, "seeking": seeking,
         # 最新 tick 交易所时间（回放时即“回放当前时间”，区别于浏览器本地时间）
         "latest_tick_time": market_state.tick_cache.latest_tick_time,
     }
@@ -49,15 +67,38 @@ def get_mode() -> dict:
 
 @router.post("/mode")
 async def switch_mode(req: ModeSwitchRequest) -> dict:
-    """运行时切换 live/replay，无需重启进程。"""
+    """运行时切换 live/replay，无需重启进程。
+
+    两条链路：
+    1. SignalIngestManager（quote-ingest 子进程：封板/K线信号）——同步切换
+    2. QuoteControl（旧 tick 消费：题材/报警/价格）——后台切换（避免
+       MdbxReplaySource 全速回放阻塞事件循环，见 issue #53）
+    """
     ctrl = app_state.quote_control
     if ctrl is None:
         raise HTTPException(status_code=503, detail="quote control 未就绪")
+
+    # 后台切换 QuoteControl（不阻塞 switch_mode 返回）
+    asyncio.create_task(_ctrl_switch(ctrl, req))
+
+    # 同步切换 SignalIngestManager（quote-ingest 子进程）
+    sig_ingest = app_state.signal_ingest
+    if sig_ingest is not None:
+        try:
+            await sig_ingest.start(req.mode, date=req.date)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("signal ingest 切换失败 mode=%s: %s", req.mode, exc)
+    return {**_state_dict(), "available_dates": list_replay_dates()}
+
+
+async def _ctrl_switch(ctrl, req: ModeSwitchRequest) -> None:
+    """后台切换 QuoteControl（隔离异常与阻塞）。"""
     try:
         await ctrl.switch(req.mode, date=req.date, speed=req.speed)
     except (ValueError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {**_state_dict(), "available_dates": list_replay_dates()}
+        logger.warning("quote control 切换失败 mode=%s: %s", req.mode, exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("quote control 切换异常 mode=%s: %s", req.mode, exc)
 
 
 @router.post("/pause")
