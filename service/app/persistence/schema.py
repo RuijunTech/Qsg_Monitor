@@ -1,0 +1,90 @@
+"""不可变状态落库的 SQLite 表结构。
+
+表设计原则（见 docs/data_processing_migration_plan.md 第四节）：
+- 所有表按 trade_date 分区/索引，便于按交易日排查。
+- 只存"一旦生成就不改动的状态"（盘前静态数据 + 盘中首次生成后固定的事件/快照）。
+- 幂等建表，服务启动时调用 init_immutable_db 确保库就绪。
+"""
+
+import sqlite3
+from pathlib import Path
+
+# 表结构 DDL（幂等 CREATE TABLE IF NOT EXISTS）
+DDL = [
+    # 股票基础信息（盘前加载，当日不变）
+    """CREATE TABLE IF NOT EXISTS stock_basic (
+        ts_code TEXT PRIMARY KEY,
+        name TEXT,
+        industry TEXT,
+        list_status TEXT,
+        updated_at TEXT
+    )""",
+    # 涨跌停（盘前加载，按 trade_date）
+    """CREATE TABLE IF NOT EXISTS daily_limit (
+        trade_date TEXT,
+        ts_code TEXT,
+        limit_type TEXT,
+        limit_times INTEGER,
+        close REAL,
+        name TEXT,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 连板（盘前计算）
+    """CREATE TABLE IF NOT EXISTS consecutive_board (
+        trade_date TEXT,
+        ts_code TEXT,
+        limit_times INTEGER,
+        stage TEXT,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 竞价涨停（09:25 固定）
+    """CREATE TABLE IF NOT EXISTS auction_limit (
+        trade_date TEXT,
+        ts_code TEXT,
+        bid_p REAL,
+        bid_v INTEGER,
+        upper_limit REAL,
+        time TEXT,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 封板事件（不可变事件追加，不覆盖）
+    """CREATE TABLE IF NOT EXISTS seal_event (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trade_date TEXT,
+        ts_code TEXT,
+        event_type TEXT,
+        event_time TEXT,
+        seal_amount REAL,
+        is_one_word INTEGER,
+        first_touch_time TEXT,
+        first_seal_time TEXT
+    )""",
+    # K线（每根 bar 收盘后追加，不可变）
+    """CREATE TABLE IF NOT EXISTS kline_bar (
+        trade_date TEXT,
+        ts_code TEXT,
+        timeframe TEXT,
+        bar_time TEXT,
+        open REAL,
+        high REAL,
+        low REAL,
+        close REAL,
+        volume REAL,
+        PRIMARY KEY(trade_date, ts_code, timeframe, bar_time)
+    )""",
+    # 索引：按交易日+标的查封板事件
+    """CREATE INDEX IF NOT EXISTS idx_seal_event_date
+        ON seal_event(trade_date, ts_code)""",
+]
+
+
+def init_immutable_db(db_path: str) -> None:
+    """幂等初始化不可变状态库（建表 + 索引）。"""
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        for ddl in DDL:
+            conn.execute(ddl)
+        conn.commit()
+    finally:
+        conn.close()
