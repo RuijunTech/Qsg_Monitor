@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .csv_replay import CsvReplayQuoteSource, ReplayControl, parse_tick_time_ms
-from .live_json import LiveJsonQuoteSource
+from .mdbx_source import MdbxQuoteSource
 from .prev_limit import load_prev_limit_up
 from .source import QuoteSource
 
@@ -145,12 +145,17 @@ class QuoteControl:
                 raise FileNotFoundError(f"回放数据不存在：{REPLAY_ROOT / date}")
             self._replay_ctl = ReplayControl()
             return CsvReplayQuoteSource(str(csv_path), speed=speed, control=self._replay_ctl), str(csv_path), data_type
-        # live
+        # live: 从 MDBX 落地库实时消费（替代 socket 51567，因其缺 bid/ask）
         self._replay_ctl = None
-        host = os.getenv("QUOTE_LIVE_HOST", "127.0.0.1")
-        port = int(os.getenv("QUOTE_LIVE_PORT", "51567"))
-        retry = float(os.getenv("QUOTE_LIVE_RETRY", "5"))
-        return LiveJsonQuoteSource(host=host, port=port, retry_delay=retry), "", "live"
+        today = self._today()
+        return MdbxQuoteSource(date=today), "", "live"
+
+    @staticmethod
+    def _today() -> str:
+        """今日交易日日期（Asia/Shanghai），用于定位当日 MDBX 库。"""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
 
     async def _run(self, source: QuoteSource) -> None:
         async for tick in source.stream():

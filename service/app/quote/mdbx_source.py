@@ -1,0 +1,187 @@
+"""MDBX 实时行情源：启动 Rust quote_live 子进程，从其 stdout 消费 tick。
+
+替代 socket(51567) JSON 流——socket 缺 bid/ask 字段，而 MDBX 落地的 tick
+记录含完整 10 档买卖盘。quote_live 从 MDBX 增量读 tick，输出 JSON Lines
+(字段名与 CSV 回放一致)，本模块解析为 QuoteTick，并持久化消费游标(RecvIdx)，
+支持服务重启后断点续读 / 当日快速回放。
+
+架构:
+  quote_server(写) -> /srv/quote/data/<YYYYMMDD>/mdbx.dat
+    -> [Rust quote_live 子进程] --stdout JSON Lines-->
+    -> MdbxQuoteSource.stream() --QuoteTick--> QuoteControl._consume
+"""
+
+import asyncio
+import logging
+import os
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import AsyncIterator, Optional
+from zoneinfo import ZoneInfo
+
+from .models import QuoteTick
+from .source import QuoteSource, parse_mdbx_line
+
+logger = logging.getLogger(__name__)
+
+# Rust reader 二进制路径 + MDBX 数据根目录（可用环境变量覆盖）
+QUOTE_LIVE_BIN = os.getenv(
+    "QUOTE_LIVE_BIN",
+    "/home/huajun/ai_projects/Qsg_Monitor/service/bin/quote_live",
+)
+MDBX_ROOT = os.getenv("QUOTE_MDBX_ROOT", "/srv/quote/data")
+
+# 游标持久化文件（SQLite，独立于 quote_state，避免语义混淆）
+CURSOR_DB = os.getenv(
+    "QUOTE_CURSOR_DB",
+    "/nas/qsg_monitor/state/mdbx_cursor.db",
+)
+
+# 每消费多少条持久化一次游标（避免每条都写 SQLite）
+PERSIST_EVERY = 1000
+
+
+class MdbxCursorStore:
+    """MDBX 消费游标持久化（按交易日记录 next_recv_idx）。"""
+
+    def __init__(self, db_path: str = CURSOR_DB) -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        return conn
+
+    def _init_db(self) -> None:
+        with self._conn() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS mdbx_cursor (
+                    date TEXT PRIMARY KEY,
+                    next_recv_idx INTEGER NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            conn.commit()
+
+    def load(self, date: str) -> int:
+        """读取某交易日的游标；无记录返回 1（从头开始）。"""
+        try:
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT next_recv_idx FROM mdbx_cursor WHERE date = ?", (date,)
+                ).fetchone()
+            if row:
+                return int(row[0])
+            return 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("mdbx cursor: 读取游标失败(%s)，默认从 1 开始", exc)
+            return 1
+
+    def save(self, date: str, next_recv_idx: int) -> None:
+        """保存某交易日的游标。"""
+        try:
+            with self._conn() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO mdbx_cursor (date, next_recv_idx, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (date, next_recv_idx, datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()),
+                )
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("mdbx cursor: 保存游标失败(%s)", exc)
+
+
+class MdbxQuoteSource(QuoteSource):
+    """从 MDBX 增量消费 tick 的实时行情源。
+
+    启动 Rust quote_live 子进程，读其 stdout JSON Lines，解析为 QuoteTick。
+    消费游标(RecvIdx)持久化到 SQLite，重启后断点续读。
+    """
+
+    def __init__(
+        self,
+        date: str,
+        poll_ms: int = 200,
+        cursor_store: Optional[MdbxCursorStore] = None,
+    ) -> None:
+        self._date = date
+        self._db_dir = os.path.join(MDBX_ROOT, date)
+        self._poll_ms = poll_ms
+        self._cursor_store = cursor_store or MdbxCursorStore()
+
+    @property
+    def db_dir(self) -> str:
+        return self._db_dir
+
+    async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
+        start = self._cursor_store.load(self._date)
+        logger.info(
+            "mdbx source: 启动 reader db=%s start_recv_idx=%d poll_ms=%d",
+            self._db_dir, start, self._poll_ms,
+        )
+
+        if not os.path.isdir(self._db_dir):
+            logger.error("mdbx source: 当日数据目录不存在 %s（可能非交易日或服务未启动）", self._db_dir)
+            return
+
+        proc = await asyncio.create_subprocess_exec(
+            QUOTE_LIVE_BIN,
+            self._db_dir,
+            "--start", str(start),
+            "--poll-ms", str(self._poll_ms),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        # 异步读 stderr，避免 pipe 满阻塞 Rust 进程，同时保留诊断日志
+        stderr_task = asyncio.create_task(self._drain_stderr(proc))
+
+        cursor = start
+        emitted = 0
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                tick = parse_mdbx_line(raw.decode("utf-8", "replace"))
+                if tick is None:
+                    continue
+                cursor = tick.recv_idx + 1
+                emitted += 1
+                # 节流持久化游标
+                if emitted % PERSIST_EVERY == 0:
+                    self._cursor_store.save(self._date, cursor)
+                yield tick
+        finally:
+            # 结束前保存最终游标（正常退出/取消时都尽力落盘）
+            if cursor > start:
+                self._cursor_store.save(self._date, cursor)
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            logger.info("mdbx source: reader 退出，累计消费 %d 条，游标=%d", emitted, cursor)
+
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        """持续读取 Rust 子进程 stderr，转发到日志（避免 pipe 满阻塞）。"""
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", "replace").strip()
+                if text:
+                    logger.info("[quote_live] %s", text)
+        except Exception:  # noqa: BLE001
+            pass
