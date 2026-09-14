@@ -56,6 +56,45 @@ def _today() -> str:
     return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
 
 
+def _now_day_ns() -> int:
+    """当前「当日纳秒」（0 点起算，与快照 last_tick_ns 同基准）。"""
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    return (now.hour * 3600 + now.minute * 60 + now.second) * 1_000_000_000 + now.microsecond * 1000
+
+
+@router.get("/monitor")
+def monitor() -> dict:
+    """行情监控：市场时间 / 累计 tick / 连接状态（快照元数据）。"""
+    reader = MarketSnapshotReader(SNAPSHOT_SEGMENT)
+    if not reader.open():
+        return {"connected": False, "market_time": "", "tick_count": 0, "last_tick_time": ""}
+    try:
+        last_tick = reader.last_tick_ns()
+        market_time = reader.market_time()
+        tick_count = reader.tick_count()
+        # 连接判断：最近 tick 的 data_time 与当前时间差 < 30 秒（实时模式）
+        # 回放模式下 last_tick 是历史时间，连接状态由子进程 running 兜底
+        gap = _now_day_ns() - last_tick if last_tick > 0 else 1 << 62
+        connected = 0 <= gap < 30_000_000_000
+        return {
+            "connected": connected,
+            "market_time": market_time,
+            "tick_count": tick_count,
+            "last_tick_time": _ns_to_hms_str(last_tick),
+        }
+    finally:
+        reader.close()
+
+
+def _ns_to_hms_str(ns: int) -> str:
+    if ns <= 0:
+        return ""
+    secs = ns // 1_000_000_000
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
 def _get_stock_topics(ts_code: str) -> list[str]:
     """从 SectorEngine topic_window 取股票所属题材名列表（最多3个，按热度排序）。"""
     eng = sector_state.sector_engine

@@ -18,6 +18,23 @@ export default function MonitorPage() {
   const { events, alerts, connected }             = useSSEStream(token);
   const { indices, connected: sectorConnected }   = useSectorStream();
 
+  // 行情监控（市场时间 / 连接状态 / 累计 tick，来自 MarketSnapshotStore 快照）
+  const [monitor, setMonitor] = useState<{connected: boolean; market_time: string; tick_count: number}>({
+    connected: false, market_time: '', tick_count: 0,
+  });
+
+  useEffect(() => {
+    const poll = async () => {
+      try {
+        const resp = await authFetch('/market/monitor');
+        if (resp.ok) setMonitor(await resp.json());
+      } catch { /* 忽略 */ }
+    };
+    poll();
+    const t = setInterval(poll, 3000);
+    return () => clearInterval(t);
+  }, []);
+
   useEffect(() => {
     const t = getToken();
     if (!t) { router.push('/login'); return; }
@@ -51,9 +68,15 @@ export default function MonitorPage() {
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
         <h1 style={{ margin: 0, fontSize: 18 }}>监控看板</h1>
         <span style={{ fontSize: 12 }}>
-          {connected
+          {monitor.connected
             ? <span style={{ color: 'green' }}>● 行情已连接</span>
             : <span style={{ color: '#aaa' }}>○ 行情未连接</span>}
+        </span>
+        <span style={{ fontSize: 12, color: '#666', fontFamily: 'monospace' }}>
+          🕐 市场时间 {monitor.market_time || '—'}
+        </span>
+        <span style={{ fontSize: 12, color: '#888' }}>
+          tick {monitor.tick_count.toLocaleString()}
         </span>
         <span style={{ fontSize: 12 }}>
           {sectorConnected
