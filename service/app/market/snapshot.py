@@ -48,6 +48,10 @@ class StockSnapshot:
     pending_amt_spread: float | None = None  # 挂单金额差（万元）
     # 封板状态（来自 SectorEngine realtime cache，可选）
     seal_state:    str   = ""
+    # 封板事件字段（由 Rust SealSignal 经共享内存信号更新）
+    first_seal_time: str = ""   # 首封时间 HH:MM:SS
+    first_touch_time: str = ""  # 首触时间 HH:MM:SS
+    zhaban_count:    int = 0    # 炸板次数
     # tick 计数，用于调试
     tick_count:    int   = 0
 
@@ -164,6 +168,13 @@ class TickSnapshotCache:
 
     def get(self, ts_code: str) -> StockSnapshot | None:
         return self._cache.get(ts_code)
+
+    def get_or_create(self, ts_code: str) -> StockSnapshot:
+        """获取或创建占位快照（信号驱动更新时用，可能先于 tick 到达）。"""
+        if ts_code not in self._cache:
+            code = ts_code.split('.')[0]
+            self._cache[ts_code] = StockSnapshot(ts_code=ts_code, code=code)
+        return self._cache[ts_code]
 
     def get_all(self) -> dict[str, StockSnapshot]:
         """返回当前所有快照（只读视图）。"""

@@ -224,11 +224,19 @@ async def lifespan(app: FastAPI):
     # 3. tick 流由 QuoteControl 管理（支持运行时 live/replay 热切换，issue #31）
     state.quote_control = QuoteControl(consume=_consume_tick)
 
+    # 4. 信号摄入管理器（quote-ingest 子进程：MDBX → .so 信号 → 共享内存）
+    #    封板/K线已迁 Rust（SealSignal/KlineSignal），Python 侧读共享内存更新快照。
+    from .quote.signal_ingest import SignalIngestManager
+    state.signal_ingest = SignalIngestManager()
+
     source     = MockAggregationSource(state.bus)
     mock_task  = asyncio.create_task(source.run())
     await state.quote_control.start_initial()
+    # 启动信号摄入（live 模式实时跟随）
+    await state.signal_ingest.start("live")
     yield
     mock_task.cancel()
+    await state.signal_ingest.stop()
     await state.quote_control.shutdown()
     await asyncio.gather(mock_task, return_exceptions=True)
 
