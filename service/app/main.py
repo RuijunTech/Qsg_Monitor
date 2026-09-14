@@ -112,8 +112,19 @@ def _consume_tick(tick) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from .startup_checks import (
+        check_prev_limit_data,
+        check_stock_names,
+        check_sector_engine,
+        log_startup_checks,
+    )
+    
+    startup_results = []
+    
     # 1. 题材引擎盘前初始化
+    logger.info("🚀 开始启动初始化...")
     sector_state.sector_engine = await asyncio.to_thread(build_sector_engine)
+    startup_results.extend(check_sector_engine(sector_state.sector_engine))
 
     # 2. 加载昨日涨停 / 跌停数据 + 全市场股票名称
     #    优先用本地 tushare_db 缓存（127.0.0.1:8000），失败时回退到直接调 Tushare HTTP
@@ -155,19 +166,25 @@ async def lifespan(app: FastAPI):
                     market_state.prev_limit_up[r["ts_code"]] = r
                 elif r.get("limit") == "D":
                     market_state.prev_limit_down[r["ts_code"]] = r
+            up_count = len(market_state.prev_limit_up)
+            down_count = len(market_state.prev_limit_down)
             logger.info("market: ✅ 昨日涨停=%d 跌停=%d (日期=%s, 来源: tushare_db 本地)",
-                        len(market_state.prev_limit_up), len(market_state.prev_limit_down), prev_date)
+                        up_count, down_count, prev_date)
+            startup_results.extend(check_prev_limit_data(prev_date, up_count, down_count))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("market: ❌ 加载昨日涨跌停失败(%s)", exc)
+            logger.error("market: ❌ 加载昨日涨跌停失败(%s)", exc)
+            startup_results.extend(check_prev_limit_data(prev_date, 0, 0))
     else:
-        logger.warning("market: ⚠️  无法确定昨日日期，跳过昨日涨跌停加载")
+        logger.error("market: ⚠️  无法确定昨日日期，跳过昨日涨跌停加载")
+        startup_results.extend(check_prev_limit_data(None, 0, 0))
 
     # 全市场股票名称（优先本地缓存）
     try:
         name_rows = query_local("stock_basic", {"list_status": "L"}, ["ts_code","name","symbol"])
         market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows if r.get("name")}
-        logger.info("market: 股票名称字典加载完成，%d 条（来源: tushare_db 本地）",
-                    len(market_state.stock_names))
+        stock_count = len(market_state.stock_names)
+        logger.info("market: 股票名称字典加载完成，%d 条（来源: tushare_db 本地）", stock_count)
+        startup_results.extend(check_stock_names(stock_count))
     except Exception as exc:  # noqa: BLE001
         # 本地失败，回退到直接 Tushare HTTP
         logger.warning("market: 本地 tushare_db 读取名称失败(%s)，尝试直接回源", exc)
@@ -177,10 +194,16 @@ async def lifespan(app: FastAPI):
             name_rows2 = client2.fetch("stock_basic", {"list_status": "L"}, "ts_code,name,symbol")
             client2.close()
             market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows2 if r.get("name")}
-            logger.info("market: 名称字典回源完成，%d 条", len(market_state.stock_names))
+            stock_count = len(market_state.stock_names)
+            logger.info("market: 名称字典回源完成，%d 条", stock_count)
+            startup_results.extend(check_stock_names(stock_count))
         except Exception as exc2:  # noqa: BLE001
-            logger.warning("market: 名称字典全部失败(%s)", exc2)
+            logger.error("market: 名称字典全部失败(%s)", exc2)
+            startup_results.extend(check_stock_names(0))
 
+    # 记录启动检查结果
+    log_startup_checks(startup_results)
+    
     # 3. tick 流由 QuoteControl 管理（支持运行时 live/replay 热切换，issue #31）
     state.quote_control = QuoteControl(consume=_consume_tick)
 
