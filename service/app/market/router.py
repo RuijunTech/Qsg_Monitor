@@ -12,11 +12,13 @@ from fastapi.responses import StreamingResponse
 
 from . import state as mkt
 from ..sector import state as sector_state
+from ..persistence.snapshot_reader import MarketSnapshotReader
 
 router = APIRouter(prefix="/market", tags=["market"])
 
 EVENTS_DB = Path("/nas/event-stocks-cj/events.db")
 IMMUTABLE_DB = Path("/nas/qsg_monitor/state/immutable.db")
+SNAPSHOT_SEGMENT = "/dev/shm/qsg_aggregation_snapshot"
 
 
 def _load_stock_status(trade_date: str) -> dict[str, dict]:
@@ -37,6 +39,17 @@ def _load_stock_status(trade_date: str) -> dict[str, dict]:
         return {}
     finally:
         conn.close()
+
+
+def _load_snapshot() -> dict[str, dict]:
+    """从 MarketSnapshotStore（共享内存）读全市场快照（每只股票最新状态）。"""
+    reader = MarketSnapshotReader(SNAPSHOT_SEGMENT)
+    if not reader.open():
+        return {}
+    try:
+        return reader.read_snapshots()
+    finally:
+        reader.close()
 
 
 def _today() -> str:
@@ -380,7 +393,7 @@ def list_stocks() -> dict:
         except Exception:  # noqa: BLE001
             rt_all = {}
 
-    # 关注集合：昨日涨停 ∪ 今日封板（stock_status）∪ 竞价涨停
+    # 关注集合：昨日涨停 ∪ 今日封板（stock_status + 快照）∪ 竞价涨停
     watch: set[str] = set(mkt.prev_limit_up.keys())
     watch |= set(mkt.auction_limit_up.keys())
     for ts, snap in cache.items():
@@ -390,17 +403,27 @@ def list_stocks() -> dict:
     # 从 stock_status（SQLite）加载封板股票的最新状态
     status_map = _load_stock_status(_today())
     watch |= set(status_map.keys())
+    # 从 MarketSnapshotStore（共享内存）加载全市场快照（基础字段）
+    snapshot_map = _load_snapshot()
+    for sym, s in snapshot_map.items():
+        if s.get("is_sealed") or s.get("is_one_word") or s.get("seal_state"):
+            watch.add(sym)
 
-    stocks = [_build_stock_row(ts, cache.get(ts), rt_all.get(ts), status_map.get(ts)) for ts in watch]
+    stocks = [
+        _build_stock_row(ts, cache.get(ts), rt_all.get(ts), status_map.get(ts), snapshot_map.get(ts))
+        for ts in watch
+    ]
     # 排序：封板优先 → 涨幅降序
     stocks.sort(key=lambda x: (not x["is_sealed"], -x["pct_chg"]))
     return {"stocks": stocks, "total": len(stocks)}
 
 
-def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None) -> dict:
-    """合并单只股票的关注字段（stock_status 优先，snapshot/realtime fallback）。"""
-    # 价格/盘口/封板字段：优先 stock_status（SQLite，hlib_rs 信号产出），fallback snap
+def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None, snapshot: dict | None = None) -> dict:
+    """合并单只股票的关注字段（快照优先 → stock_status → 内存快照 fallback）。"""
+    # 字段优先级：snapshot（全市场快照，最新）> status（stock_status，封板事件）> snap（内存）
     def _field(key: str, default=0.0):
+        if snapshot is not None and snapshot.get(key) not in (None, "", 0.0):
+            return snapshot.get(key)
         if status is not None and status.get(key) not in (None, "", 0.0):
             return status.get(key)
         return getattr(snap, key, default) if snap else default
@@ -409,8 +432,8 @@ def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None) -> dict
         "ts_code": ts_code,
         "code": ts_code.split(".")[0],
         "name": _get_name(ts_code),
-        "has_tick": snap is not None or status is not None,
-        # 价格（优先 stock_status）
+        "has_tick": snap is not None or status is not None or snapshot is not None,
+        # 价格（优先快照）
         "price": _field("price"),
         "pct_chg": round(_field("pct_chg"), 2),
         "upper_limit": _field("upper_limit"),
@@ -423,15 +446,15 @@ def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None) -> dict
         "bid_v1": int(_field("bid_v1")),
         "ask_p1": _field("ask_p1"),
         "ask_v1": int(_field("ask_v1")),
-        # 封板（优先 stock_status）
+        # 封板（优先快照）
         "seal_state": _field("seal_state", "") or (getattr(rt, "seal_state", "") if rt else ""),
         "seal_amount": round(float(_field("seal_amount")) / 1e4, 1),  # 元→万元
         "first_touch_time": _field("first_touch_time", "") or (getattr(rt, "first_touch_time", "") if rt else ""),
         "first_seal_time": _field("first_seal_time", "") or (getattr(rt, "first_seal_time", "") if rt else ""),
         # 形态
         "is_touched": bool(_field("first_touch_time", "")) or (snap.is_touched if snap else False),
-        "is_sealed": bool(status.get("is_sealed")) if status else (snap.is_sealed if snap else False),
-        "is_one_word": bool(status.get("is_one_word")) if status else (snap.is_one_word if snap else False),
+        "is_sealed": bool(snapshot.get("is_sealed")) if snapshot else (bool(status.get("is_sealed")) if status else (snap.is_sealed if snap else False)),
+        "is_one_word": bool(snapshot.get("is_one_word")) if snapshot else (bool(status.get("is_one_word")) if status else (snap.is_one_word if snap else False)),
         # 连板
         "limit_times": mkt.prev_limit_up.get(ts_code, {}).get("limit_times") or 0,
         "prev_close_hist": mkt.prev_limit_up.get(ts_code, {}).get("close") or 0.0,

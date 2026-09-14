@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from .. import state as app_state
 from ..market import state as market_state
+from ..persistence.snapshot_reader import MarketSnapshotReader
 from .control import list_replay_dates
 
 logger = logging.getLogger(__name__)
@@ -54,9 +55,20 @@ def _state_dict() -> dict:
         "mode": mode, "date": date, "speed": speed,
         "csv_path": csv_path, "running": running,
         "paused": paused, "seeking": seeking,
-        # 最新 tick 交易所时间（回放时即“回放当前时间”，区别于浏览器本地时间）
-        "latest_tick_time": market_state.tick_cache.latest_tick_time,
+        # 市场时间（从 MarketSnapshotStore 快照读最新 tick 交易所时间）
+        "latest_tick_time": _market_time(),
     }
+
+
+def _market_time() -> str:
+    """从 MarketSnapshotStore（共享内存）读最新市场时间。"""
+    reader = MarketSnapshotReader()
+    if not reader.open():
+        return market_state.tick_cache.latest_tick_time
+    try:
+        return reader.market_time()
+    finally:
+        reader.close()
 
 
 @router.get("/mode")
