@@ -389,8 +389,8 @@ def _build_stock_row(ts_code: str, snap, rt) -> dict:
         # 封板（状态机优先来自 sector realtime）
         "seal_state": (getattr(rt, "seal_state", "") or "") if rt else (snap.seal_state if snap else ""),
         "seal_amount": round(snap.seal_amount / 1e4, 1) if snap else 0.0,  # 万元
-        "first_touch_time": getattr(rt, "first_touch_time", "") if rt else "",
-        "first_seal_time": getattr(rt, "first_seal_time", "") if rt else "",
+        "first_touch_time": (snap.first_touch_time if snap else "") or (getattr(rt, "first_touch_time", "") if rt else ""),
+        "first_seal_time": (snap.first_seal_time if snap else "") or (getattr(rt, "first_seal_time", "") if rt else ""),
         # 形态
         "is_touched": snap.is_touched if snap else False,
         "is_sealed": snap.is_sealed if snap else False,
