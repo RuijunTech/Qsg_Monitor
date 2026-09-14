@@ -72,6 +72,23 @@ DDL = [
         volume REAL,
         PRIMARY KEY(trade_date, ts_code, timeframe, bar_time)
     )""",
+    # 股票最新状态（每只一条，封板状态/涨幅/封单差/首触/首封等可变状态，UPSERT）
+    """CREATE TABLE IF NOT EXISTS stock_status (
+        trade_date TEXT,
+        ts_code TEXT,
+        price REAL,
+        pct_chg REAL,
+        is_sealed INTEGER,
+        seal_state TEXT,
+        seal_amount REAL,
+        pending_vol_spread REAL,
+        first_touch_time TEXT,
+        first_seal_time TEXT,
+        zhaban_count INTEGER,
+        is_one_word INTEGER,
+        updated_at TEXT,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
     # 索引：按交易日+标的查封板事件
     """CREATE INDEX IF NOT EXISTS idx_seal_event_date
         ON seal_event(trade_date, ts_code)""",

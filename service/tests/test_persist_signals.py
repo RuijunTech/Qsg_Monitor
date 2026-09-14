@@ -28,11 +28,36 @@ def _seal_signal(symbol="600000.SH", event_code=1.0, first_seal_time=34_260_000_
         "ts": 34_260_000_000_000,
         "values": [
             ["value", event_code],
+            ["pct_chg", 10.0],
+            ["seal_amount", 110.0],
+            ["pending_vol_spread", 500.0],
+            ["first_touch_time", 34_200_000_000_000],
             ["first_seal_time", first_seal_time],
             ["zhaban_count", 0.0],
             ["is_one_word", is_one_word],
         ],
     }
+
+
+def test_persist_seal_stock_status(tmp_path):
+    """封板事件同时落 seal_event + stock_status（最新状态 UPSERT）。"""
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    stats = persist_signals([_seal_signal()], "20260914", db)
+    assert stats == {"kline": 0, "seal": 1}
+
+    conn = sqlite3.connect(db)
+    row = conn.execute(
+        "SELECT seal_state, seal_amount, pct_chg, is_one_word, first_seal_time "
+        "FROM stock_status WHERE trade_date='20260914' AND ts_code='600000.SH'"
+    ).fetchone()
+    conn.close()
+    assert row[0] == "首封"
+    assert row[1] == 110.0  # seal_amount
+    assert row[2] == 10.0   # pct_chg
+    assert row[3] == 0      # is_one_word
+    assert row[4] == "09:31:00"  # first_seal_time
 
 
 def test_persist_kline(tmp_path):

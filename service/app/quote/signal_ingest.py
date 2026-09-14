@@ -14,6 +14,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from ..market.signal_update import apply_signals
+from ..persistence.persist_signals import persist_signals
 from ..persistence.shm_reader import ShmSignalReader
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ class SignalIngestManager:
         self._reader = ShmSignalReader(QUOTE_INGEST_SEGMENT)
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
         self._mode = "live"  # 当前模式（供前端查询）
+        self._date = ""      # 当前交易日（落 SQLite 用）
 
     @property
     def mode(self) -> str:
@@ -112,6 +114,7 @@ class SignalIngestManager:
         """启动 quote-ingest 子进程 + 信号轮询。"""
         await self.stop()
         self._mode = mode
+        self._date = date or self._today()
         # 重置共享内存段（避免模式切换时信号累积爆满）
         self._reset_segment()
         # 从头重放（quote-ingest 从游标 1 重新生产 send_seq）时，重置 shm_reader 游标，
@@ -161,7 +164,12 @@ class SignalIngestManager:
                 try:
                     signals = await asyncio.to_thread(self._reader.read_signals, 5000)
                     if signals:
-                        stats = apply_signals(signals)
+                        # 统一流程：增量信号 → 落 SQLite（K线/封板/最新状态）
+                        stats = await asyncio.to_thread(
+                            persist_signals, signals, self._date
+                        )
+                        # 过渡：同步更新内存快照（前端暂读快照，后续改读 SQLite）
+                        apply_signals(signals)
                         logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("signal ingest: 读信号失败 %s", exc)
@@ -171,6 +179,7 @@ class SignalIngestManager:
             try:
                 signals = await asyncio.to_thread(self._reader.read_signals, 5000)
                 if signals:
+                    await asyncio.to_thread(persist_signals, signals, self._date)
                     apply_signals(signals)
             except Exception:  # noqa: BLE001
                 pass

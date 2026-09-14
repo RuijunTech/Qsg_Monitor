@@ -12,6 +12,7 @@
 import logging
 import sqlite3
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Optional
 
@@ -73,6 +74,22 @@ def persist_signals(
 
             elif name == "seal":
                 event_code = vals.get("value", 0.0)
+                zhaban = int(vals.get("zhaban_count", 0.0))
+                is_one_word = int(vals.get("is_one_word", 0.0))
+                seal_amount = vals.get("seal_amount", 0.0)
+                first_touch = ns_to_time(vals.get("first_touch_time", 0.0))
+                first_seal = ns_to_time(vals.get("first_seal_time", 0.0))
+                # seal_state 标签：首封 / 炸板×N / 回封(炸N次)
+                if event_code == 1.0:
+                    seal_state = "首封"
+                elif event_code == 2.0:
+                    seal_state = f"炸板×{zhaban}"
+                elif event_code == 3.0:
+                    seal_state = f"回封(炸{zhaban}次)"
+                else:
+                    seal_state = ""
+
+                # 1. 事件追加（不可变）
                 conn.execute(
                     "INSERT INTO seal_event "
                     "(trade_date, ts_code, event_type, event_time, seal_amount,"
@@ -83,10 +100,33 @@ def persist_signals(
                         symbol,
                         SEAL_EVENT_TYPE.get(event_code, "unknown"),
                         ns_to_time(ts),
-                        0.0,  # seal_amount 暂未从信号输出，占位
-                        int(vals.get("is_one_word", 0.0)),
-                        "",   # first_touch_time 暂未输出
-                        ns_to_time(vals.get("first_seal_time", 0.0)),
+                        seal_amount,
+                        is_one_word,
+                        first_touch,
+                        first_seal,
+                    ),
+                )
+                # 2. 最新状态 UPSERT（可变状态，前端读此表）
+                conn.execute(
+                    "INSERT OR REPLACE INTO stock_status "
+                    "(trade_date, ts_code, price, pct_chg, is_sealed, seal_state,"
+                    " seal_amount, pending_vol_spread, first_touch_time, first_seal_time,"
+                    " zhaban_count, is_one_word, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        trade_date,
+                        symbol,
+                        vals.get("price", 0.0),
+                        vals.get("pct_chg", 0.0),
+                        1 if event_code in (1.0, 3.0) else 0,  # 首封/回封=封板，炸板=开板
+                        seal_state,
+                        seal_amount,
+                        vals.get("pending_vol_spread", 0.0),
+                        first_touch,
+                        first_seal,
+                        zhaban,
+                        is_one_word,
+                        datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
                     ),
                 )
                 stats["seal"] += 1
