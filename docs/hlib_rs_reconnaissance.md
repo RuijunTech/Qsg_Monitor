@@ -200,5 +200,9 @@ qsg-aggregation 侧实现（或复用 hlib 的某种聚合，但当前没有现�
 但用流式方式喂数据（逐条实时分发，不做全量预加载）。tick→bar 聚合也在 qsg-aggregation 侧做。
 hlib_rs 只需暴露 Signal trait + SignalFactory（已存在），不改动 hlib_rs 核心。
 
-**关键依赖问题**（Phase 1 开工前需确认）：qsg-aggregation 如何 path 依赖 hlib_rs 的
-`signal` + `market_data_types` crate（hlib_rs 是否可被外部 workspace path 引用，还是需复制类型定义）。
+**关键依赖问题**（已验证 2026-09-14）：qsg-aggregation 可 path 依赖 hlib_rs 的
+`signal` + `market_data_types` crate，编译干净（cargo check 5s，仅 warning）。
+- edition 2024（signal）与 2021（qsg）兼容
+- workspace 依赖（serde/anyhow/tracing）自动解析到 hlib_rs workspace
+- 无循环依赖：signal/market_data_types 不依赖 qsg-aggregation（只有 qsg_bridge 依赖 shared-mem-core）
+- 结论：quote-ingest 直接 path 依赖 `signal` + `market_data_types`，无需复制类型定义
