@@ -4,6 +4,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -14,6 +16,31 @@ from ..sector import state as sector_state
 router = APIRouter(prefix="/market", tags=["market"])
 
 EVENTS_DB = Path("/nas/event-stocks-cj/events.db")
+IMMUTABLE_DB = Path("/nas/qsg_monitor/state/immutable.db")
+
+
+def _load_stock_status(trade_date: str) -> dict[str, dict]:
+    """从 stock_status 表加载最新封板/价格状态（前端展示用，统一走 SQLite）。
+
+    返回 {ts_code: {price, pct_chg, upper_limit, ...}}。
+    """
+    if not IMMUTABLE_DB.exists():
+        return {}
+    conn = sqlite3.connect(IMMUTABLE_DB)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT * FROM stock_status WHERE trade_date = ?", (trade_date,)
+        ).fetchall()
+        return {r["ts_code"]: dict(r) for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        conn.close()
+
+
+def _today() -> str:
+    return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
 
 
 def _get_stock_topics(ts_code: str) -> list[str]:
@@ -353,48 +380,58 @@ def list_stocks() -> dict:
         except Exception:  # noqa: BLE001
             rt_all = {}
 
-    # 关注集合
+    # 关注集合：昨日涨停 ∪ 今日封板（stock_status）∪ 竞价涨停
     watch: set[str] = set(mkt.prev_limit_up.keys())
     watch |= set(mkt.auction_limit_up.keys())
     for ts, snap in cache.items():
         if snap.is_touched or snap.is_sealed or snap.is_one_word:
             watch.add(ts)
 
-    stocks = [_build_stock_row(ts, cache.get(ts), rt_all.get(ts)) for ts in watch]
+    # 从 stock_status（SQLite）加载封板股票的最新状态
+    status_map = _load_stock_status(_today())
+    watch |= set(status_map.keys())
+
+    stocks = [_build_stock_row(ts, cache.get(ts), rt_all.get(ts), status_map.get(ts)) for ts in watch]
     # 排序：封板优先 → 涨幅降序
     stocks.sort(key=lambda x: (not x["is_sealed"], -x["pct_chg"]))
     return {"stocks": stocks, "total": len(stocks)}
 
 
-def _build_stock_row(ts_code: str, snap, rt) -> dict:
-    """合并单只股票的关注字段（snapshot + realtime + 连板 + 题材 + 竞价）。"""
+def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None) -> dict:
+    """合并单只股票的关注字段（stock_status 优先，snapshot/realtime fallback）。"""
+    # 价格/盘口/封板字段：优先 stock_status（SQLite，hlib_rs 信号产出），fallback snap
+    def _field(key: str, default=0.0):
+        if status is not None and status.get(key) not in (None, "", 0.0):
+            return status.get(key)
+        return getattr(snap, key, default) if snap else default
+
     row: dict = {
         "ts_code": ts_code,
-        "code": snap.code if snap else ts_code.split(".")[0],
+        "code": ts_code.split(".")[0],
         "name": _get_name(ts_code),
-        "has_tick": snap is not None,
-        # 价格
-        "price": snap.price if snap else 0.0,
-        "pct_chg": snap.pct_chg if snap else 0.0,
-        "upper_limit": snap.upper_limit if snap else 0.0,
-        "prev_close": snap.pre_close if snap else 0.0,
-        "open": snap.open if snap else 0.0,
-        "high": snap.high if snap else 0.0,
-        "low": snap.low if snap else 0.0,
+        "has_tick": snap is not None or status is not None,
+        # 价格（优先 stock_status）
+        "price": _field("price"),
+        "pct_chg": round(_field("pct_chg"), 2),
+        "upper_limit": _field("upper_limit"),
+        "prev_close": _field("pre_close"),
+        "open": _field("open"),
+        "high": _field("high"),
+        "low": _field("low"),
         # 盘口
-        "bid_p1": snap.bid_p1 if snap else 0.0,
-        "bid_v1": snap.bid_v1 if snap else 0,
-        "ask_p1": snap.ask_p1 if snap else 0.0,
-        "ask_v1": snap.ask_v1 if snap else 0,
-        # 封板（状态机优先来自 signal_update 的 snap，fallback sector realtime）
-        "seal_state": (snap.seal_state if snap else "") or (getattr(rt, "seal_state", "") if rt else ""),
-        "seal_amount": round(snap.seal_amount / 1e4, 1) if snap else 0.0,  # 万元
-        "first_touch_time": (snap.first_touch_time if snap else "") or (getattr(rt, "first_touch_time", "") if rt else ""),
-        "first_seal_time": (snap.first_seal_time if snap else "") or (getattr(rt, "first_seal_time", "") if rt else ""),
+        "bid_p1": _field("bid_p1"),
+        "bid_v1": int(_field("bid_v1")),
+        "ask_p1": _field("ask_p1"),
+        "ask_v1": int(_field("ask_v1")),
+        # 封板（优先 stock_status）
+        "seal_state": _field("seal_state", "") or (getattr(rt, "seal_state", "") if rt else ""),
+        "seal_amount": round(float(_field("seal_amount")) / 1e4, 1),  # 元→万元
+        "first_touch_time": _field("first_touch_time", "") or (getattr(rt, "first_touch_time", "") if rt else ""),
+        "first_seal_time": _field("first_seal_time", "") or (getattr(rt, "first_seal_time", "") if rt else ""),
         # 形态
-        "is_touched": snap.is_touched if snap else False,
-        "is_sealed": snap.is_sealed if snap else False,
-        "is_one_word": snap.is_one_word if snap else False,
+        "is_touched": bool(_field("first_touch_time", "")) or (snap.is_touched if snap else False),
+        "is_sealed": bool(status.get("is_sealed")) if status else (snap.is_sealed if snap else False),
+        "is_one_word": bool(status.get("is_one_word")) if status else (snap.is_one_word if snap else False),
         # 连板
         "limit_times": mkt.prev_limit_up.get(ts_code, {}).get("limit_times") or 0,
         "prev_close_hist": mkt.prev_limit_up.get(ts_code, {}).get("close") or 0.0,

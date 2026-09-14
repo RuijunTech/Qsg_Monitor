@@ -109,15 +109,26 @@ def persist_signals(
                 # 2. 最新状态 UPSERT（可变状态，前端读此表）
                 conn.execute(
                     "INSERT OR REPLACE INTO stock_status "
-                    "(trade_date, ts_code, price, pct_chg, is_sealed, seal_state,"
+                    "(trade_date, ts_code, price, pct_chg, upper_limit, lower_limit, pre_close,"
+                    " open, high, low, bid_p1, bid_v1, ask_p1, ask_v1, is_sealed, seal_state,"
                     " seal_amount, pending_vol_spread, first_touch_time, first_seal_time,"
                     " zhaban_count, is_one_word, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         trade_date,
                         symbol,
                         vals.get("price", 0.0),
                         vals.get("pct_chg", 0.0),
+                        vals.get("upper_limit", 0.0),
+                        vals.get("lower_limit", 0.0),
+                        vals.get("pre_close", 0.0),
+                        vals.get("open", 0.0),
+                        vals.get("high", 0.0),
+                        vals.get("low", 0.0),
+                        vals.get("bid_p1", 0.0),
+                        vals.get("bid_v1", 0.0),
+                        vals.get("ask_p1", 0.0),
+                        vals.get("ask_v1", 0.0),
                         1 if event_code in (1.0, 3.0) else 0,  # 首封/回封=封板，炸板=开板
                         seal_state,
                         seal_amount,
