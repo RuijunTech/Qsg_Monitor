@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .csv_replay import CsvReplayQuoteSource, ReplayControl, parse_tick_time_ms
-from .mdbx_source import MdbxQuoteSource
+from .mdbx_source import MDBX_ROOT, MdbxQuoteSource, MdbxReplaySource
 from .prev_limit import load_prev_limit_up
 from .source import QuoteSource
 
@@ -44,15 +44,15 @@ def _normalize_time(t: str) -> str:
 
 
 def list_replay_dates(root: Path | None = None) -> list[str]:
-    """扫描回放根目录，返回有可用 CSV 的交易日（YYYYMMDD），降序。"""
-    root = root if root is not None else REPLAY_ROOT
+    """扫描 MDBX 行情库根目录，返回有数据的交易日（YYYYMMDD），降序。"""
+    root = root if root is not None else Path(MDBX_ROOT)
     if not root.exists():
         return []
     dates: list[str] = []
     for child in root.iterdir():
         if not child.is_dir() or not (child.name.isdigit() and len(child.name) == 8):
             continue
-        if any((child / f).exists() for f in REPLAY_FILE_CANDIDATES):
+        if (child / "mdbx.dat").exists():
             dates.append(child.name)
     return sorted(dates, reverse=True)
 
@@ -140,11 +140,12 @@ class QuoteControl:
     def _build_source(self, mode: str, date: str, speed: float) -> tuple[QuoteSource, str, str]:
         """根据模式构建 QuoteSource，返回 (source, csv_path, data_type)。"""
         if mode == "replay":
-            csv_path, data_type = resolve_replay_csv(date, REPLAY_ROOT)
-            if csv_path is None:
-                raise FileNotFoundError(f"回放数据不存在：{REPLAY_ROOT / date}")
+            # 从 MDBX 落地库回放（与 live 同源，保证实时/回放一致）
+            mdbx_dir = os.path.join(MDBX_ROOT, date)
+            if not os.path.isdir(mdbx_dir) or not os.path.isfile(os.path.join(mdbx_dir, "mdbx.dat")):
+                raise FileNotFoundError(f"回放数据不存在：{mdbx_dir}")
             self._replay_ctl = ReplayControl()
-            return CsvReplayQuoteSource(str(csv_path), speed=speed, control=self._replay_ctl), str(csv_path), data_type
+            return MdbxReplaySource(date=date, speed=speed, control=self._replay_ctl), mdbx_dir, "mdbx"
         # live: 从 MDBX 落地库实时消费（替代 socket 51567，因其缺 bid/ask）
         self._replay_ctl = None
         today = self._today()

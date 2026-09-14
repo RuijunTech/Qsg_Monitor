@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 from zoneinfo import ZoneInfo
 
+from .csv_replay import MAX_GAP_SECONDS, ReplayControl, parse_tick_time_ms
 from .models import QuoteTick
 from .source import QuoteSource, parse_mdbx_line
 
@@ -40,6 +41,20 @@ CURSOR_DB = os.getenv(
 
 # 每消费多少条持久化一次游标（避免每条都写 SQLite）
 PERSIST_EVERY = 1000
+
+
+async def _drain_stderr(proc: asyncio.subprocess.Process) -> None:
+    """持续读取 Rust 子进程 stderr，转发到日志（避免 pipe 满阻塞）。"""
+    try:
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", "replace").strip()
+            if text:
+                logger.info("[quote_live] %s", text)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class MdbxCursorStore:
@@ -138,7 +153,7 @@ class MdbxQuoteSource(QuoteSource):
         )
 
         # 异步读 stderr，避免 pipe 满阻塞 Rust 进程，同时保留诊断日志
-        stderr_task = asyncio.create_task(self._drain_stderr(proc))
+        stderr_task = asyncio.create_task(_drain_stderr(proc))
 
         cursor = start
         emitted = 0
@@ -173,15 +188,91 @@ class MdbxQuoteSource(QuoteSource):
                     pass
             logger.info("mdbx source: reader 退出，累计消费 %d 条，游标=%d", emitted, cursor)
 
-    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
-        """持续读取 Rust 子进程 stderr，转发到日志（避免 pipe 满阻塞）。"""
+
+class MdbxReplaySource(QuoteSource):
+    """从 MDBX 回放某交易日 tick（替代 CSV 回放，与 live 同源）。
+
+    启动 Rust quote_live --catchup（从 RecvIdx=1 全速读到底，靠 stdout pipe 背压），
+    Python 侧按 tick 时间差/speed 控制节奏，复用 ReplayControl 的暂停/快进。
+    与 CsvReplayQuoteSource 的节奏控制逻辑完全一致，仅数据来源从 CSV 换成 MDBX。
+    """
+
+    def __init__(
+        self,
+        date: str,
+        delay: float = 0.0,
+        speed: float = 0.0,
+        control: "ReplayControl | None" = None,
+    ) -> None:
+        self._date = date
+        self._db_dir = os.path.join(MDBX_ROOT, date)
+        self._delay = delay
+        self._speed = speed
+        self._control = control
+
+    @property
+    def db_dir(self) -> str:
+        return self._db_dir
+
+    async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
+        if not os.path.isdir(self._db_dir):
+            logger.error("mdbx replay: 回放数据目录不存在 %s", self._db_dir)
+            return
+        logger.info(
+            "mdbx replay: 启动回放 db=%s speed=%s delay=%s",
+            self._db_dir, self._speed, self._delay,
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            QUOTE_LIVE_BIN,
+            self._db_dir,
+            "--catchup",  # 从 RecvIdx=1 全速读到底，靠 stdout pipe 背压
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stderr_task = asyncio.create_task(_drain_stderr(proc))
+
+        prev_ms: int | None = None
+        emitted = 0
         try:
             while True:
-                line = await proc.stderr.readline()
-                if not line:
+                raw = await proc.stdout.readline()
+                if not raw:
                     break
-                text = line.decode("utf-8", "replace").strip()
-                if text:
-                    logger.info("[quote_live] %s", text)
-        except Exception:  # noqa: BLE001
-            pass
+                tick = parse_mdbx_line(raw.decode("utf-8", "replace"))
+                if tick is None:
+                    continue
+                cur_ms = parse_tick_time_ms(tick.time)
+                if self._control is not None:
+                    await self._control.wait_if_paused()
+                await self._pace(prev_ms, cur_ms)
+                if cur_ms is not None:
+                    prev_ms = cur_ms
+                emitted += 1
+                yield tick
+                if self._control is not None:
+                    self._control.reached_seek(cur_ms)
+        finally:
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await proc.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+            logger.info("mdbx replay: 回放结束，累计 %d 条", emitted)
+
+    async def _pace(self, prev_ms: int | None, cur_ms: int | None) -> None:
+        """按配置节奏 sleep；快进（seeking）时不 sleep（极速）。与 CSV 回放一致。"""
+        if self._control is not None and self._control.is_seeking():
+            return
+        if self._speed > 0:
+            if prev_ms is not None and cur_ms is not None and cur_ms > prev_ms:
+                gap = (cur_ms - prev_ms) / 1000.0 / self._speed
+                await asyncio.sleep(min(gap, MAX_GAP_SECONDS))
+        elif self._delay > 0:
+            await asyncio.sleep(self._delay)

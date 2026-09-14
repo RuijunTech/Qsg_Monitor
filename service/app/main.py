@@ -11,6 +11,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+# 统一日志配置：所有模块 INFO 及以上输出到 stderr(重定向到 backend-*.log)，
+# 避免默认 root WARNING 级别静默丢失关键诊断信息。
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    force=True,
+)
+
 from . import state
 from .ai_generation.routes import router as ai_router
 from .auth.routes import router as auth_router
