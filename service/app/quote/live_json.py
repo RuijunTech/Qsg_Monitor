@@ -24,6 +24,13 @@ def parse_tick_line(line: str) -> QuoteTick | None:
         return None
     try:
         data = json.loads(line)
+        
+        # 临时调试：记录前5个 tick 的原始数据以确认字段名
+        if not hasattr(parse_tick_line, '_sample_logged'):
+            parse_tick_line._sample_logged = 0
+        if parse_tick_line._sample_logged < 5:
+            logger.info("🔍 实时 tick 样本 #%d: %s", parse_tick_line._sample_logged + 1, line[:500])
+            parse_tick_line._sample_logged += 1
         return QuoteTick(
             code=data["code"],
             time=data["time"],
