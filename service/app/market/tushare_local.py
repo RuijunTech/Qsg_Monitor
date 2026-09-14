@@ -53,8 +53,9 @@ def query_local(
     list[dict]  每行一个 dict
     """
     body: dict[str, Any] = {"params": params}
-    if fields:
-        body["fields"] = fields
+    # 注意：tushare_db 不支持 fields 参数，只支持 params
+    # if fields:
+    #     body["fields"] = fields
 
     try:
         resp = _client.post(f"/v1/query/{api_name}", json=body)

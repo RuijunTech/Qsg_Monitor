@@ -119,8 +119,28 @@ async def lifespan(app: FastAPI):
     #    优先用本地 tushare_db 缓存（127.0.0.1:8000），失败时回退到直接调 Tushare HTTP
     from .market.tushare_local import query_local, is_available
 
+    # 确定昨日日期：优先环境变量，否则自动计算今天的前一交易日
     prev_date = os.getenv("QUOTE_PREV_DATE", "")
+    if not prev_date:
+        # 自动计算：获取今日，然后取前一交易日
+        try:
+            from .sector.tushare_client import TushareClient, load_token
+            from datetime import datetime
+            client_tmp = TushareClient(load_token())
+            today = datetime.now().strftime("%Y%m%d")
+            dates = client_tmp.get_trade_dates("20260101", today, n=2)
+            client_tmp.close()
+            # dates 降序：[today, prev_date, ...]，前一交易日是索引 1
+            if len(dates) >= 2:
+                prev_date = dates[1]
+                logger.info("market: 自动计算前一交易日 = %s (今日 = %s)", prev_date, today)
+            else:
+                logger.warning("market: 无法获取前一交易日，dates=%s", dates)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("market: 自动计算前一交易日失败(%s)", exc)
+    
     if prev_date:
+        logger.info("market: 准备加载昨日涨跌停数据，日期 = %s", prev_date)
         try:
             rows = query_local(
                 "limit_list_d",
@@ -135,10 +155,12 @@ async def lifespan(app: FastAPI):
                     market_state.prev_limit_up[r["ts_code"]] = r
                 elif r.get("limit") == "D":
                     market_state.prev_limit_down[r["ts_code"]] = r
-            logger.info("market: 昨日涨停=%d 跌停=%d （来源: tushare_db 本地）",
-                        len(market_state.prev_limit_up), len(market_state.prev_limit_down))
+            logger.info("market: ✅ 昨日涨停=%d 跌停=%d (日期=%s, 来源: tushare_db 本地)",
+                        len(market_state.prev_limit_up), len(market_state.prev_limit_down), prev_date)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("market: 加载昨日涨跌停失败(%s)", exc)
+            logger.warning("market: ❌ 加载昨日涨跌停失败(%s)", exc)
+    else:
+        logger.warning("market: ⚠️  无法确定昨日日期，跳过昨日涨跌停加载")
 
     # 全市场股票名称（优先本地缓存）
     try:
