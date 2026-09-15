@@ -457,6 +457,19 @@ def list_stocks() -> dict:
     return {"stocks": stocks, "total": len(stocks)}
 
 
+def _is_auction_time(ns: int) -> bool:
+    """判断当日纳秒（0 点起算）是否在竞价时段。
+
+    集合竞价 9:15-9:25，收盘竞价 14:57-15:00。
+    """
+    if ns <= 0:
+        return False
+    secs = ns // 1_000_000_000
+    morning = 9 * 3600 + 15 * 60 <= secs < 9 * 3600 + 25 * 60
+    afternoon = 14 * 3600 + 57 * 60 <= secs < 15 * 3600
+    return morning or afternoon
+
+
 def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None, snapshot: dict | None = None) -> dict:
     """合并单只股票的关注字段（快照优先 → stock_status → 内存快照 fallback）。"""
     # 字段优先级：snapshot（全市场快照，最新）> status（stock_status，封板事件）> snap（内存）
@@ -467,24 +480,59 @@ def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None, snapsho
             return status.get(key)
         return getattr(snap, key, default) if snap else default
 
+    # issue #55：竞价/非竞价判断与计算（Python 端根据快照 tick 时间戳）
+    # 原始 tick 数据只有快照有（stock_status/内存没有二档盘口和时间戳）
+    tick_ns = int((snapshot or {}).get("tick_time_ns", 0) or 0)
+    is_auction = _is_auction_time(tick_ns)
+    bid_p1 = _field("bid_p1")
+    ask_p1 = _field("ask_p1")
+    pre_close = _field("pre_close")
+    upper_limit = _field("upper_limit")
+    bid_v2 = int((snapshot or {}).get("bid_v2", 0) or 0)
+    ask_v2 = int((snapshot or {}).get("ask_v2", 0) or 0)
+
+    # 现价/涨幅：竞价用 bid_p1（竞价撮合价），非竞价用 last_price
+    raw_price = _field("price")
+    if is_auction and bid_p1 > 0:
+        price = bid_p1
+        pct_chg = (bid_p1 - pre_close) / pre_close * 100 if pre_close > 0 else 0.0
+    else:
+        price = raw_price
+        pct_chg = _field("pct_chg")
+
+    # 封单/挂弹量：竞价挂单差（量差 + 金额差），非竞价封单金额（seal_amount 保留）
+    if is_auction:
+        pending_vol_spread = bid_v2 - ask_v2
+        # 金额差：用一档价估算二档量（竞价时段二档价为空，见 issue #55）
+        pending_amt_spread = round((bid_p1 * bid_v2 - ask_p1 * ask_v2) / 1e4, 2)
+    else:
+        pending_vol_spread = 0
+        pending_amt_spread = None
+
+    # 竞价涨停：竞价时段且 bid_p1 >= 涨停价（fallback 内存集合竞价集合）
+    is_auction_limit = is_auction and upper_limit > 0 and bid_p1 >= upper_limit and int(_field("bid_v1")) > 0
+
     row: dict = {
         "ts_code": ts_code,
         "code": ts_code.split(".")[0],
         "name": _get_name(ts_code),
         "has_tick": snap is not None or status is not None or snapshot is not None,
-        # 价格（优先快照）
-        "price": _field("price"),
-        "pct_chg": round(_field("pct_chg"), 2),
-        "upper_limit": _field("upper_limit"),
-        "prev_close": _field("pre_close"),
+        # 价格（竞价/非竞价已区分）
+        "price": price,
+        "pct_chg": round(pct_chg, 2),
+        "upper_limit": upper_limit,
+        "prev_close": pre_close,
         "open": _field("open"),
         "high": _field("high"),
         "low": _field("low"),
         # 盘口
-        "bid_p1": _field("bid_p1"),
+        "bid_p1": bid_p1,
         "bid_v1": int(_field("bid_v1")),
-        "ask_p1": _field("ask_p1"),
+        "ask_p1": ask_p1,
         "ask_v1": int(_field("ask_v1")),
+        # 竞价挂单差（竞价时段有效；非竞价 pending_amt_spread=None 前端显示封单）
+        "pending_vol_spread": pending_vol_spread,
+        "pending_amt_spread": pending_amt_spread,
         # 封板（优先快照）
         "seal_state": _field("seal_state", "") or (getattr(rt, "seal_state", "") if rt else ""),
         "seal_amount": round(float(_field("seal_amount")) / 1e4, 1),  # 元→万元
@@ -511,8 +559,8 @@ def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None, snapsho
         row["today_n"] = 0
         row["stage"] = ""
 
-    # 竞价涨停状态
-    row["auction_status"] = ts_code in mkt.auction_limit_up
+    # 竞价涨停状态（issue #55：Python 端根据快照 tick 时间戳 + bid_p1 判断；fallback 内存集合）
+    row["auction_status"] = is_auction_limit or (ts_code in mkt.auction_limit_up)
 
     # 题材 + 新闻
     topics, news = _get_topics_and_news(ts_code)

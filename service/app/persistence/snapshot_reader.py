@@ -43,6 +43,12 @@ OFF_SEAL_STATE = 81  # 32 字节
 OFF_SEAL_AMOUNT = 113
 OFF_IS_ONE_WORD = 121
 OFF_FIRST_SEAL_TIME_NS = 122  # i64 首封时间（当日纳秒）
+# issue #55 新增：原始 tick 数据（竞价/非竞价判断与计算在 Python 端）
+OFF_TICK_TIME_NS = 130  # i64 最新 tick 时间戳（data_time）
+OFF_BID_P2 = 138  # f64 买二价
+OFF_BID_V2 = 146  # i64 买二量
+OFF_ASK_P2 = 154  # f64 卖二价
+OFF_ASK_V2 = 162  # i64 卖二量
 
 
 def _ns_to_hms(ns: int) -> str:
@@ -134,5 +140,11 @@ class MarketSnapshotReader:
                 "seal_amount": struct.unpack_from("<d", self._mm, base + OFF_SEAL_AMOUNT)[0],
                 "is_one_word": self._mm[base + OFF_IS_ONE_WORD] != 0,
                 "first_seal_time": _ns_to_hms(struct.unpack_from("<q", self._mm, base + OFF_FIRST_SEAL_TIME_NS)[0]),
+                # issue #55：原始 tick 时间戳 + 二档盘口（竞价/非竞价计算用）
+                "tick_time_ns": struct.unpack_from("<q", self._mm, base + OFF_TICK_TIME_NS)[0],
+                "bid_p2": struct.unpack_from("<d", self._mm, base + OFF_BID_P2)[0],
+                "bid_v2": struct.unpack_from("<q", self._mm, base + OFF_BID_V2)[0],
+                "ask_p2": struct.unpack_from("<d", self._mm, base + OFF_ASK_P2)[0],
+                "ask_v2": struct.unpack_from("<q", self._mm, base + OFF_ASK_V2)[0],
             }
         return out
