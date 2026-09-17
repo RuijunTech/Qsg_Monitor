@@ -45,15 +45,15 @@ export default function BoardPage() {
 
   return <main className="min-h-screen bg-slate-100 text-slate-900">
     <div className="mx-auto max-w-[1800px]">
-      <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-3 py-3">
+      <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 py-3">
         <div><h1 className="m-0 text-lg font-semibold">策略分组监控看板</h1><p className="m-0 text-[12px] text-slate-500">{data?.date || date} · {data?.session || '交易时段'} · 市场时间 {data?.market_time || '-'}</p></div>
         <div className="text-[12px] text-slate-500">{loading ? '正在更新' : error ? '更新失败，显示上一份数据' : '数据正常'}</div>
       </header>
       <BoardToolbar date={date} onDateChange={setDate} enabledGroups={enabledGroups} onToggleGroup={toggle} hideHidden={hideHidden} onHideHidden={setHideHidden} inlineChart={inlineChart} onInlineChart={setInlineChart} loading={loading} />
       {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
-      {!ready ? <div className="p-8 text-center text-slate-400">验证登录状态…</div> : groups.filter((group) => enabledGroups[groupKey(group.id, group.name)] !== false).map((group) => <section key={group.id} className="mb-5">
+      {!ready ? <div className="p-8 text-center text-slate-400">验证登录状态…</div> : groups.filter((group) => enabledGroups[groupKey(group.id, group.name)] !== false).map((group) => <section key={group.id} className="mx-4 mb-5 bg-white">
         <GroupHeaderBar group={group} />
-        {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="mt-2"><div className="flex items-center justify-between px-1 py-1 text-[12px] text-slate-500"><span className="font-medium text-slate-700">{table.name}</span><span>{table.count} 只 · 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`}</span></div><BoardTable table={table} contentField={field} hideHidden={hideHidden} onSelect={(row, contentField) => setSelected({ row, contentField })} />{inlineChart && selected && selected.row.row_id && selected.row.row_id === table.rows.find((r) => r.row_id === selected.row.row_id)?.row_id && <BoardDetailDrawer row={selected.row} tradeDate={data?.date || date} contentField={selected.contentField} inline onClose={() => setSelected(null)} />}</div>; })}
+        {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="mt-4 shadow-sm"><div className="flex flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-2 text-[12px] text-slate-500"><span className="text-[14px] font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5">{table.count} 只 · 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`}</span></div><BoardTable table={table} contentField={field} hideHidden={hideHidden} onSelect={(row, contentField) => setSelected({ row, contentField })} />{inlineChart && selected && selected.row.row_id && selected.row.row_id === table.rows.find((r) => r.row_id === selected.row.row_id)?.row_id && <BoardDetailDrawer row={selected.row} tradeDate={data?.date || date} contentField={selected.contentField} inline onClose={() => setSelected(null)} />}</div>; })}
       </section>)}
       {!loading && ready && groups.length === 0 && <div className="p-8 text-center text-slate-400">暂无看板数据</div>}
       {selected && !inlineChart && <BoardDetailDrawer row={selected.row} tradeDate={data?.date || date} contentField={selected.contentField} onClose={() => setSelected(null)} />}
