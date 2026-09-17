@@ -1,0 +1,107 @@
+"""6 张策略表的标的池规则与行组装。
+
+池归属的最终产出方是「策略计算任务」（strategy_id 与表 id 同名）；本模块是策略库
+落地（M9）前的**明确替身**，规则集中在此处、常量可配、且不产出任何数值列。
+见 docs/design/board-panels-data-contract.md 第 4 节。
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .models import StrategyTable
+from .sources import BoardFacts
+
+# 容量模式阈值（可配置；业务口径确认后只改这里）
+CAPACITY_FLOAT_MV = float(os.getenv("BOARD_CAPACITY_FLOAT_MV", "5e9"))  # 50 亿元
+CAPACITY_AMOUNT = float(os.getenv("BOARD_CAPACITY_AMOUNT", "5e8"))  # 5 亿元
+
+
+def _auction_at_limit(facts: BoardFacts) -> bool:
+    """09:25 竞价价触及涨停价（竞价表口径，同源 auction_limit）。
+
+    涨停价取 auction_limit 同行的 upper_limit：与 bid_p 同一时刻、同一来源，
+    历史日期不依赖盘中快照 / stock_status（否则竞价涨停但全天未封板的票取不到涨停价）。
+    """
+    price = facts.auction_price
+    upper = facts.auction_upper_limit
+    return bool(price and price > 0 and upper and price >= upper)
+
+
+@dataclass(frozen=True)
+class StrategyTableSpec:
+    """单张策略表：表 id 即策略 id，picks 为池规则。"""
+
+    id: str
+    name: str
+    picks: Callable[[BoardFacts], bool]
+    time_source: str  # "auction"（竞价快照时间）| "seal"（首封/首触时间）
+
+
+STRATEGY_TABLES: tuple[StrategyTableSpec, ...] = (
+    StrategyTableSpec("first_board_auction", "首板竞价01", lambda f: f.prev_limit_times == 0 and _auction_at_limit(f), "auction"),
+    StrategyTableSpec("first_board_intraday", "首板盘中03", lambda f: f.prev_limit_times == 0 and f.is_touched, "seal"),
+    StrategyTableSpec("consecutive_auction", "连板竞价05", lambda f: f.prev_limit_times >= 1 and _auction_at_limit(f), "auction"),
+    StrategyTableSpec("consecutive_intraday", "连板盘中06", lambda f: f.prev_limit_times >= 1 and f.is_touched, "seal"),
+    StrategyTableSpec("tipping_mode", "翘板模式04", lambda f: f.is_touched and not f.is_sealed, "seal"),
+    StrategyTableSpec(
+        "capacity_mode",
+        "容量模式02",
+        lambda f: bool((f.float_mv and f.float_mv >= CAPACITY_FLOAT_MV) or (f.amount and f.amount >= CAPACITY_AMOUNT)),
+        "seal",
+    ),
+)
+
+# 分组布局（panels.GROUP_LAYOUT）必须覆盖全部表 id
+EXPECTED_TABLE_IDS: tuple[str, ...] = tuple(spec.id for spec in STRATEGY_TABLES)
+
+
+def build_tables(facts: list[BoardFacts]) -> list[StrategyTable]:
+    """按池规则把标的分配到 6 张表（保持 STRATEGY_TABLES 顺序）。"""
+    tables: list[StrategyTable] = []
+    for spec in STRATEGY_TABLES:
+        selected = [item for item in facts if spec.picks(item)]
+        tables.append(
+            StrategyTable(
+                id=spec.id,
+                name=spec.name,
+                sealed=sum(1 for item in selected if item.is_sealed),
+                candidates=[build_row(item, spec) for item in selected],
+            )
+        )
+    return tables
+
+
+def build_row(facts: BoardFacts, spec: StrategyTableSpec) -> dict[str, Any]:
+    """把事实装配成一行 13 列（每列来源见 columns.py）。"""
+    score = facts.strategy_scores.get(spec.id, {})
+    # 竞价表在盘中数据到达前用同源的竞价涨幅（09:25 竞价快照产出，非推算）
+    pct_chg = facts.pct_chg if facts.pct_chg is not None else (facts.auction_pct if spec.time_source == "auction" else None)
+    return {
+        "row_id": facts.ts_code,
+        "time": _row_time(facts, spec),
+        "topics": list(facts.topics),
+        "reason": facts.reason,
+        "news": facts.news,
+        "code": facts.code,
+        "name": facts.name,
+        "pct_chg": pct_chg,
+        "score": score.get("score"),
+        "seal_prob": score.get("seal_prob"),
+        "amount": facts.amount,
+        "float_mv": facts.float_mv,
+        "price": facts.price,
+        "auction_pct": facts.auction_pct,
+        "auction_amount": facts.auction_amount,
+        # 行级隐藏标记：产出方待定（策略/人工屏蔽），当前恒 false，前端「隐藏记录」开关
+        # 因此筛不掉任何行（契约 §3「响应信封与非列字段」）。
+        "hidden": False,
+    }
+
+
+def _row_time(facts: BoardFacts, spec: StrategyTableSpec) -> str | None:
+    """时间列：竞价表取 09:25 竞价快照时间，盘中表取首封时间（优先）/首触时间。"""
+    if spec.time_source == "auction":
+        return facts.auction_time
+    return facts.first_seal_time or facts.first_touch_time or None

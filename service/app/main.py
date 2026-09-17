@@ -36,6 +36,7 @@ from .market import state as market_state
 from .persistence.schema import init_immutable_db
 from .subscriptions.routes import router as subs_router
 from .system.health import router as system_router
+from .board.router import router as board_router
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,22 @@ logger = logging.getLogger(__name__)
 def immutable_db_path() -> str:
     """不可变状态库路径（环境变量覆盖，默认 /nas/qsg_monitor/state/immutable.db）。"""
     return os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
+
+
+def _today_str() -> str:
+    """今日日期 YYYYMMDD（Asia/Shanghai）。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+
+
+def _current_trade_date() -> str:
+    """当前交易日：回放取回放日期，实盘取今日。"""
+    control = state.quote_control
+    if control is not None and control.state.date:
+        return control.state.date
+    return _today_str()
 
 
 def build_sector_engine():
@@ -100,7 +117,7 @@ def _consume_tick(tick) -> None:
     单步失败不中断整体消费。
     """
     from .market import state as _mkt
-    from .market.auction import update_auction_limit
+    from .market.auction import record_auction_snapshot, update_auction_limit
     from .market.async_bar_cache import async_bar_aggregator
     from .sector import state as _sector
 
@@ -115,6 +132,10 @@ def _consume_tick(tick) -> None:
         pass
     try:
         update_auction_limit(tick)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        record_auction_snapshot(tick, _current_trade_date())
     except Exception:  # noqa: BLE001
         pass
     if _sector.sector_engine is not None:
@@ -153,6 +174,8 @@ async def lifespan(app: FastAPI):
 
     # 确定昨日日期：优先环境变量，否则自动计算今天的前一交易日
     prev_date = os.getenv("QUOTE_PREV_DATE", "")
+    # 该「昨日涨跌停」所服务的交易日（看板按此 trade_date 查询连板天数）
+    live_trade_date = ""
     if not prev_date:
         # 自动计算：获取今日，然后取前一交易日
         try:
@@ -165,6 +188,7 @@ async def lifespan(app: FastAPI):
             # dates 降序：[today, prev_date, ...]，前一交易日是索引 1
             if len(dates) >= 2:
                 prev_date = dates[1]
+                live_trade_date = dates[0]
                 logger.info("market: 自动计算前一交易日 = %s (今日 = %s)", prev_date, today)
             else:
                 logger.warning("market: 无法获取前一交易日，dates=%s", dates)
@@ -192,6 +216,14 @@ async def lifespan(app: FastAPI):
             logger.info("market: ✅ 昨日涨停=%d 跌停=%d (日期=%s, 来源: tushare_db 本地)",
                         up_count, down_count, prev_date)
             startup_results.extend(check_prev_limit_data(prev_date, up_count, down_count))
+            # 落库昨日涨跌停：键为**本交易日**（看板按 trade_date 读取连板天数）
+            try:
+                from .persistence.persist_bootstrap import persist_daily_limit
+                key_date = live_trade_date or _today_str()
+                written = await asyncio.to_thread(persist_daily_limit, rows, key_date, immutable_db_path())
+                logger.info("market: 昨日涨跌停落库 %d 行（daily_limit，trade_date=%s）", written, key_date)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("market: 昨日涨跌停落库失败(%s)，看板将降级用内存集合", exc)
         except Exception as exc:  # noqa: BLE001
             logger.error("market: ❌ 加载昨日涨跌停失败(%s)", exc)
             startup_results.extend(check_prev_limit_data(prev_date, 0, 0))
@@ -206,6 +238,12 @@ async def lifespan(app: FastAPI):
         stock_count = len(market_state.stock_names)
         logger.info("market: 股票名称字典加载完成，%d 条（来源: tushare_db 本地）", stock_count)
         startup_results.extend(check_stock_names(stock_count))
+        # 落库股票名称：看板「名称」列按 trade_date 无关的静态表读取
+        try:
+            from .persistence.persist_bootstrap import persist_stock_basic
+            await asyncio.to_thread(persist_stock_basic, name_rows, immutable_db_path())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("market: 股票名称落库失败(%s)，看板将降级用内存字典", exc)
     except Exception as exc:  # noqa: BLE001
         # 本地失败，回退到直接 Tushare HTTP
         logger.warning("market: 本地 tushare_db 读取名称失败(%s)，尝试直接回源", exc)
@@ -271,6 +309,7 @@ def create_app() -> FastAPI:
     app.include_router(quote_router)
     app.include_router(ops_router)
     app.include_router(system_router)
+    app.include_router(board_router)
 
     @app.get("/")
     def root() -> dict:

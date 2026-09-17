@@ -1,11 +1,16 @@
-"""集合竞价涨停跟踪（09:15-09:25）。
+"""集合竞价跟踪：涨停集合（09:15-09:25）+ 09:25 竞价快照落库。
 
 集合竞价阶段无最新成交价，使用 bid_p1/ask_p1（竞价撮合价）判断涨停。
 验证结论：09:15-09:24 期间 bid_p1 == ask_p1，09:25:00 价格分化。
+
+竞价快照（看板「竞价涨幅 / 竞价金额」列的唯一来源）：
+每只股票取 09:25:00 首条 tick 的撮合价与累计成交额，09:30 前落库到 immutable.db.auction_limit。
 """
 from __future__ import annotations
 
 import logging
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING
 
 from . import state as market_state
@@ -15,6 +20,13 @@ if TYPE_CHECKING:
     from ..quote.models import Tick
 
 logger = logging.getLogger(__name__)
+
+# 竞价快照采集时窗（含 09:25 撮合结果），落库时点为 09:30 前
+AUCTION_SNAPSHOT_START = "09:25:00"
+AUCTION_SNAPSHOT_END = "09:30:00"
+
+# 已落库的交易日（避免逐 tick 重复写库）
+_flushed_dates: set[str] = set()
 
 
 def is_auction_time(tick_time: str) -> bool:
@@ -58,6 +70,45 @@ def update_auction_limit(tick: Tick) -> None:
         count = len(market_state.auction_limit_up)
         market_state.auction_limit_up.clear()
         logger.info("auction: 09:25 连续竞价开始，清空竞价涨停 %d 只", count)
+
+
+def record_auction_snapshot(tick: Tick, trade_date: str = "") -> None:
+    """采集每只股票 09:25 竞价快照，并在 09:30 前落库一次。
+
+    竞价快照每只股票只记一次（09:25 首条 tick 为准）；落库后内存保留，供当日降级读取。
+    """
+    time_text = tick.time[:8]
+    if AUCTION_SNAPSHOT_START <= time_text < AUCTION_SNAPSHOT_END:
+        ts_code = to_ts_code(tick.code)
+        if ts_code not in market_state.auction_snapshot:
+            price = tick.price if tick.price > 0 else tick.bid_p1
+            pre_close = tick.pre_close
+            market_state.auction_snapshot[ts_code] = {
+                "ts_code": ts_code,
+                "bid_p": tick.bid_p1,
+                "bid_v": tick.bid_v1,
+                "upper_limit": tick.upper_limit,
+                "time": time_text,
+                "pre_close": pre_close,
+                "pct_chg": round((price / pre_close - 1) * 100, 2) if pre_close > 0 and price > 0 else None,
+                # 竞价成交额 = 09:25 撮合后的累计成交额（tick 原始字段，元）
+                "amount": float(tick.acc_turover) if tick.acc_turover else None,
+            }
+        return
+    if time_text >= AUCTION_SNAPSHOT_END:
+        flush_auction_snapshot(trade_date)
+
+
+def flush_auction_snapshot(trade_date: str = "") -> int:
+    """把 09:25 竞价快照落库（看板历史/盘中查询用），返回写入行数。"""
+    if not market_state.auction_snapshot or trade_date in _flushed_dates:
+        return 0
+    from ..persistence.persist_bootstrap import persist_auction_snapshot
+
+    date = trade_date or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+    count = persist_auction_snapshot(dict(market_state.auction_snapshot), date)
+    _flushed_dates.add(date)
+    return count
 
 
 def get_auction_limit_list() -> list[dict]:

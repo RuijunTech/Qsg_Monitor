@@ -1,0 +1,149 @@
+"""盘前 / 竞价 / 策略打分的落库与读回（看板列 4/5/7/8/9/12/13 的产出落地）。"""
+
+import sqlite3
+
+from app.board import sources
+from app.market import context
+from app.market import auction, state as market_state
+from app.persistence.persist_bootstrap import (
+    persist_auction_snapshot,
+    persist_daily_limit,
+    persist_stock_basic,
+)
+from app.persistence.persist_strategy import persist_strategy_scores
+from app.persistence.schema import init_immutable_db
+from app.quote.models import QuoteTick
+
+
+def _db(monkeypatch, tmp_path) -> str:
+    path = str(tmp_path / "immutable.db")
+    init_immutable_db(path)
+    monkeypatch.setenv("IMMUTABLE_DB", path)
+    return path
+
+
+def _tick(**overrides) -> QuoteTick:
+    data = dict(
+        code="000001",
+        time="09:25:00.000",
+        price=11.0,
+        pre_close=10.0,
+        open=0.0,
+        high=0.0,
+        low=0.0,
+        upper_limit=11.0,
+        lower_limit=9.0,
+        recv_idx=1,
+        acc_volume=800000,
+        acc_turover=8800000.0,
+        bid_p1=11.0,
+        bid_v1=5000,
+    )
+    data.update(overrides)
+    return QuoteTick(**data)
+
+
+def test_persist_daily_limit_writes_limit_and_consecutive_board(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    rows = [
+        {"ts_code": "000001.SZ", "name": "平安银行", "close": 10.0, "limit": "U", "limit_times": 2},
+        {"ts_code": "000002.SZ", "name": "万科A", "close": 8.0, "limit": "D", "limit_times": 0},
+    ]
+    assert persist_daily_limit(rows, "20260915", path) == 2
+
+    conn = sqlite3.connect(path)
+    limit_rows = conn.execute(
+        "SELECT ts_code, limit_type, limit_times FROM daily_limit WHERE trade_date='20260915' ORDER BY ts_code"
+    ).fetchall()
+    stage_rows = conn.execute("SELECT ts_code, stage FROM consecutive_board").fetchall()
+    conn.close()
+    assert limit_rows == [("000001.SZ", "U", 2), ("000002.SZ", "D", 0)]
+    assert stage_rows == [("000001.SZ", "昨日2板")]
+
+
+def test_persist_stock_basic_writes_names(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    assert persist_stock_basic([{"ts_code": "000001.SZ", "name": "平安银行"}], path) == 1
+    assert sources.load_names("20260915") == {"000001.SZ": "平安银行"}
+
+
+def test_replay_context_persists_prev_limit_under_trade_date(monkeypatch, tmp_path):
+    """回放加载的昨日涨停按「回放当日」落库，看板按该日能查到连板天数。"""
+    _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        market_state,
+        "prev_limit_up",
+        {"000001.SZ": {"ts_code": "000001.SZ", "limit_times": 2}},
+        raising=False,
+    )
+
+    context._persist_daily_limit("20260916")
+    stored = sources.load_prev_limit("20260916")
+    assert stored["000001.SZ"]["limit_times"] == 2
+    assert stored["000001.SZ"]["limit_type"] == "U"
+    assert sources.load_prev_limit("20260915") == {}
+
+
+def test_persist_auction_snapshot_is_readable_by_board(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    snapshots = {
+        "000001.SZ": {
+            "bid_p": 11.0,
+            "bid_v": 5000,
+            "upper_limit": 11.0,
+            "time": "09:25:00",
+            "pre_close": 10.0,
+            "pct_chg": 10.0,
+            "amount": 8800000.0,
+        }
+    }
+    assert persist_auction_snapshot(snapshots, "20260915", path) == 1
+
+    auction_row = sources.load_auction("20260915")["000001.SZ"]
+    assert auction_row["pct_chg"] == 10.0
+    assert auction_row["amount"] == 8800000.0
+
+
+def test_persist_strategy_scores_is_readable_by_board(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    records = [
+        {"ts_code": "000001.SZ", "strategy_id": "first_board_auction", "score": 91.0, "seal_prob": 80.0},
+        {"ts_code": "000001.SZ", "strategy_id": "capacity_mode", "score": 55.0, "seal_prob": None},
+    ]
+    assert persist_strategy_scores(records, "20260915", path) == 2
+
+    scores = sources.load_strategy_scores("20260915")
+    assert scores[("000001.SZ", "first_board_auction")] == {"score": 91.0, "seal_prob": 80.0}
+    assert scores[("000001.SZ", "capacity_mode")]["seal_prob"] is None
+
+
+def test_record_and_flush_auction_snapshot(monkeypatch, tmp_path):
+    """09:25 tick 采集竞价快照 → 09:30 后落库一次。"""
+    path = _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(market_state, "auction_snapshot", {}, raising=False)
+    monkeypatch.setattr(auction, "_flushed_dates", set())
+
+    auction.record_auction_snapshot(_tick(), "20260915")
+    snapshot = market_state.auction_snapshot["000001.SZ"]
+    assert snapshot["pct_chg"] == 10.0
+    assert snapshot["amount"] == 8800000.0
+
+    # 09:30 后触发落库，且只落一次
+    auction.record_auction_snapshot(_tick(time="09:30:00.000"), "20260915")
+    auction.record_auction_snapshot(_tick(time="09:31:00.000"), "20260915")
+
+    conn = sqlite3.connect(path)
+    count = conn.execute(
+        "SELECT COUNT(*) FROM auction_limit WHERE trade_date='20260915'"
+    ).fetchone()[0]
+    conn.close()
+    assert count == 1
+
+
+def test_auction_recording_ignores_ticks_outside_window(monkeypatch, tmp_path):
+    _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(market_state, "auction_snapshot", {}, raising=False)
+    monkeypatch.setattr(auction, "_flushed_dates", set())
+
+    auction.record_auction_snapshot(_tick(time="09:20:00.000"), "20260915")
+    assert market_state.auction_snapshot == {}

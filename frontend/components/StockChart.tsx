@@ -8,7 +8,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { createChart } from 'lightweight-charts';
+import { CandlestickSeries, createChart } from 'lightweight-charts';
 import type { IChartApi, Time } from 'lightweight-charts';
 
 interface Bar {
@@ -79,7 +79,7 @@ export default function StockChart({ code, tradeDate, height = 400 }: StockChart
       },
     });
 
-    const candlestickSeries = (chart as any).addCandlestickSeries({
+    const candlestickSeries = chart.addSeries(CandlestickSeries, {
       upColor: '#ef5350',
       downColor: '#26a69a',
       borderVisible: false,
@@ -99,10 +99,13 @@ export default function StockChart({ code, tradeDate, height = 400 }: StockChart
       }
     };
 
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
+    observer?.observe(chartContainerRef.current);
     window.addEventListener('resize', handleResize);
 
     return () => {
       window.removeEventListener('resize', handleResize);
+      observer?.disconnect();
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
@@ -111,7 +114,7 @@ export default function StockChart({ code, tradeDate, height = 400 }: StockChart
 
   // 更新图表数据
   useEffect(() => {
-    if (!seriesRef.current || bars.length === 0) return;
+    if (!seriesRef.current) return;
 
     const chartData = bars.map(bar => ({
       time: `${tradeDate.slice(0,4)}-${tradeDate.slice(4,6)}-${tradeDate.slice(6,8)} ${bar.time}` as Time,
@@ -122,24 +125,10 @@ export default function StockChart({ code, tradeDate, height = 400 }: StockChart
     }));
 
     seriesRef.current.setData(chartData);
-    chartRef.current?.timeScale().fitContent();
+    if (chartData.length > 0) {
+      chartRef.current?.timeScale().fitContent();
+    }
   }, [bars, tradeDate]);
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-full text-gray-400">
-        加载 K 线中...
-      </div>
-    );
-  }
-
-  if (bars.length === 0) {
-    return (
-      <div className="flex items-center justify-center h-full text-gray-400">
-        暂无 K 线数据
-      </div>
-    );
-  }
 
   return (
     <div className="relative">
@@ -151,11 +140,11 @@ export default function StockChart({ code, tradeDate, height = 400 }: StockChart
           实时更新 · 最后刷新: {lastUpdate}
         </span>
       </div>
-      <div 
-        ref={chartContainerRef} 
-        className="border border-gray-200 rounded" 
-        style={{ height: `${height}px` }}
-      />
+      <div className="relative border border-gray-200 rounded" style={{ height: `${height}px` }}>
+        <div ref={chartContainerRef} className="h-full w-full" />
+        {loading && <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-sm text-gray-400">加载 K 线中...</div>}
+        {!loading && bars.length === 0 && <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-sm text-gray-400">暂无 K 线数据</div>}
+      </div>
     </div>
   );
 }

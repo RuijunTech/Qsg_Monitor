@@ -134,8 +134,23 @@ def load_for_trade_date(trade_date: str) -> None:
             app_state.quote_engine.set_prev_limit_up(prev_up_times)
         except Exception:  # noqa: BLE001
             logger.warning("context: 写入 quote_engine 连板集合失败")
+        _persist_daily_limit(trade_date)
 
     _rebuild_sector_engine(trade_date)
+
+
+def _persist_daily_limit(trade_date: str) -> None:
+    """把已加载的昨日涨停按**本交易日**落库（看板历史查询依赖，失败不阻断回放）。"""
+    if not market_state.prev_limit_up:
+        return
+    try:
+        from ..persistence.persist_bootstrap import persist_daily_limit
+
+        # prev_limit_up 整体即为「昨日涨停」，缓存路径不带 limit 字段时按 U 补齐
+        rows = [{**row, "limit": row.get("limit") or "U"} for row in market_state.prev_limit_up.values()]
+        persist_daily_limit(rows, trade_date)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("context: 昨日涨跌停落库失败 trade_date=%s (%s)", trade_date, exc)
 
 
 def _rebuild_sector_engine(today: str) -> None:

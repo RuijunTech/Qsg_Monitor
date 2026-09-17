@@ -11,6 +11,8 @@ venv/
 dist/
 build/
 
+.zread/
+
 # Node / 前端（后续）
 node_modules/
 .next/

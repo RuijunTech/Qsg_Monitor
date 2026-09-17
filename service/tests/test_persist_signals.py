@@ -100,3 +100,56 @@ def test_persist_mixed(tmp_path):
 
     stats = persist_signals([_kline_signal(), _seal_signal()], "20260914", db)
     assert stats == {"kline": 1, "seal": 1}
+
+
+def test_missing_fields_are_written_as_null(tmp_path):
+    """信号未携带的字段写 NULL，不得用 0.0 兜底（0 与 null 语义，契约 §3.1）。"""
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    signal = {"name": "seal", "symbol": "600000.SH", "ts": 34_260_000_000_000, "values": [["value", 1.0]]}
+    persist_signals([signal], "20260914", db)
+
+    conn = sqlite3.connect(db)
+    row = conn.execute(
+        "SELECT price, pct_chg, upper_limit, pre_close, seal_amount, pending_vol_spread, first_seal_time "
+        "FROM stock_status WHERE trade_date='20260914' AND ts_code='600000.SH'"
+    ).fetchone()
+    conn.close()
+    assert all(value is None for value in row[:6]), "缺失字段必须是 NULL，不能是 0.0"
+    assert row[6] == ""  # 没有首封时间戳 → 空串（看板时间列 → null）
+
+
+def test_zero_values_are_kept_as_zero(tmp_path):
+    """0 是合法值：平盘涨幅 / 零成交额必须原样落库，不能被当成缺失。"""
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    signal = {
+        "name": "seal",
+        "symbol": "600000.SH",
+        "ts": 34_260_000_000_000,
+        "values": [["value", 3.0], ["pct_chg", 0.0], ["seal_amount", 0.0]],
+    }
+    persist_signals([signal], "20260914", db)
+
+    conn = sqlite3.connect(db)
+    row = conn.execute(
+        "SELECT pct_chg, seal_amount FROM stock_status "
+        "WHERE trade_date='20260914' AND ts_code='600000.SH'"
+    ).fetchone()
+    conn.close()
+    assert row == (0.0, 0.0)
+
+
+def test_kline_missing_values_are_null(tmp_path):
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    signal = {"name": "kline_1min", "symbol": "600000.SH", "ts": 34_260_000_000_000, "values": [["value", 11.0]]}
+    persist_signals([signal], "20260914", db)
+
+    conn = sqlite3.connect(db)
+    row = conn.execute("SELECT open, high, low, volume FROM kline_bar WHERE trade_date='20260914'").fetchone()
+    conn.close()
+    assert row == (None, None, None, None)

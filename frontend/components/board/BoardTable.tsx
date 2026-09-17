@@ -1,0 +1,64 @@
+'use client';
+
+import { useMemo, useState } from 'react';
+import type { BoardRow, BoardTableData } from '@/lib/boardTypes';
+import { fmt, pctColor } from './theme';
+
+export type ContentField = 'reason' | 'news';
+
+interface Props {
+  table: BoardTableData;
+  contentField?: ContentField;
+  hideHidden?: boolean;
+  onSelect?: (row: BoardRow, contentField: ContentField) => void;
+}
+
+const amount = (value: number | null) => {
+  if (value == null) return '-';
+  if (Math.abs(value) >= 100000000) return `${(value / 100000000).toFixed(2)}亿`;
+  if (Math.abs(value) >= 10000) return `${(value / 10000).toFixed(1)}万`;
+  return value.toFixed(0);
+};
+
+export default function BoardTable({ table, contentField = 'reason', hideHidden = true, onSelect }: Props) {
+  const [sort, setSort] = useState<'pct_chg' | 'score' | 'seal_prob'>('score');
+  const rows = useMemo(() => {
+    const visible = hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows;
+    return [...visible].sort((a, b) => (b[sort] ?? -Infinity) - (a[sort] ?? -Infinity));
+  }, [hideHidden, sort, table.rows]);
+  const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
+  const headers: [string, string][] = [
+    ['time', '时间'], ['topics', '概念'], ['content', contentHeader], ['code', '代码'], ['name', '名称'],
+    ['pct_chg', '涨幅'], ['score', '得分'], ['seal_prob', '封板概率'], ['amount', '金额'], ['float_mv', '流值'],
+    ['price', '最新价'], ['auction_pct', '竞价涨幅'], ['auction_amount', '竞价金额'],
+  ];
+  return (
+    <div className="overflow-x-auto border border-slate-200 bg-white">
+      <table className="min-w-[1180px] w-full border-collapse text-[12px]">
+        <thead className="sticky top-0 z-10 bg-slate-50 text-left text-slate-600">
+          <tr>{headers.map(([key, label]) => <th key={key} className={`whitespace-nowrap border-b border-slate-200 px-2 py-2 font-semibold ${key === 'time' || key === 'code' ? 'sticky z-10 bg-slate-50' : ''} ${key === 'time' ? 'left-0' : key === 'code' ? 'left-[68px]' : ''}`} onClick={() => (key === 'pct_chg' || key === 'score' || key === 'seal_prob') && setSort(key)}>{label}{sort === key ? ' ↓' : ''}</th>)}</tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? <tr><td colSpan={headers.length} className="px-3 py-6 text-center text-slate-400">暂无数据</td></tr> : rows.map((row, index) => {
+            const content = contentField === 'news' ? row.news : row.reason;
+            return <tr key={row.row_id} onClick={() => onSelect?.(row, contentField)} className={`cursor-pointer border-b border-slate-100 hover:bg-blue-50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}>
+              <td className="sticky left-0 z-[1] whitespace-nowrap bg-inherit px-2 py-2 font-mono text-slate-500">{row.time?.slice(0, 8) || '-'}</td>
+              <td className="max-w-[130px] px-2 py-2 text-slate-600">{row.topics?.join(' / ') || '-'}</td>
+              <td className="max-w-[230px] truncate px-2 py-2 text-slate-600" title={content || ''}>{content || '-'}</td>
+              <td className="sticky left-[68px] z-[1] bg-inherit px-2 py-2 font-mono font-semibold text-slate-700">{row.code || '-'}</td>
+              <td className="whitespace-nowrap px-2 py-2 text-slate-800">{row.name || '-'}</td>
+              <td className="px-2 py-2 font-mono font-semibold" style={{ color: pctColor(row.pct_chg) }}>{fmt(row.pct_chg, '%')}</td>
+              <td className="px-2 py-2 font-mono">{fmt(row.score)}</td>
+              <td className="px-2 py-2 font-mono">{fmt(row.seal_prob, '%')}</td>
+              <td className="px-2 py-2 font-mono">{amount(row.amount)}</td>
+              <td className="px-2 py-2 font-mono">{amount(row.float_mv)}</td>
+              <td className="px-2 py-2 font-mono">{fmt(row.price)}</td>
+              <td className="px-2 py-2 font-mono" style={{ color: pctColor(row.auction_pct) }}>{fmt(row.auction_pct, '%')}</td>
+              <td className="px-2 py-2 font-mono">{amount(row.auction_amount)}</td>
+            </tr>;
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

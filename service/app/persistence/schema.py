@@ -45,6 +45,9 @@ DDL = [
         bid_v INTEGER,
         upper_limit REAL,
         time TEXT,
+        pre_close REAL,
+        pct_chg REAL,
+        amount REAL,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 封板事件（不可变事件追加，不覆盖）
@@ -99,6 +102,16 @@ DDL = [
         updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
+    # 策略打分（策略计算任务 → 策略输出端点 → 落库；看板得分/封板概率的唯一来源）
+    """CREATE TABLE IF NOT EXISTS strategy_score (
+        trade_date TEXT,
+        ts_code TEXT,
+        strategy_id TEXT,
+        score REAL,
+        seal_prob REAL,
+        updated_at TEXT,
+        PRIMARY KEY(trade_date, ts_code, strategy_id)
+    )""",
     # 索引：按交易日+标的查封板事件
     """CREATE INDEX IF NOT EXISTS idx_seal_event_date
         ON seal_event(trade_date, ts_code)""",
@@ -110,6 +123,22 @@ DDL = [
         updated_at TEXT
     )""",
 ]
+
+# 增量列迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的旧表补列，这里显式补齐。
+MIGRATIONS: list[tuple[str, str, str]] = [
+    ("auction_limit", "pre_close", "REAL"),
+    ("auction_limit", "pct_chg", "REAL"),
+    ("auction_limit", "amount", "REAL"),
+]
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """给旧库补齐 MIGRATIONS 中声明的列（幂等）。"""
+    for table, column, column_type in MIGRATIONS:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if not existing or column in existing:
+            continue
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 
 
 def init_immutable_db(db_path: str) -> None:
@@ -126,6 +155,7 @@ def init_immutable_db(db_path: str) -> None:
         conn.execute("PRAGMA synchronous=NORMAL")
         for ddl in DDL:
             conn.execute(ddl)
+        _ensure_columns(conn)
         conn.commit()
     finally:
         conn.close()

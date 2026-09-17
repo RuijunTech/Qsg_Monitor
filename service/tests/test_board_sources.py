@@ -1,0 +1,363 @@
+"""看板取数：逐列来源读取 + 降级链 + 缺失不编造。"""
+
+import sqlite3
+
+from app.board import sources
+from app.market import state as market_state
+from app.persistence.schema import init_immutable_db
+
+
+def _db(monkeypatch, tmp_path) -> str:
+    path = str(tmp_path / "immutable.db")
+    init_immutable_db(path)
+    monkeypatch.setenv("IMMUTABLE_DB", path)
+    return path
+
+
+def _seal_row(**overrides) -> dict:
+    row = dict(
+        price=11.0,
+        pct_chg=10.0,
+        upper_limit=11.0,
+        pre_close=10.0,
+        bid_p1=11.0,
+        bid_v1=12000.0,
+        seal_amount=1.32e5,
+        seal_state="首封",
+        is_sealed=1,
+        first_touch_time="09:31:00",
+        first_seal_time="09:35:00",
+        zhaban_count=0,
+    )
+    row.update(overrides)
+    return row
+
+
+# ── 盘前 ──────────────────────────────────────────────────────────────────────
+
+
+def test_load_prev_limit_reads_daily_limit(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO daily_limit (trade_date, ts_code, limit_type, limit_times, close, name) "
+        "VALUES ('20260915', '000001.SZ', 'U', 2, 10.0, '平安银行')"
+    )
+    conn.commit()
+    conn.close()
+
+    prev = sources.load_prev_limit("20260915")
+    assert prev["000001.SZ"]["limit_times"] == 2
+    assert prev["000001.SZ"]["limit_type"] == "U"
+    assert prev["000001.SZ"]["name"] == "平安银行"
+
+
+def test_load_prev_limit_falls_back_to_memory_for_today(monkeypatch, tmp_path):
+    """当日实时：落库为空时降级用启动加载的内存集合（仅当日，历史日期不降级）。"""
+    _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(market_state, "prev_limit_up", {"000002.SZ": {"limit": "U", "limit_times": 3}}, raising=False)
+
+    assert sources.load_prev_limit(sources.today())["000002.SZ"]["limit_times"] == 3
+    assert sources.load_prev_limit("20250101") == {}
+
+
+def test_load_names_falls_back_to_memory(monkeypatch, tmp_path):
+    _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(market_state, "stock_names", {"000001.SZ": "平安银行"}, raising=False)
+    assert sources.load_names("20260915") == {"000001.SZ": "平安银行"}
+
+
+# ── 竞价 / 盘中 ───────────────────────────────────────────────────────────────
+
+
+def test_load_auction_reads_snapshot_table(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO auction_limit (trade_date, ts_code, bid_p, bid_v, upper_limit, time, pre_close, pct_chg, amount) "
+        "VALUES ('20260915', '000001.SZ', 11.0, 5000, 11.0, '09:25:00', 10.0, 10.0, 8800000.0)"
+    )
+    conn.commit()
+    conn.close()
+
+    auction = sources.load_auction("20260915")
+    assert auction["000001.SZ"]["pct_chg"] == 10.0
+    assert auction["000001.SZ"]["amount"] == 8800000.0
+
+
+def test_load_seal_status_reads_stock_status(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO stock_status (trade_date, ts_code, price, pct_chg, seal_state, is_sealed, first_touch_time, first_seal_time) "
+        "VALUES ('20260915', '000001.SZ', 11.0, 10.0, '首封', 1, '09:31:00', '09:35:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    status = sources.load_seal_status("20260915")
+    assert status["000001.SZ"]["seal_state"] == "首封"
+    assert status["000001.SZ"]["is_sealed"] == 1
+
+
+def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES ('20260915', '000001.SZ', 'first_board_intraday', 88.0, 76.5, '2026-09-15T10:00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    scores = sources.load_strategy_scores("20260915")
+    assert scores[("000001.SZ", "first_board_intraday")] == {"score": 88.0, "seal_prob": 76.5}
+
+
+# ── 事件库 ────────────────────────────────────────────────────────────────────
+
+
+def test_load_event_contexts_reads_events_db(monkeypatch, tmp_path):
+    events_db = tmp_path / "events.db"
+    conn = sqlite3.connect(events_db)
+    conn.execute(
+        "CREATE TABLE event_stocks (code TEXT, topic_name TEXT, calendar_day TEXT, layer TEXT,"
+        " reason TEXT, title TEXT, main_id TEXT, primary_main_id TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO event_stocks VALUES ('000001.SZ', '题材A', '2026-09-15', '半导体', '行业利好', '订单事件', 'm1', 'm1')"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(sources, "EVENTS_DB", events_db)
+
+    contexts = sources.load_event_contexts(["000001.SZ", "000002.SZ"])
+    assert contexts["000001.SZ"]["reason"] == "行业利好"
+    assert contexts["000001.SZ"]["news"].startswith("订单事件")
+    assert contexts["000001.SZ"]["topics"] == ["半导体"]
+    assert "000002.SZ" not in contexts
+
+
+# ── 汇总：缺失列保持 null ─────────────────────────────────────────────────────
+
+
+def test_collect_keeps_unavailable_columns_null(monkeypatch, tmp_path):
+    """金额/流值/得分等无来源时必须是 None，不得由其它列推算。"""
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO daily_limit (trade_date, ts_code, limit_type, limit_times, close, name) "
+        "VALUES (?, '000001.SZ', 'U', 1, 10.0, '平安银行')",
+        (sources.today(),),
+    )
+    conn.execute(
+        "INSERT INTO stock_status (trade_date, ts_code, price, pct_chg, seal_state, is_sealed, first_touch_time, first_seal_time) "
+        "VALUES (?, '000001.SZ', 11.0, 10.0, '首封', 1, '09:31:00', '09:35:00')",
+        (sources.today(),),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(sources, "load_market_snapshot", lambda: {})
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {})
+
+    facts = sources.collect(sources.today())
+    row = next(item for item in facts if item.ts_code == "000001.SZ")
+    assert row.amount is None
+    assert row.float_mv is None
+    assert row.auction_pct is None
+    assert row.strategy_scores == {}
+    assert row.pct_chg == 10.0
+    assert row.prev_limit_times == 1
+
+
+def test_collect_prefers_snapshot_amount(monkeypatch, tmp_path):
+    """聚合层全市场快照的 amount 是「金额」列的权威来源。"""
+    _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        sources,
+        "load_market_snapshot",
+        lambda: {"000001.SZ": {"price": 11.0, "pct_chg": 10.0, "upper_limit": 11.0, "amount": 4.2e8}},
+    )
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {"000001.SZ": 6.0e9})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {})
+
+    row = next(item for item in sources.collect(sources.today()) if item.ts_code == "000001.SZ")
+    assert row.amount == 4.2e8
+    assert row.float_mv == 6.0e9
+
+
+def test_zero_pct_change_is_kept(monkeypatch, tmp_path):
+    """涨幅 0.00% 是合法值，不能被降级链当成「无数据」丢掉。"""
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO daily_limit (trade_date, ts_code, limit_type, limit_times, close, name) "
+        "VALUES (?, '000001.SZ', 'U', 1, 10.0, '平安银行')",
+        (sources.today(),),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(
+        sources,
+        "load_market_snapshot",
+        lambda: {"000001.SZ": {"price": 10.0, "pct_chg": 0.0, "upper_limit": 11.0, "pre_close": 10.0}},
+    )
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {})
+
+    row = next(item for item in sources.collect(sources.today()) if item.ts_code == "000001.SZ")
+    assert row.pct_chg == 0.0
+
+
+# ── 盘中值来源：按来源整体切换（契约 §3「来源优先级」） ────────────────────────
+
+
+def _seed_prev_limit(path: str, ts_code: str = "000001.SZ") -> None:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO daily_limit (trade_date, ts_code, limit_type, limit_times, close, name) "
+        "VALUES (?, ?, 'U', 1, 10.0, '平安银行')",
+        (sources.today(), ts_code),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _seed_stock_status(path: str, ts_code: str = "000001.SZ") -> None:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO stock_status "
+        "(trade_date, ts_code, price, pct_chg, upper_limit, seal_state, is_sealed, first_touch_time, first_seal_time) "
+        "VALUES (?, ?, 11.0, 10.0, 11.0, '首封', 1, '09:31:00', '09:35:00')",
+        (sources.today(), ts_code),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _stub_sources(monkeypatch, snapshot: dict) -> None:
+    monkeypatch.setattr(sources, "load_market_snapshot", lambda: snapshot)
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {})
+
+
+def _row_for(ts_code: str = "000001.SZ"):
+    return next(item for item in sources.collect(sources.today()) if item.ts_code == ts_code)
+
+
+def test_unusable_snapshot_price_does_not_shadow_stock_status(monkeypatch, tmp_path):
+    """快照 price<=0（开盘前/竞价撮合前）时整体回落 stock_status，而不是把 0 当价格。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_stock_status(path)
+    _stub_sources(monkeypatch, {"000001.SZ": {"price": 0.0, "pct_chg": 0.0, "upper_limit": 0.0}})
+
+    row = _row_for()
+    assert row.price == 11.0
+    assert row.pct_chg == 10.0
+    assert row.upper_limit == 11.0
+
+
+def test_usable_snapshot_wins_for_the_whole_row(monkeypatch, tmp_path):
+    """快照可用时价格/涨幅都取快照，不与 stock_status 的事件时点值混用。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_stock_status(path)
+    _stub_sources(monkeypatch, {"000001.SZ": {"price": 10.5, "pct_chg": 5.0, "upper_limit": 11.0}})
+
+    row = _row_for()
+    assert row.price == 10.5
+    assert row.pct_chg == 5.0
+
+
+def test_no_usable_price_means_null_price_and_pct(monkeypatch, tmp_path):
+    """两个来源都没有可用价时：最新价 null，涨幅一并置空（同源，不能只留一个）。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_prev_limit(path)  # 进关注集合，但没有任何盘中数据
+    _stub_sources(monkeypatch, {"000001.SZ": {"price": 0.0, "pct_chg": 7.0}})
+
+    row = _row_for()
+    assert row.price is None
+    assert row.pct_chg is None
+
+
+def _seed_day_prices(path: str, **overrides) -> None:
+    """落 stock_status 行的当日四价（open/high/low/pre_close 由 seal-signal 产出）。"""
+    row = dict(price=11.0, pre_close=10.0, open=10.5, high=11.0, low=10.2)
+    row.update(overrides)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO stock_status "
+        "(trade_date, ts_code, price, pre_close, open, high, low, seal_state, is_sealed) "
+        "VALUES (?, '000001.SZ', ?, ?, ?, ?, ?, '首封', 1)",
+        (sources.today(), row["price"], row["pre_close"], row["open"], row["high"], row["low"]),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_build_facts_reads_day_prices_from_stock_status(monkeypatch, tmp_path):
+    """当日开/高/低价唯一来源是 stock_status（全市场快照槽位不含这三项）。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_prev_limit(path)
+    _seed_day_prices(path)
+    _stub_sources(monkeypatch, {})
+
+    row = _row_for()
+    assert row.open == 10.5
+    assert row.high == 11.0
+    assert row.low == 10.2
+    assert row.prev_close == 10.0
+
+
+def test_non_positive_day_prices_become_none(monkeypatch, tmp_path):
+    """stock_status 里的 0/负价是「没取到」而非价格，按缺失处理（契约 §3.1）。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_prev_limit(path)
+    _seed_day_prices(path, open=0.0, high=-1.0, low=0.0)
+    _stub_sources(monkeypatch, {})
+
+    row = _row_for()
+    assert row.open is None
+    assert row.high is None
+    assert row.low is None
+
+
+def test_latest_trade_date_prefers_latest_persisted(monkeypatch, tmp_path):
+    """缺省交易日 = 三张按日表里 <= 今日的最大 trade_date。"""
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO daily_limit (trade_date, ts_code, limit_type, limit_times, close, name) "
+        "VALUES ('20200101', '000001.SZ', 'U', 1, 10.0, 'x')"
+    )
+    conn.execute(
+        "INSERT INTO auction_limit (trade_date, ts_code, bid_p, upper_limit) VALUES (?, '000002.SZ', 11.0, 11.0)",
+        (sources.today(),),
+    )
+    conn.commit()
+    conn.close()
+
+    assert sources.latest_trade_date() == sources.today()
+
+
+def test_latest_trade_date_ignores_future_dates(monkeypatch, tmp_path):
+    """未来日期（脏数据/节假日回补）不能当选缺省交易日。"""
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO daily_limit (trade_date, ts_code, limit_type, limit_times, close, name) "
+        "VALUES ('29991231', '000001.SZ', 'U', 1, 10.0, 'x')"
+    )
+    conn.commit()
+    conn.close()
+
+    assert sources.latest_trade_date() == sources.today()
+
+
+def test_latest_trade_date_without_db_is_today(monkeypatch, tmp_path):
+    monkeypatch.setenv("IMMUTABLE_DB", str(tmp_path / "missing.db"))
+    assert sources.latest_trade_date() == sources.today()

@@ -1,0 +1,79 @@
+"""看板列契约：13 列的「从哪取、谁产出」单一事实来源。
+
+与 ``docs/design/board-panels-data-contract.md`` 第 3 节保持一致，
+``tests/test_board_columns.py`` 逐列比对 §2/§3（列名顺序、label、按表差异标记），
+任一侧改动都会让测试失败。
+
+单位约定：所有金额列（amount / float_mv / auction_amount）均为**元**（前端按 1e8 显示「亿」）。
+
+0 与 null：0 是合法值（平盘涨幅、尚无成交额），**缺失必须留空**（响应里为 null、
+前端显示 ``-``）。落库端不得用 0.0 兜底缺字段（见契约 §3「0 与 null 语义」）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+# ── 产出方（owner）标识 ────────────────────────────────────────────────────────
+
+SEAL_SIGNAL = "聚合层 seal-signal 封板状态机"
+MARKET_SNAPSHOT = "聚合层 MarketSnapshotStore（tick 中转）"
+AGGREGATION_INTRADAY = "聚合层（shm 快照 MarketSnapshotStore 实时值 / seal-signal 事件时点值）"
+TOPIC_ENGINE = "题材引擎 SectorEngine.topic_window"
+EVENT_DB = "外部事件库 events.db"
+PREV_LIMIT = "Tushare limit_list_d（盘前落库）"
+STOCK_BASIC = "Tushare stock_basic（盘前落库）"
+DAILY_BASIC = "Tushare daily_basic 日频"
+AUCTION_SNAPSHOT = "09:25 竞价快照（auction_limit）"
+STRATEGY_TASK = "策略计算任务（strategy-runtime）→ 策略输出端点"
+DERIVED_FROM_SOURCE = "各来源主键派生（ts_code → 6 位）"
+
+# 按表差异标注（与 docs/design/board-panels-data-contract.md 第 3 节「按表差异」列一致）
+SAME_FOR_ALL_TABLES = "6 表相同"
+PER_TABLE_TIME = "按表：time_source=auction 的竞价表取 auction_limit.time；time_source=seal 的其余 4 表取 first_seal_time → first_touch_time"
+PER_TABLE_PCT_CHG = "按表：仅 time_source=auction 的竞价表在盘中值缺失时降级用 auction_pct；盘中表保持 null"
+PER_TABLE_SCORE = "按表：按 strategy_id = 表 id 精确匹配，6 张表取 6 个不同策略的打分"
+PER_TABLE_SEAL_PROB = "按表：同 score 行（同一 strategy_id）"
+
+
+@dataclass(frozen=True)
+class ColumnSpec:
+    """单列契约。
+
+    Attributes:
+        field:    响应字段名（前端 BoardRow 同名字段）。
+        label:    界面展示名。
+        producer: 产出方（谁负责生成该值）。
+        store:    载体/读取路径。
+        missing:  取不到时的行为（``null`` 一律在前端显示 ``-``）。
+        per_table: 取值是否随所属策略表变化；``SAME_FOR_ALL_TABLES`` 表示 6 表逻辑一致。
+    """
+
+    field: str
+    label: str
+    producer: str
+    store: str
+    missing: str = "null（前端显示 -）"
+    per_table: str = SAME_FOR_ALL_TABLES
+
+
+COLUMNS: tuple[ColumnSpec, ...] = (
+    ColumnSpec("time", "时间", SEAL_SIGNAL, "immutable.db.stock_status.first_seal_time/first_touch_time（竞价表用 auction_limit.time）；触板未封板标的不落库首触时间", per_table=PER_TABLE_TIME),
+    ColumnSpec("topics", "概念", TOPIC_ENGINE, "topic_window 题材名（候选取前 5，按 hot_num 取前 3）", "降级 events.db.layer；仍无 → []（前端显示 -）"),
+    ColumnSpec("reason", "异动原因", EVENT_DB, "events.db.reason（main_id = primary_main_id 或 main_id IS NULL，按 calendar_day 降序取最新）", "null（前端显示 -）"),
+    ColumnSpec("code", "代码", DERIVED_FROM_SOURCE, "各来源 ts_code → 6 位代码", "无代码则整行丢弃"),
+    ColumnSpec("name", "名称", STOCK_BASIC, "immutable.db.stock_basic.name", "降级 market_state.stock_names → daily_limit.name；仍无 → 6 位代码"),
+    ColumnSpec("pct_chg", "涨幅", AGGREGATION_INTRADAY, "shm 快照 pct_chg（仅当日、每 tick）；无快照或无可用价时回落 immutable.db.stock_status.pct_chg（封板事件时点值）", "竞价表降级同源的竞价涨幅；否则 null", PER_TABLE_PCT_CHG),
+    ColumnSpec("score", "得分", STRATEGY_TASK, "immutable.db.strategy_score.score", per_table=PER_TABLE_SCORE),
+    ColumnSpec("seal_prob", "封板概率", STRATEGY_TASK, "immutable.db.strategy_score.seal_prob", per_table=PER_TABLE_SEAL_PROB),
+    ColumnSpec("amount", "金额", MARKET_SNAPSHOT, "shm 快照槽 amount（tick acc_turover，元，仅当日）", "null（历史日期无快照 → null）"),
+    ColumnSpec("float_mv", "流值", DAILY_BASIC, "daily_basic.circ_mv（万元 → 元）"),
+    ColumnSpec("price", "最新价", AGGREGATION_INTRADAY, "shm 快照 price（仅当日、每 tick）；无快照或无可用价时回落 immutable.db.stock_status.price（封板事件时点值）", "null（非正价格按缺失处理 → null）"),
+    ColumnSpec("auction_pct", "竞价涨幅", AUCTION_SNAPSHOT, "immutable.db.auction_limit.pct_chg（09:25 撮合价 vs 昨收）"),
+    ColumnSpec("auction_amount", "竞价金额", AUCTION_SNAPSHOT, "immutable.db.auction_limit.amount（09:25 累计成交额，元）"),
+)
+
+FIELDS: tuple[str, ...] = tuple(column.field for column in COLUMNS)
+
+# 资讯组表格使用的列（「新闻事件」列替代「异动原因」）
+NEWS_FIELD = "news"
+NEWS_STORE = "events.db.title（缺失回落 topic_name），截断 28 字 + 事件距今标签"

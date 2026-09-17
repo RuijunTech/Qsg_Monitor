@@ -49,6 +49,9 @@ OFF_BID_P2 = 138  # f64 买二价
 OFF_BID_V2 = 146  # i64 买二量
 OFF_ASK_P2 = 154  # f64 卖二价
 OFF_ASK_V2 = 162  # i64 卖二量
+# 累计成交额/成交量（看板「金额」列的唯一来源；原始 tick 字段搬运，不做计算）
+OFF_AMOUNT = 170  # f64 累计成交额（元）
+OFF_ACC_VOLUME = 178  # i64 累计成交量（股）
 
 
 def _ns_to_hms(ns: int) -> str:
@@ -146,5 +149,8 @@ class MarketSnapshotReader:
                 "bid_v2": struct.unpack_from("<q", self._mm, base + OFF_BID_V2)[0],
                 "ask_p2": struct.unpack_from("<d", self._mm, base + OFF_ASK_P2)[0],
                 "ask_v2": struct.unpack_from("<q", self._mm, base + OFF_ASK_V2)[0],
+                # 累计成交额/量（元/股）
+                "amount": struct.unpack_from("<d", self._mm, base + OFF_AMOUNT)[0],
+                "acc_volume": struct.unpack_from("<q", self._mm, base + OFF_ACC_VOLUME)[0],
             }
         return out
