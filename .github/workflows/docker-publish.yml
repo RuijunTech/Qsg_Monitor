@@ -1,0 +1,56 @@
+name: Build & Push Frontend Image
+
+# 触发规则：
+#   - 推送 dev 分支          -> 标签 dev-<7位短 commit hash>
+#   - 推送 tag v*.*.*        -> 标签 <版本号> + latest
+#   - workflow_dispatch      -> 手动触发
+on:
+  push:
+    branches: [dev]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+# 同一分支/tag 的并发构建只保留最新一次
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            # v1.0.0 -> "v1.0.0 latest"
+            echo "tags=${GITHUB_REF_NAME} latest" >> "$GITHUB_OUTPUT"
+          else
+            # dev    -> "dev-abc1234"
+            echo "tags=${GITHUB_REF_NAME}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Buildah 是 Podman 底层构建工具，无需 Docker 守护进程
+      - name: Build image
+        id: build
+        uses: redhat-actions/buildah-build@v2
+        with:
+          image: ${{ secrets.ALIYUN_NAMESPACE }}/qsg-monitor-frontend
+          tags: ${{ steps.meta.outputs.tags }}
+          context: ./frontend
+          build-args: |
+            NEXT_PUBLIC_API_BASE=${{ secrets.NEXT_PUBLIC_API_BASE }}
+
+      - name: Push to Aliyun ACR
+        uses: redhat-actions/push-to-registry@v2
+        with:
+          image: ${{ steps.build.outputs.image }}
+          tags: ${{ steps.build.outputs.tags }}
+          registry: ${{ secrets.ALIYUN_REGISTRY }}
+          username: ${{ secrets.ALIYUN_USERNAME }}
+          password: ${{ secrets.ALIYUN_PASSWORD }}

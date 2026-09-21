@@ -1,0 +1,14 @@
+node_modules
+.next
+out
+.git
+.github
+Dockerfile
+.dockerignore
+npm-debug.log*
+*.tsbuildinfo
+
+# 本地密钥类环境变量不进构建上下文；.env.production 保留
+# （build-arg 注入的 process.env 优先级高于 .env.production）
+.env.local
+.env.*.local
