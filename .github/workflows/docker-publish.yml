@@ -22,7 +22,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compute image tags
         id: meta
@@ -38,16 +38,20 @@ jobs:
       # Buildah 是 Podman 底层构建工具，无需 Docker 守护进程
       - name: Build image
         id: build
-        uses: redhat-actions/buildah-build@v2
+        uses: redhat-actions/buildah-build@v3
         with:
           image: ${{ secrets.ALIYUN_NAMESPACE }}/qsg-monitor-frontend
           tags: ${{ steps.meta.outputs.tags }}
           context: ./frontend
+          # 必须显式指定：本 action 不会自动探测 context 下的 Dockerfile，
+          # 不传会走 scratch 分支并报 "Input required and not supplied: base-image"。
+          # 路径相对仓库根目录（action 内部与 GITHUB_WORKSPACE 拼接）。
+          dockerfiles: frontend/Dockerfile
           build-args: |
             NEXT_PUBLIC_API_BASE=${{ secrets.NEXT_PUBLIC_API_BASE }}
 
       - name: Push to Aliyun ACR
-        uses: redhat-actions/push-to-registry@v2
+        uses: redhat-actions/push-to-registry@v3
         with:
           image: ${{ steps.build.outputs.image }}
           tags: ${{ steps.build.outputs.tags }}
