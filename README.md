@@ -57,6 +57,14 @@ cd frontend && npm install && npm run build
 cd ../qsg-aggregation && cargo test
 ```
 
+## 前端容器化（构建 / 推送 / 部署）
+
+前端镜像由 GitHub Actions 构建并推送到阿里云 ACR，ECS 只拉取不构建。完整说明见 [`docs/frontend_container_ci_cd.md`](docs/frontend_container_ci_cd.md)；日常部署：
+
+```bash
+cd scripts && ./deploy.sh          # 不传参 = 部署 latest（最新正式版）
+```
+
 ## 多 agent 协作
 
 见 `AGENTS.md`：subagent 角色（scout / planner / worker / reviewer / rust-agg / python-svc / frontend / hlib-rs）与工作流（`/implement`、`/parallel-build` 等）。派发项目专用角色须传 `agentScope: "both"`。
