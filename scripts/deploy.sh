@@ -12,14 +12,14 @@
 #
 # 可覆盖的环境变量：
 #   REGISTRY   ACR 主机（默认已填好）
-#   NAMESPACE  ACR 命名空间（必填，无默认）
+#   NAMESPACE  ACR 命名空间（默认已填好）
 #   NAME       容器名（默认 qsg-frontend）
 #   PORT       宿主端口（默认 3001）
 # ─────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-REGISTRY="${REGISTRY:-crpi-8mxvm3edckativmj.cn-shanghai.personal.cr.aliyuncs.com}"
-NAMESPACE="${NAMESPACE:?请设置 NAMESPACE（对应 ACR 命名空间），例如 NAMESPACE=your-ns ./deploy.sh v1.0.0}"
+REGISTRY="${REGISTRY:-hlib-test-260528-registry.cn-wulanchabu.cr.aliyuncs.com}"
+NAMESPACE="${NAMESPACE:-quant-next}"
 IMAGE="qsg-monitor-frontend"
 NAME="${NAME:-qsg-frontend}"
 PORT="${PORT:-3001}"
