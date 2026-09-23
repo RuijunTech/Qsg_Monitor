@@ -25,5 +25,16 @@ frontend/.env.*.local
 service/.env.main
 service/.env.dev
 
+# 本地运行日志 / 进程文件
+logs/
+
+# 运行时数据（行情库、状态库、回放样本、摄入游标），体积大且随环境变化
+service/data/*.db
+!service/data/tushare.db
+service/data/*.db-*
+service/data/quote_ingest_cursor/
+service/data/replay/
+service/data/mdbx/
+
 # SDD 工作区（临时调度产物）
 .superpowers/
