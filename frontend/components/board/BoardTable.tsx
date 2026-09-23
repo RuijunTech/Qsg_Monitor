@@ -46,7 +46,7 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
             const content = contentField === 'news' ? row.news : row.reason;
             return <tr key={row.row_id} onClick={() => onSelect?.(row, contentField)} className={`cursor-pointer border-b border-slate-100 hover:bg-blue-50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}>
               <td className="sticky left-0 z-[1] whitespace-nowrap bg-inherit px-2 py-2 font-mono text-slate-500">{row.time?.slice(0, 8) || '-'}</td>
-              <td className="max-w-[130px] px-2 py-2 text-slate-600">{row.topics?.join(' / ') || '-'}</td>
+              <td className="max-w-[130px] truncate px-2 py-2 text-slate-600" title={row.topics?.join(' / ') || ''}>{row.topics?.join(' / ') || '-'}</td>
               <td className="max-w-[230px] truncate px-2 py-2 text-slate-600" title={content || ''}>{content || '-'}</td>
               <td className="sticky left-[68px] z-[1] bg-inherit px-2 py-2 font-mono font-semibold text-slate-700">{row.code || '-'}</td>
               <td className="whitespace-nowrap px-2 py-2 text-slate-800">{row.name || '-'}</td>

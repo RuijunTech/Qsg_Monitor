@@ -45,7 +45,5 @@ export interface BoardGroup {
 
 export interface BoardPanels {
   date: string;
-  market_time: string;
-  session: string;
   groups: BoardGroup[];
 }

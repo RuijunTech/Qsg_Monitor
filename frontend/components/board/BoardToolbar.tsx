@@ -27,7 +27,7 @@ const GROUPS: [string, string, string][] = [
 ];
 
 export default function BoardToolbar({ date, onDateChange, enabledGroups, onToggleGroup, hideHidden, onHideHidden, inlineChart, onInlineChart, loading }: Props) {
-  return <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 py-3 text-[12px]">
+  return <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 pt-1 pb-3 text-[12px]">
     <span className="font-semibold whitespace-nowrap text-slate-700">显示分组：</span>
     {GROUPS.map(([id, name, subtitle]) => <label key={id} className="flex items-center gap-1 whitespace-nowrap"><input type="checkbox" checked={enabledGroups[id] !== false} onChange={() => onToggleGroup(id)} />{name}（{subtitle}）</label>)}
     <label className="flex items-center gap-1 whitespace-nowrap"><input type="checkbox" checked={hideHidden} onChange={(e) => onHideHidden(e.target.checked)} />隐藏记录</label>
@@ -36,7 +36,7 @@ export default function BoardToolbar({ date, onDateChange, enabledGroups, onTogg
       <button className="border border-slate-300 px-2 py-1" aria-label="前一交易日" onClick={() => onDateChange(shiftDate(date, -1))}>←</button>
       <input type="date" value={`${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`} onChange={(e) => onDateChange(e.target.value.replaceAll('-', ''))} className="border border-slate-300 px-2 py-1" />
       <button className="border border-slate-300 px-2 py-1" aria-label="后一交易日" onClick={() => onDateChange(shiftDate(date, 1))}>→</button>
-      <span className="mx-1 text-slate-400">{loading ? '加载中…' : '交易日'}</span>
+      <span className="mx-1 text-slate-400">{loading ? '加载中…' : ''}</span>
     </div>
   </div>;
 }

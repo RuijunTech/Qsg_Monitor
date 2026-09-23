@@ -45,9 +45,8 @@ export default function BoardPage() {
 
   return <main className="min-h-screen bg-slate-100 text-slate-900">
     <div className="mx-auto max-w-[1800px]">
-      <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 py-3">
-        <div><h1 className="m-0 text-lg font-semibold">策略分组监控看板</h1><p className="m-0 text-[12px] text-slate-500">{data?.date || date} · {data?.session || '交易时段'} · 市场时间 {data?.market_time || '-'}</p></div>
-        <div className="text-[12px] text-slate-500">{loading ? '正在更新' : error ? '更新失败，显示上一份数据' : '数据正常'}</div>
+      <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-3 pb-0">
+        <h1 className="m-0 text-lg font-semibold">策略分组监控看板</h1>
       </header>
       <BoardToolbar date={date} onDateChange={setDate} enabledGroups={enabledGroups} onToggleGroup={toggle} hideHidden={hideHidden} onHideHidden={setHideHidden} inlineChart={inlineChart} onInlineChart={setInlineChart} loading={loading} />
       {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
