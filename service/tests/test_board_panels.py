@@ -231,8 +231,8 @@ def test_market_time_takes_max_of_seal_touch_and_auction():
 
 
 def test_strategy_table_ids_names_and_groups_match_contract_doc():
-    """契约 §4 的 6 张表 id/表名/分组必须与 groups / panels 一致（表 id 即 strategy_id）。"""
-    doc = Path(__file__).resolve().parents[2] / "docs" / "design" / "board-panels-data-contract.md"
+    """契约 §3 的 6 张表 id/表名/分组必须与 groups / panels 一致（表 id 即 strategy_id）。"""
+    doc = Path(__file__).resolve().parents[2] / "docs" / "design" / "board" / "board-contract.md"
     if not doc.exists():
         return  # 文档未随仓库检出时跳过（表归属仍由上面的池规则断言兜底）
     rows: list[list[str]] = []
@@ -242,7 +242,7 @@ def test_strategy_table_ids_names_and_groups_match_contract_doc():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if len(cells) == 4 and cells[0].startswith("`"):
             rows.append(cells)
-    assert rows, "未解析到契约 §4 的表清单"
+    assert rows, "未解析到契约 §3 的表清单"
     assert [row[0].strip("`") for row in rows] == [spec.id for spec in groups.STRATEGY_TABLES]
     assert [row[1] for row in rows] == [spec.name for spec in groups.STRATEGY_TABLES]
 

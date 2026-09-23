@@ -10,6 +10,7 @@
 """
 
 import logging
+import os
 import sqlite3
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -40,9 +41,12 @@ def _values_map(sig: dict) -> dict:
 def persist_signals(
     signals: list[dict],
     trade_date: str,
-    db_path: str = "/nas/qsg_monitor/state/immutable.db",
+    db_path: Optional[str] = None,
 ) -> dict:
     """把信号落盘到 SQLite，返回统计 {kline: n, seal: n}。"""
+    # 默认库路径优先取环境变量 IMMUTABLE_DB（与 persist_bootstrap/persist_strategy 一致），
+    # 否则 dev/多实例会把信号写进生产库（或就地因无权限而失败）。
+    db_path = db_path or os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=30)
     stats = {"kline": 0, "seal": 0}

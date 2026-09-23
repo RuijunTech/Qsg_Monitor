@@ -16,6 +16,8 @@ def _make_replay_root(tmp_path, dates):
     for d in dates:
         day = tmp_path / d
         day.mkdir()
+        # list_replay_dates 按 MDBX 目录（含 mdbx.dat）判定可用交易日
+        (day / "mdbx.dat").touch()
         (day / "limit_tick.csv").write_text(
             "code,time,price,pre_close,open,high,low,upper_limit,lower_limit,recv_idx\n"
             "000001,09:30:00.000,10.0,9.9,9.9,10.1,9.8,10.9,8.9,0\n",
@@ -117,4 +119,35 @@ async def test_seek_rejects_bad_time(tmp_path, monkeypatch):
     await control.switch("replay", date="20260911", speed=0.0)
     with pytest.raises(ValueError):
         await control.seek("not-a-time")
+    await control.shutdown()
+
+
+def test_date_from_path_extracts_trade_date():
+    assert QuoteControl._date_from_path("/x/data/replay/20260910/limit_tick.csv") == "20260910"
+    assert QuoteControl._date_from_path("/x/foo/limit_tick.csv") == ""
+
+
+@pytest.mark.asyncio
+async def test_env_replay_sets_trade_date_and_loads_context(tmp_path, monkeypatch):
+    """env 回放（QUOTE_REPLAY_CSV）必须带上回放日 + 加载回放上下文。
+
+    回归：以前 `start_initial` 两个都不做，`state.date=""` → `_current_trade_date()` 回落
+    日历今天，把历史回放数据写到今天。
+    """
+    csv = tmp_path / "20260910" / "limit_tick.csv"
+    csv.parent.mkdir(parents=True)
+    csv.write_text("code,time,price\n", encoding="utf-8")
+    monkeypatch.setenv("QUOTE_REPLAY_CSV", str(csv))
+    monkeypatch.delenv("QUOTE_REPLAY_DATE", raising=False)
+    monkeypatch.delenv("QUOTE_PREV_DATE", raising=False)
+
+    seen: dict = {}
+    import app.market.context as ctx
+
+    monkeypatch.setattr(ctx, "load_for_trade_date", lambda d: seen.__setitem__("date", d))
+
+    control = QuoteControl(consume=lambda t: None)
+    await control.start_initial()
+    assert control.state.date == "20260910"  # 回放日不再回落今天
+    assert seen.get("date") == "20260910"  # 且加载了该日的回放上下文
     await control.shutdown()

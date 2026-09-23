@@ -112,6 +112,82 @@ DDL = [
         updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code, strategy_id)
     )""",
+    # 首板竞价快照（shm 行情 → 表 → GET /board/first-board-auction）
+    # 列 = 前端展示的 tick 派生字段：time/pct_chg/amount/price 为实时列（每条 tick 覆盖），
+    # auction_pct/auction_amount 为 <09:30 冻结列（之后不再更新）。见 docs/design/board/board-contract.md。
+    """CREATE TABLE IF NOT EXISTS first_board_auction_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 首板盘中快照（shm 行情 → 表 → 合并进 GET /board/first-board-auction）。
+    # 实时视图：仅当 tick_time >= 09:30 且 price >= 涨停价时该行存在，炸板即删。
+    # auction_pct/auction_amount 为预留列，当前不填（恒 null）。
+    """CREATE TABLE IF NOT EXISTS first_board_intraday_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 连板竞价05 快照（与首板竞价对称，池判据改为「昨日涨停」）。
+    """CREATE TABLE IF NOT EXISTS consecutive_auction_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 连板盘中06 快照（与首板盘中对称，池判据改为「昨日涨停」；实时视图）。
+    """CREATE TABLE IF NOT EXISTS consecutive_intraday_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 翘板模式04 快照（今日曾跌停 ∧ 已撬开；实时视图）。数据源：Python tick 流（挂 _consume_tick）。
+    """CREATE TABLE IF NOT EXISTS tipping_mode_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
+    # 容量模式02 快照（流通市值≥50亿 ∧ 昨日成交额≥5亿 ∧ 今日涨幅≥7%；实时视图）。
+    """CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
     # 索引：按交易日+标的查封板事件
     """CREATE INDEX IF NOT EXISTS idx_seal_event_date
         ON seal_event(trade_date, ts_code)""",
@@ -129,6 +205,10 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("auction_limit", "pre_close", "REAL"),
     ("auction_limit", "pct_chg", "REAL"),
     ("auction_limit", "amount", "REAL"),
+    # 09-22 原型的 first_board_auction_snapshot 是旧 schema（bid_p/pre_close/...），
+    # 新接口只增补两张冻结列，旧列保留但不再读写。
+    ("first_board_auction_snapshot", "auction_pct", "REAL"),
+    ("first_board_auction_snapshot", "auction_amount", "REAL"),
 ]
 
 

@@ -1,6 +1,7 @@
 """市场数据 REST 接口：三个实时列表。"""
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from collections import defaultdict
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/market", tags=["market"])
 
 EVENTS_DB = Path("/nas/event-stocks-cj/events.db")
 IMMUTABLE_DB = Path("/nas/qsg_monitor/state/immutable.db")
-SNAPSHOT_SEGMENT = "/dev/shm/qsg_aggregation_snapshot"
+SNAPSHOT_SEGMENT = os.getenv("MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregation_snapshot")
 
 
 def _load_stock_status(trade_date: str) -> dict[str, dict]:

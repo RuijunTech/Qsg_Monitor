@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -20,6 +21,9 @@ from .control import list_replay_dates
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/quote", tags=["quote"])
+
+# 全市场快照共享内存段（多实例靠 MARKET_SNAPSHOT_SEGMENT 隔离，与 board/sources.py 一致）
+SNAPSHOT_SEGMENT = os.getenv("MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregation_snapshot")
 
 
 class ModeSwitchRequest(BaseModel):
@@ -56,6 +60,8 @@ def _state_dict() -> dict:
         "mode": mode, "date": date, "speed": speed,
         "csv_path": csv_path, "running": running,
         "paused": paused, "seeking": seeking,
+        # 非空 = 信号链路降级（如 quote-ingest 二进制缺失），封板/K线信号不可用
+        "signal_ingest_degraded": sig.degraded if sig is not None else "",
         # 市场时间（从 MarketSnapshotStore 快照读最新 tick 交易所时间）
         "latest_tick_time": _market_time(),
     }
@@ -63,7 +69,7 @@ def _state_dict() -> dict:
 
 def _market_time() -> str:
     """从 MarketSnapshotStore（共享内存）读最新市场时间。"""
-    reader = MarketSnapshotReader()
+    reader = MarketSnapshotReader(SNAPSHOT_SEGMENT)
     if not reader.open():
         return market_state.tick_cache.latest_tick_time
     try:

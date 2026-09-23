@@ -57,7 +57,11 @@ def list_replay_dates(root: Path | None = None) -> list[str]:
             continue
         if (child / "mdbx.dat").exists():
             dates.append(child.name)
-    _save_mdbx_dates(root, dates)
+    try:
+        _save_mdbx_dates(root, dates)
+    except Exception as exc:  # noqa: BLE001
+        # 落库只是缓存（mdbx_dates 表），失败不应拖垮日期列表查询
+        logger.warning("list_replay_dates: mdbx_dates 落库失败(%s)，仅返回内存结果", exc)
     return sorted(dates, reverse=True)
 
 
@@ -68,7 +72,7 @@ def _save_mdbx_dates(root: Path, dates: list[str]) -> None:
     from zoneinfo import ZoneInfo
     from pathlib import Path as _Path
 
-    db = _Path("/nas/qsg_monitor/state/immutable.db")
+    db = _Path(os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db"))
     db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db), timeout=30)
     try:
@@ -190,6 +194,17 @@ class QuoteControl:
         from datetime import datetime
         from zoneinfo import ZoneInfo
         return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+
+    @staticmethod
+    def _date_from_path(path: str) -> str:
+        """从回放 CSV 路径里推断交易日（取第一个形如 YYYYMMDD 的路径段）。
+
+        如 ``.../data/replay/20260910/limit_tick.csv`` → ``"20260910"``；识别不到返回 ``""``。
+        """
+        for part in Path(path).parts:
+            if len(part) == 8 and part.isdigit():
+                return part
+        return ""
 
     async def _run(self, source: QuoteSource) -> None:
         async for tick in source.stream():
@@ -313,14 +328,26 @@ class QuoteControl:
                 speed = float(os.getenv("QUOTE_REPLAY_SPEED", "0"))
                 delay = float(os.getenv("QUOTE_REPLAY_DELAY", "0"))
                 source: QuoteSource = CsvReplayQuoteSource(csv_env, delay=delay, speed=speed)
-                self._state = QuoteModeState(mode="replay", speed=speed, csv_path=csv_env, data_type="env")
+                # 与 switch("replay", date) 对齐：带上回放日，并按回放日加载上下文
+                # （前一交易日连板集合 + 题材引擎 + daily_limit/consecutive_board 落库）。
+                # 否则 _current_trade_date() 会回落“日历今天”，把历史回放数据写到今天。
+                replay_date = os.getenv("QUOTE_REPLAY_DATE", "").strip() or self._date_from_path(csv_env)
+                if replay_date:
+                    await self._load_replay_context(replay_date)
+                else:
+                    logger.warning(
+                        "quote control: env 回放无法识别交易日（csv=%s），将按日历今天记账", csv_env
+                    )
+                self._state = QuoteModeState(
+                    mode="replay", date=replay_date, speed=speed, csv_path=csv_env, data_type="env"
+                )
             else:
                 source, _, data_type = self._build_source("live", "", 0.0)
                 self._state = QuoteModeState(mode="live", data_type=data_type)
             self._source = source
             self._task = asyncio.create_task(self._run(source))
-            logger.info("quote control: 初始模式 %s（csv=%s data_type=%s）", 
-                        self._state.mode, self._state.csv_path, self._state.data_type)
+            logger.info("quote control: 初始模式 %s（date=%s csv=%s data_type=%s）",
+                        self._state.mode, self._state.date, self._state.csv_path, self._state.data_type)
 
     async def _run_open_checklist(self, trade_date: str) -> None:
         from ..ops.checklist import run_open_checklist

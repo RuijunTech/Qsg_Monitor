@@ -30,6 +30,7 @@ class StockHist:
     turnover_rate_f: list[float]     # 近5日流通换手率 %
     lu_days: int = 0                 # 昨日连板天数
     limit_type: str = ""             # 'U' / 'D' / 'Z' / ''
+    prev_amount: float = 0.0         # 昨交易日成交额（万元），按 limit_date 精确取
 
     # 派生快捷字段（__post_init__ 计算）
     pct_chg_1d: float = field(default=0.0, init=False)
@@ -90,7 +91,7 @@ class HistCache:
         daily_by_date = _fetch_daily(client, dates)
         basic_by_date = _fetch_basic(client, dates)
         limit_map = _fetch_limit(client, limit_date)
-        return cls(data=_assemble(dates, daily_by_date, basic_by_date, limit_map))
+        return cls(data=_assemble(dates, daily_by_date, basic_by_date, limit_map, limit_date))
 
     def get(self, ts_code: str) -> StockHist | None:
         """按 ts_code 查询，不存在时返回 None。"""
@@ -150,18 +151,21 @@ def _assemble(
     daily_by_date: dict[str, dict[str, dict]],
     basic_by_date: dict[str, dict[str, dict]],
     limit_map: dict[str, dict],
+    limit_date: str,
 ) -> dict[str, StockHist]:
     """将各日数据合并为 {ts_code: StockHist}。"""
     all_codes: set[str] = set()
     for day_map in daily_by_date.values():
         all_codes.update(day_map.keys())
 
+    prev_day = daily_by_date.get(limit_date, {})  # limit_date = 昨交易日（由调用方保证）
     result: dict[str, StockHist] = {}
     for ts in all_codes:
         pct_list, amt_list, turn_list, float_mv = _collect_series(
             ts, dates, daily_by_date, basic_by_date
         )
         lim = limit_map.get(ts, {})
+        prev_row = prev_day.get(ts)
         result[ts] = StockHist(
             ts_code=ts,
             float_mv=float_mv,
@@ -170,6 +174,7 @@ def _assemble(
             turnover_rate_f=turn_list,
             lu_days=int(lim.get("limit_times") or 0),
             limit_type=str(lim.get("limit") or ""),
+            prev_amount=float(prev_row["amount"]) if prev_row else 0.0,
         )
     return result
 

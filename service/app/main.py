@@ -131,6 +131,12 @@ def _consume_tick(tick) -> None:
     except Exception:  # noqa: BLE001
         pass
     try:
+        from .board import tipping_mode
+
+        tipping_mode.update_tick(_current_trade_date(), tick)  # 翘板模式04（逐 tick）
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         update_auction_limit(tick)
     except Exception:  # noqa: BLE001
         pass
@@ -275,7 +281,12 @@ async def lifespan(app: FastAPI):
     mock_task  = asyncio.create_task(source.run())
     await state.quote_control.start_initial()
     # 启动信号摄入（live 模式实时跟随）
-    await state.signal_ingest.start("live")
+    # 信号链路是可选的：quote-ingest 缺失/启动失败不应拖垮整个后端（看板、
+    # tick 消费、回放控制仍需可用），失败时降级并记 WARNING。
+    try:
+        await state.signal_ingest.start("live")
+    except Exception as exc:  # noqa: BLE001
+        logger.error("signal ingest: 启动失败，信号链路降级：%s", exc)
     yield
     mock_task.cancel()
     await state.signal_ingest.stop()

@@ -1,6 +1,6 @@
 """看板逐列取数：按 columns.py 的契约从权威来源读取，不做数值推算。
 
-三条硬规则（见 docs/design/board-panels-data-contract.md 第 3 节）：
+三条硬规则（见 docs/design/board/board-contract.md §2）：
 1. 每列只有一个权威来源；来源缺失时返回 None/[]，**不得**用公式兜底出数值
    （旧实现的 ``score = pct*5 + 25`` 正是此类兜底）。
 2. 允许的降级只发生在「同一语义、不同载体」之间，且**按来源整体切换**（盘中值：
@@ -205,6 +205,22 @@ def load_float_mv() -> dict[str, float]:
         circ_mv = _number(getattr(hist, "float_mv", None))
         if circ_mv and circ_mv > 0:
             result[ts_code] = circ_mv * WAN_YUAN
+    return result
+
+
+def load_prev_amount() -> dict[str, float]:
+    """昨交易日成交额（元）。来源：HistCache.data[*].prev_amount（万元，按 limit_date 精确取）。"""
+    from ..sector import state as sector_state
+
+    engine = sector_state.sector_engine
+    data = getattr(getattr(engine, "hist_cache", None), "data", None)
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, float] = {}
+    for ts_code, hist in data.items():
+        amount = _number(getattr(hist, "prev_amount", None))
+        if amount and amount > 0:
+            result[ts_code] = amount * WAN_YUAN
     return result
 
 

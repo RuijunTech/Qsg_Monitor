@@ -2,7 +2,7 @@
 
 池归属的最终产出方是「策略计算任务」（strategy_id 与表 id 同名）；本模块是策略库
 落地（M9）前的**明确替身**，规则集中在此处、常量可配、且不产出任何数值列。
-见 docs/design/board-panels-data-contract.md 第 4 节。
+见 docs/design/board/board-contract.md §3。
 """
 from __future__ import annotations
 

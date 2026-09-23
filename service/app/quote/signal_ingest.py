@@ -52,6 +52,7 @@ class SignalIngestManager:
         self._date = ""      # 当前交易日（落 SQLite 用）
         self._speed = 0.0    # 回放倍速（0=极速）
         self._paused = False  # 暂停状态（SIGSTOP/SIGCONT）
+        self._degraded = ""   # 非空 = 信号链路降级原因（如二进制缺失）
 
     @property
     def mode(self) -> str:
@@ -72,6 +73,16 @@ class SignalIngestManager:
     @property
     def speed(self) -> float:
         return self._speed
+
+    @property
+    def degraded(self) -> str:
+        """信号链路降级原因；空串表示未降级。"""
+        return self._degraded
+
+    @staticmethod
+    def _binary_ready() -> bool:
+        """quote-ingest 二进制是否可用（本机可能没有 Rust 工具链）。"""
+        return os.path.isfile(QUOTE_INGEST_BIN) and os.access(QUOTE_INGEST_BIN, os.X_OK)
 
     @staticmethod
     def _today() -> str:
@@ -133,13 +144,22 @@ class SignalIngestManager:
         self._mode = mode
         self._date = date or self._today()
         self._speed = speed
+        # 二进制缺失（未构建/路径不对）时降级：不拉起子进程，也不碰共享内存段，
+        # 其余链路（tick 消费、看板、回放控制）继续可用。
+        if not self._binary_ready():
+            self._degraded = f"quote-ingest 不可用: {QUOTE_INGEST_BIN}"
+            logger.warning(
+                "signal ingest: %s，信号链路降级（封板/K线信号不可用）", self._degraded
+            )
+            return
+        self._degraded = ""
         # 重置共享内存段（避免模式切换时信号累积爆满）
         self._reset_segment()
-        # 从头重放（quote-ingest 从游标 1 重新生产 send_seq）时，重置 shm_reader 游标，
-        # 否则 shm_reader 游标残留会超前，读不到新信号。
+        # 段被删除后 quote-ingest 必然重建，send_seq 从 1 重新计数；因此
+        # shm_reader 游标必须无条件重置（旧游标会超前 → 直接跳过新区间的信号）。
+        # 注意不能用「MDBX start<=1」判断：段序号与 MDBX 游标是两个独立空间。
         start = self._resolve_start(mode, date)
-        if start <= 1:
-            self._reader.reset_cursor()
+        self._reader.reset_cursor()
         cmd = self._build_cmd(mode, date, speed)
         logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s start=%d cmd=%s", mode, date, start, cmd)
         self._proc = await asyncio.create_subprocess_exec(
@@ -191,6 +211,29 @@ class SignalIngestManager:
                         logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("signal ingest: 读信号失败 %s", exc)
+                # 策略表快照：读一次 shm 行情快照，更新各快照表（复用同一 0.5s 心跳）
+                try:
+                    from ..board import (
+                        capacity_mode,
+                        consecutive_auction,
+                        consecutive_intraday,
+                        first_board_auction,
+                        first_board_intraday,
+                    )
+                    from ..board._snapshot_common import read_snapshots
+
+                    snapshots = await asyncio.to_thread(read_snapshots)
+                    if snapshots:
+                        for updater in (
+                            first_board_auction.update_snapshot,
+                            first_board_intraday.update_snapshot,
+                            consecutive_auction.update_snapshot,
+                            consecutive_intraday.update_snapshot,
+                            capacity_mode.update_snapshot,
+                        ):
+                            await asyncio.to_thread(updater, self._date, snapshots)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("signal ingest: 策略表快照更新失败 %s", exc)
                 await asyncio.sleep(POLL_INTERVAL)
 
             # 子进程退出后，最后读一次剩余信号

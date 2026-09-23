@@ -1,7 +1,7 @@
 """看板列契约：13 列的「从哪取、谁产出」单一事实来源。
 
-与 ``docs/design/board-panels-data-contract.md`` 第 3 节保持一致，
-``tests/test_board_columns.py`` 逐列比对 §2/§3（列名顺序、label、按表差异标记），
+与 ``docs/design/board/board-contract.md`` §1/§2 保持一致，
+``tests/test_board_columns.py`` 逐列比对 §1/§2（列名顺序、label、按表差异标记），
 任一侧改动都会让测试失败。
 
 单位约定：所有金额列（amount / float_mv / auction_amount）均为**元**（前端按 1e8 显示「亿」）。
@@ -27,7 +27,7 @@ AUCTION_SNAPSHOT = "09:25 竞价快照（auction_limit）"
 STRATEGY_TASK = "策略计算任务（strategy-runtime）→ 策略输出端点"
 DERIVED_FROM_SOURCE = "各来源主键派生（ts_code → 6 位）"
 
-# 按表差异标注（与 docs/design/board-panels-data-contract.md 第 3 节「按表差异」列一致）
+# 按表差异标注（与 docs/design/board/board-contract.md §2「按表差异」列一致）
 SAME_FOR_ALL_TABLES = "6 表相同"
 PER_TABLE_TIME = "按表：time_source=auction 的竞价表取 auction_limit.time；time_source=seal 的其余 4 表取 first_seal_time → first_touch_time"
 PER_TABLE_PCT_CHG = "按表：仅 time_source=auction 的竞价表在盘中值缺失时降级用 auction_pct；盘中表保持 null"

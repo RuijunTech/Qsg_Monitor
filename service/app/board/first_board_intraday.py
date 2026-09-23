@@ -1,0 +1,34 @@
+"""首板盘中03 取数（内部 builder；合并进 ``GET /board/first-board-auction``）。
+
+数据流：shm 行情快照 ──(0.5s 轮询，`quote/signal_ingest.py::_poll_loop`)──▶
+``first_board_intraday_snapshot`` 表 ──▶ ``build_panels`` 只读表。
+
+规则（见 docs/design/board/board-contract.md §6）：**实时视图**——仅 `tick_time >= 09:30` 且
+`price >= 涨停价`（昨日未涨停）时该行存在，炸板即 DELETE；无冻结列。写入逻辑见 `_snapshot_common`。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from ._snapshot_common import build_rows as _build_rows
+from ._snapshot_common import envelope, read_snapshots, write_intraday_snapshot
+
+TABLE = "first_board_intraday_snapshot"
+STRATEGY_ID = "first_board_intraday"
+
+
+def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None = None) -> int:
+    """读 shm 快照并维护盘中表（满足即 UPSERT，不满足即 DELETE），返回处理行数。"""
+    if snapshots is None:
+        snapshots = read_snapshots()
+    if not snapshots:
+        return 0
+    return write_intraday_snapshot(TABLE, trade_date, snapshots, lambda times: times == 0, align_price=True)
+
+
+def build_rows(trade_date: str) -> list[dict[str, Any]]:
+    return _build_rows(TABLE, STRATEGY_ID, trade_date)
+
+
+def build_panels(trade_date: str) -> dict[str, Any]:
+    return envelope(trade_date, {STRATEGY_ID: build_rows(trade_date)})

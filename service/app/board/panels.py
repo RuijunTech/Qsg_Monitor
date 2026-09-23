@@ -1,7 +1,7 @@
 """组装 /board/panels 响应。
 
 看板只做「按契约读取 + 分组 + 装配」：数值列全部来自 columns.py 声明的产出方，
-本模块不做任何打分或推算（见 docs/design/board-panels-data-contract.md）。
+本模块不做任何打分或推算（见 docs/design/board/board-contract.md）。
 """
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""列契约：13 列定义完整，与契约文档 §2/§3、前端 BoardRow 三方一致。"""
+"""列契约：13 列定义完整，与契约文档 §1/§2、前端 BoardRow 三方一致。"""
 
 import re
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 from app.board import columns
 
 FRONTEND_TYPES = Path(__file__).resolve().parents[2] / "frontend" / "lib" / "boardTypes.ts"
-CONTRACT_DOC = Path(__file__).resolve().parents[2] / "docs" / "design" / "board-panels-data-contract.md"
+CONTRACT_DOC = Path(__file__).resolve().parents[2] / "docs" / "design" / "board" / "board-contract.md"
 
 
 def _doc_lines() -> list[str]:
@@ -16,7 +16,7 @@ def _doc_lines() -> list[str]:
 
 
 def _contract_rows() -> list[list[str]]:
-    """解析契约文档 §3 的 13 列表格行（| # | 列 | 字段 | … | 按表差异 |）。"""
+    """解析契约文档 §2 的 13 列表格行（| # | 列 | 字段 | … | 按表差异 |）。"""
     rows: list[list[str]] = []
     for line in _doc_lines():
         if not line.startswith("| "):
@@ -67,11 +67,11 @@ def test_per_table_columns_are_explicitly_marked():
 
 
 def test_contract_doc_lists_same_columns_in_same_order():
-    """契约文档 §3 与 columns.py 必须逐列一致（字段、展示名、顺序）。"""
+    """契约文档 §2 与 columns.py 必须逐列一致（字段、展示名、顺序）。"""
     rows = _contract_rows()
     if not rows:
         return  # 文档未随仓库检出时跳过（列契约仍由上面的断言兜底）
-    assert len(rows) == len(columns.COLUMNS), f"文档 §3 行数 {len(rows)} ≠ 契约列数 {len(columns.COLUMNS)}"
+    assert len(rows) == len(columns.COLUMNS), f"文档 §2 行数 {len(rows)} ≠ 契约列数 {len(columns.COLUMNS)}"
     assert [row[2].strip("`") for row in rows] == list(columns.FIELDS)
     assert [row[1] for row in rows] == [column.label for column in columns.COLUMNS]
 
@@ -87,7 +87,7 @@ def test_contract_doc_section_two_names_match_labels():
 
 
 def test_contract_doc_per_table_markers_match_code():
-    """§3「按表差异」列：按表的列标「按表…」，其余必须标「6 表相同」。"""
+    """§2「按表差异」列：按表的列标「按表…」，其余必须标「6 表相同」。"""
     rows = _contract_rows()
     if not rows:
         return
