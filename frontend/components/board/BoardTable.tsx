@@ -33,10 +33,10 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
     ['price', '最新价'], ['auction_pct', '竞价涨幅'], ['auction_amount', '竞价金额'],
   ];
   return (
-    // 纵向封顶 11 行：行高 ≈ 34.7px（td py-2 + 12px 文本行高）、表头 34px，
-    // 34 + 11 × 34.7 ≈ 416px，再留出边框与横向滚动条高度 → 436px(27.25rem)；
+    // 纵向封顶 8 行：行高 ≈ 34.7px（td py-2 + 12px 文本行高），表头 34px。
+    // 容器高 317px(19.8125rem) ≈ 8 行 + 表头 + 边框/横向滚动条余量；行高/字号变化时同步调整。
     // 超出即出垂直滚动条（表头 sticky 留在顶部）
-    <div className="max-h-[27.25rem] overflow-auto rounded-b-lg border border-slate-200 bg-white">
+    <div className="max-h-[19.8125rem] overflow-auto rounded-b-lg border border-slate-200 bg-white">
       <table className="min-w-[1180px] w-full border-collapse text-[12px]">
         <thead className="sticky top-0 z-10 bg-slate-50 text-left text-slate-600">
           <tr>{headers.map(([key, label]) => <th key={key} className={`whitespace-nowrap border-b border-slate-200 px-2 py-2 font-semibold ${key === 'time' || key === 'code' ? 'sticky z-10 bg-slate-50' : ''} ${key === 'time' ? 'left-0' : key === 'code' ? 'left-[68px]' : ''}`} onClick={() => (key === 'pct_chg' || key === 'score' || key === 'seal_prob') && setSort(key)}>{label}{sort === key ? ' ↓' : ''}</th>)}</tr>
