@@ -102,6 +102,95 @@ def test_update_snapshot_requires_auction_at_limit(monkeypatch, tmp_path):
     assert _read(path, "20260915") == {}
 
 
+def test_update_snapshot_uses_auction_price_before_match(monkeypatch, tmp_path):
+    """09:25 前 shm last_price=0，竞价涨幅须用 bid_p1（虚拟撮合价）算，不能恒 null。"""
+    path = _db(monkeypatch, tmp_path)
+    # 09:20：尚无撮合，price=0、amount=0，仅 bid_p1 有效
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
+    )
+    row = _read(path, "20260915")["600488.SH"]
+    assert row["pct_chg"] is None       # #6 实时：当前价缺失
+    assert row["auction_pct"] == 10.07  # #12 竞价：用竞价价
+    assert row["price"] == 5.9          # #11 最新价：竞价窗口内对齐 bid_p1
+    assert row["auction_amount"] == 0.0
+
+    # 09:25 撮合后：price/amount 就位，实时涨幅补齐，竞价列定格为撮合口径
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=1.2e7, bid_p1=5.9, upper_limit=5.9)},
+    )
+    row = _read(path, "20260915")["600488.SH"]
+    assert row["pct_chg"] == 10.07
+    assert row["auction_pct"] == 10.07
+    assert row["auction_amount"] == 1.2e7
+    assert row["amount"] == 1.2e7
+
+
+def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_path):
+    """竞价窗口内 #6 实时涨幅缺失时，读侧降级用同源的竞价涨幅（契约 §2 #6）。"""
+    path = _db(monkeypatch, tmp_path)
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
+    )
+    row = first_board_auction.build_rows("20260915")[0]
+    assert row["pct_chg"] == 10.07
+    assert row["auction_pct"] == 10.07
+
+
+def test_update_snapshot_drops_transient_flash_at_match(monkeypatch, tmp_path):
+    """09:25 前闪现涨停价、09:25 撮合未涨停的临时行，在撮合后被删除。"""
+    path = _db(monkeypatch, tmp_path)
+    # 09:20：虚拟竞价价触涨停 → 先入实时观察列表
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"000509.SZ": _snap(_ns(9, 20), price=0.0, pre_close=3.76, amount=0.0, bid_p1=4.14, upper_limit=4.14)},
+    )
+    assert "000509.SZ" in _read(path, "20260915")
+
+    # 09:26：撮合价 3.77（+0.27%）< 涨停价 4.14 → 临时行删除
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"000509.SZ": _snap(_ns(9, 26), price=3.77, pre_close=3.76, amount=1.6e6, bid_p1=3.77, upper_limit=4.14)},
+    )
+    assert _read(path, "20260915") == {}
+
+
+def test_update_snapshot_keeps_confirmed_match_at_limit(monkeypatch, tmp_path):
+    """09:20 入池、09:25 撮合价仍 ≥ 涨停价 → 保留，且冻结列用撮合口径。"""
+    path = _db(monkeypatch, tmp_path)
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
+    )
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=1.8e7, bid_p1=5.9, upper_limit=5.9)},
+    )
+    row = _read(path, "20260915")["600488.SH"]
+    assert row["auction_pct"] == 10.07
+    assert row["auction_amount"] == 1.8e7
+    assert row["time"] == "09:25:00"
+
+
+def test_update_snapshot_confirm_uses_match_price_when_bid_below_limit(monkeypatch, tmp_path):
+    """09:25 撮合价=涨停价、但 bid_p1 略低于涨停价（如 000910：8.34 vs 8.33）→ 仍须确认并冻结竞价金额。"""
+    path = _db(monkeypatch, tmp_path)
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"000910.SZ": _snap(_ns(9, 24, 57), price=0.0, pre_close=7.58, amount=0.0, bid_p1=8.34, upper_limit=8.34)},
+    )
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"000910.SZ": _snap(_ns(9, 25), price=8.34, pre_close=7.58, amount=95720682.0, bid_p1=8.33, upper_limit=8.34)},
+    )
+    row = _read(path, "20260915")["000910.SZ"]
+    assert row["auction_pct"] == 10.03
+    assert row["auction_amount"] == 95720682.0
+
+
 def test_update_snapshot_ignores_uninitialized_slot(monkeypatch, tmp_path):
     """槽已登记 symbol 但本 tick 未写入（tick_time_ns=0）时，不得用空值覆盖已入表行。"""
     path = _db(monkeypatch, tmp_path)

@@ -406,14 +406,15 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 | 规则 | 说明 |
 |---|---|
-| 入池判据 | 昨日未涨停（`daily_limit.limit_times == 0`）∧ shm `bid_p1 >= upper_limit`；**只在写入端判定，判定输入不入表** |
-| `tick_time < 09:30` | 全 6 列 UPSERT（含冻结列） |
-| `tick_time >= 09:30` | 只 `UPDATE` 已入表行的实时列；**不新增行、不动冻结列** |
+| 入池判据 | 昨日未涨停（`daily_limit.limit_times == 0`）∧ **09:25 竞价价 ≥ 涨停价**；**只在写入端判定，判定输入不入表** |
+| `09:15–09:25` | **实时观察列表**：虚拟撮合价 `bid_p1 >= upper_limit` 即入池，全 6 列 UPSERT（含冻结列） |
+| `09:25–09:30` | 以**撮合价** `price`（缺失回落 `bid_p1`）判定：仍 ≥ 涨停价 → UPSERT；否则**删除**该临时代（闪现一下涨停价就撤单的票不入终表） |
+| `tick_time >= 09:30` | 只 `UPDATE` 已入表行的实时列；**不新增行、不动冻结列**（确认后即使炸板也不回退） |
 | 缺失语义 | `price <= 0` → `pct_chg/auction_pct` 为 `NULL`（不编造 `-100%`） |
 | 历史 | 只读表 |
 
 **连板竞价05（`consecutive_auction.py`）**：与上表**完全同规则**，仅入池判据改为
-**昨日涨停（`limit_times >= 1`）∧ shm `bid_p1 >= upper_limit`**（列/窗口/冻结/历史全同）。
+**昨日涨停（`limit_times >= 1`）∧ 09:25 竞价价 ≥ 涨停价**（列/窗口/冻结/历史全同）。
 
 **首板盘中03 写入规则（实时视图，`first_board_intraday.py`）**：
 
@@ -482,8 +483,9 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 ### 6.6 已知限制 / 部署前提
 
-- **P2（已接受）**：Rust `snapshot_store.rs::update_tick()` 未写 `OFF_AMOUNT(170)`，shm `amount` 恒 `0.0`，
-  故 #9/#13 恒 `0.0`；跨仓补写后自动生效，无需改本侧。
+- **P2（已修，待跨仓提交）**：Rust `snapshot_store.rs::update_tick()` 已补写 `OFF_AMOUNT(170)`/
+  `OFF_ACC_VOLUME(178)`（本地已构建二进制，未 commit）；本侧读取本就按 170/178，故 #9/#13 在
+  09:25 撮合后即有值（撮合前 `amount` 真值为 0）。
 - **P1（硬前提）**：`service` 与 `quote-ingest` 必须同一用户运行，否则 shm 读不到、新表恒空。
 - 竞价表须在 `<09:30` 窗口内运行、盘中表须在盘中运行，否则当天补不回来。
 
