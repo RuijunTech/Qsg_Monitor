@@ -27,10 +27,13 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
     return [...visible].sort((a, b) => (b[sort] ?? -Infinity) - (a[sort] ?? -Infinity));
   }, [hideHidden, sort, table.rows]);
   const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
+  // 展示顺序：身份（时间/代码/名称）→ 价 → 量 → 策略分 → 文本参考列（概念/原因放最右）。
+  // 与 columns.py / 契约 §2 的「口径编号」顺序（稳定 #1..#13）不同：那份是取数口径清单，本数组只决定渲染顺序。
   const headers: [string, string][] = [
-    ['time', '时间'], ['topics', '概念'], ['content', contentHeader], ['code', '代码'], ['name', '名称'],
-    ['pct_chg', '涨幅'], ['score', '得分'], ['seal_prob', '封板概率'], ['amount', '金额'], ['float_mv', '流值'],
-    ['price', '最新价'], ['auction_pct', '竞价涨幅'], ['auction_amount', '竞价金额'],
+    ['time', '时间'], ['code', '代码'], ['name', '名称'],
+    ['price', '最新价'], ['pct_chg', '涨幅'], ['auction_pct', '竞价涨幅'], ['auction_amount', '竞价金额'],
+    ['amount', '金额'], ['float_mv', '流值'], ['score', '得分'], ['seal_prob', '封板概率'],
+    ['topics', '概念'], ['content', contentHeader],
   ];
   return (
     // 纵向封顶 8 行：行高 ≈ 34.7px（td py-2 + 12px 文本行高），表头 34px。
@@ -46,18 +49,18 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
             const content = contentField === 'news' ? row.news : row.reason;
             return <tr key={row.row_id} onClick={() => onSelect?.(row, contentField)} className={`cursor-pointer border-b border-slate-100 hover:bg-blue-50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}>
               <td className="sticky left-0 z-[1] whitespace-nowrap bg-inherit px-2 py-2 font-mono text-slate-500">{row.time?.slice(0, 8) || '-'}</td>
-              <td className="max-w-[130px] truncate px-2 py-2 text-slate-600" title={row.topics?.join(' / ') || ''}>{row.topics?.join(' / ') || '-'}</td>
-              <td className="max-w-[230px] truncate px-2 py-2 text-slate-600" title={content || ''}>{content || '-'}</td>
               <td className="sticky left-[68px] z-[1] bg-inherit px-2 py-2 font-mono font-semibold text-slate-700">{row.code || '-'}</td>
               <td className="whitespace-nowrap px-2 py-2 text-slate-800">{row.name || '-'}</td>
-              <td className="px-2 py-2 font-mono font-semibold" style={{ color: pctColor(row.pct_chg) }}>{fmt(row.pct_chg, '%')}</td>
-              <td className="px-2 py-2 font-mono">{fmt(row.score)}</td>
-              <td className="px-2 py-2 font-mono">{fmt(row.seal_prob, '%')}</td>
-              <td className="px-2 py-2 font-mono">{amount(row.amount)}</td>
-              <td className="px-2 py-2 font-mono">{amount(row.float_mv)}</td>
               <td className="px-2 py-2 font-mono">{fmt(row.price)}</td>
+              <td className="px-2 py-2 font-mono font-semibold" style={{ color: pctColor(row.pct_chg) }}>{fmt(row.pct_chg, '%')}</td>
               <td className="px-2 py-2 font-mono" style={{ color: pctColor(row.auction_pct) }}>{fmt(row.auction_pct, '%')}</td>
               <td className="px-2 py-2 font-mono">{amount(row.auction_amount)}</td>
+              <td className="px-2 py-2 font-mono">{amount(row.amount)}</td>
+              <td className="px-2 py-2 font-mono">{amount(row.float_mv)}</td>
+              <td className="px-2 py-2 font-mono">{fmt(row.score)}</td>
+              <td className="px-2 py-2 font-mono">{fmt(row.seal_prob, '%')}</td>
+              <td className="max-w-[130px] truncate px-2 py-2 text-slate-600" title={row.topics?.join(' / ') || ''}>{row.topics?.join(' / ') || '-'}</td>
+              <td className="max-w-[230px] truncate px-2 py-2 text-slate-600" title={content || ''}>{content || '-'}</td>
             </tr>;
           })}
         </tbody>
