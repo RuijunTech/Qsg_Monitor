@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { login } from '@/lib/authClient';
+import { login, LoginError, API_BASE } from '@/lib/authClient';
 
 export default function LoginPage() {
   const [username, setUsername] = useState('demo');
@@ -16,9 +16,14 @@ export default function LoginPage() {
     try {
       const token = await login(username, password);
       sessionStorage.setItem('access_token', token);
-      router.push('/monitor');
-    } catch {
-      setError('登录失败：用户名或密码错误');
+      router.push('/board');
+    } catch (cause: unknown) {
+      // 区分凭据错误与网络/CORS 失败（后者含跨域被拦截、后端不可达）
+      if (cause instanceof LoginError && cause.kind === 'network') {
+        setError(`无法连接后端（${API_BASE}）：请检查后端是否可达、是否被跨域策略拦截`);
+      } else {
+        setError('登录失败：用户名或密码错误');
+      }
     }
   }
 

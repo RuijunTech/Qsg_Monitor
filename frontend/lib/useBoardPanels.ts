@@ -1,53 +1,55 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { authFetch } from './authClient';
 import type { BoardPanels } from './boardTypes';
 
-// 后端 first_board_auction_snapshot 由 0.5s 轮询写入、内容持续变化，
-// 前端按此间隔跟随刷新。可用 NEXT_PUBLIC_BOARD_POLL_MS 覆盖。
-const POLL_MS = Number(process.env.NEXT_PUBLIC_BOARD_POLL_MS ?? 2000);
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8000';
 
-export function useBoardPanels(date: string, enabled: boolean) {
+/**
+ * 订阅看板 SSE 推流：GET /board/first-board-auction/stream，事件名 panels。
+ * 后端单生产者每 0.5s 构建一帧（与快照写入节奏对齐），内容不变不发帧；
+ * 新连接立即补发最近一帧。断线由 EventSource 自动重连，期间保留旧数据。
+ */
+export function useBoardPanels(enabled: boolean) {
   const [data, setData] = useState<BoardPanels | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [connected, setConnected] = useState(false);
 
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    setLoading(true);
+    const es = new EventSource(`${API_BASE}/board/first-board-auction/stream`);
 
-    const load = async (first: boolean) => {
-      if (first) {
-        setLoading(true);
-        setError(null);
-      }
-      try {
-        const response = await authFetch(`/board/first-board-auction?date=${encodeURIComponent(date)}`);
-        if (!response.ok) throw new Error(`看板加载失败 (${response.status})`);
-        const next = (await response.json()) as BoardPanels;
-        if (!alive) return;
-        setData(next);
-        setError(null);
-      } catch (cause: unknown) {
-        if (!alive) return;
-        // 轮询失败：保留上一份数据，仅提示（页面顶部错误条）
-        setError(cause instanceof Error ? cause.message : '看板加载失败');
-      } finally {
-        if (alive) {
-          if (first) setLoading(false);
-          timer = setTimeout(() => void load(false), POLL_MS);
-        }
-      }
+    es.onopen = () => {
+      if (!alive) return;
+      setConnected(true);
+      setError(null);
     };
+    es.onerror = () => {
+      // 含首次连接失败与断线；EventSource 内置自动重连，旧数据保留
+      if (!alive) return;
+      setConnected(false);
+      setError('看板连接中断，自动重连中…');
+    };
+    es.addEventListener('panels', (e) => {
+      if (!alive) return;
+      try {
+        setData(JSON.parse((e as MessageEvent).data));
+        setLoading(false);
+        setError(null);
+      } catch {
+        // 忽略非法帧
+      }
+    });
 
-    void load(true);
     return () => {
       alive = false;
-      if (timer) clearTimeout(timer);
+      es.close();
+      setConnected(false);
     };
-  }, [date, enabled]);
+  }, [enabled]);
 
-  return { data, loading, error };
+  return { data, loading, error, connected };
 }

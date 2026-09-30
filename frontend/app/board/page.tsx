@@ -10,11 +10,6 @@ import BoardToolbar from '@/components/board/BoardToolbar';
 import GroupHeaderBar from '@/components/board/GroupHeaderBar';
 import BoardDetailDrawer from '@/components/board/BoardDetailDrawer';
 
-const today = () => {
-  const d = new Date();
-  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-};
-
 const groupKey = (id: string, name: string) => {
   const value = `${id} ${name}`.toLowerCase();
   if (value.includes('首板') || value.includes('first')) return 'first';
@@ -27,35 +22,35 @@ const groupKey = (id: string, name: string) => {
 export default function BoardPage() {
   const router = useRouter();
   const [ready, setReady] = useState(false);
-  const [date, setDate] = useState(today);
-  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true, news: true });
-  const [hideHidden, setHideHidden] = useState(true);
-  const [inlineChart, setInlineChart] = useState(false);
+  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true });
   const [selected, setSelected] = useState<{ row: BoardRow; contentField: ContentField } | null>(null);
-  const { data, loading, error } = useBoardPanels(date, ready);
+  // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
+  const { data, loading, error } = useBoardPanels(ready);
 
   useEffect(() => {
     if (!getToken()) router.replace('/login');
     else setReady(true);
   }, [router]);
-  useEffect(() => { setSelected(null); }, [date]);
+  useEffect(() => { setSelected(null); }, [data?.date]);
 
   const groups = useMemo(() => data?.groups || [], [data]);
   const toggle = (id: string) => setEnabledGroups((old) => ({ ...old, [id]: old[id] === false }));
 
   return <main className="min-h-screen bg-slate-100 text-slate-900">
     <div className="mx-auto max-w-[1800px]">
-      <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-3 pb-0">
-        <h1 className="m-0 text-lg font-semibold">策略分组监控看板</h1>
-      </header>
-      <BoardToolbar date={date} onDateChange={setDate} enabledGroups={enabledGroups} onToggleGroup={toggle} hideHidden={hideHidden} onHideHidden={setHideHidden} inlineChart={inlineChart} onInlineChart={setInlineChart} loading={loading} />
-      {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
-      {!ready ? <div className="p-8 text-center text-slate-400">验证登录状态…</div> : groups.filter((group) => enabledGroups[groupKey(group.id, group.name)] !== false).map((group) => <section key={group.id} className="mx-4 mb-5 bg-white">
+      <div className="mx-4">
+        <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-3 pb-0">
+          <h1 className="m-0 text-lg font-semibold">策略分组监控看板</h1>
+        </header>
+        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} loading={loading} />
+        {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
+      </div>
+      {!ready ? <div className="p-8 text-center text-slate-400">验证登录状态…</div> : groups.filter((group) => { const key = groupKey(group.id, group.name); return key !== 'news' && enabledGroups[key] !== false; }).map((group) => <section key={group.id} className="mx-4 mb-5 bg-white">
         <GroupHeaderBar group={group} />
-        {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="mt-4 shadow-sm"><div className="flex flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-2 text-[12px] text-slate-500"><span className="text-[14px] font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5">{table.count} 只 · 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`}</span></div><BoardTable table={table} contentField={field} hideHidden={hideHidden} onSelect={(row, contentField) => setSelected({ row, contentField })} />{inlineChart && selected && selected.row.row_id && selected.row.row_id === table.rows.find((r) => r.row_id === selected.row.row_id)?.row_id && <BoardDetailDrawer row={selected.row} tradeDate={data?.date || date} contentField={selected.contentField} inline onClose={() => setSelected(null)} />}</div>; })}
+        {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="mt-4 shadow-sm"><div className="flex flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-2 text-[12px] text-slate-500"><span className="text-[14px] font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5">{table.count} 只{/* 封板率未实现（后端恒为 null），先注释：· 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`} */}</span></div><BoardTable table={table} contentField={field} onSelect={(row, contentField) => setSelected({ row, contentField })} /></div>; })}
       </section>)}
       {!loading && ready && groups.length === 0 && <div className="p-8 text-center text-slate-400">暂无看板数据</div>}
-      {selected && !inlineChart && <BoardDetailDrawer row={selected.row} tradeDate={data?.date || date} contentField={selected.contentField} onClose={() => setSelected(null)} />}
+      {selected && <BoardDetailDrawer row={selected.row} tradeDate={data?.date || ''} contentField={selected.contentField} onClose={() => setSelected(null)} />}
     </div>
   </main>;
 }

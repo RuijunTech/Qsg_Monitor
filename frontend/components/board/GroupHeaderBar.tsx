@@ -15,8 +15,5 @@ export default function GroupHeaderBar({ group }: { group: BoardGroup }) {
     <span className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded bg-slate-200/70 px-2 py-0.5">
       {fourPrices.map(([label, value]) => <span key={label}><span className="text-[11px] text-slate-500">{label}:</span><b className="ml-0.5 font-normal" style={{ color: pctColor(value) }}>{fmt(value, '%')}</b></span>)}
     </span>
-    <span className="text-slate-500">情绪 <b className="text-slate-700">{m?.emotion || '-'}</b></span>
-    <span className="text-slate-500">状态 <b className="text-slate-700">{m?.status || '-'}</b></span>
-    <span className="text-slate-500">仓位 <b className="text-slate-700">{m?.position || '-'}</b></span>
   </div>;
 }

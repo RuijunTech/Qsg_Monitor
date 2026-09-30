@@ -8,7 +8,7 @@ const nextConfig = {
   
   // API 代理配置（将 /api 路径代理到后端）
   async rewrites() {
-    const apiBase = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8001';
+    const apiBase = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:7001';
     return [
       {
         source: '/api/:path*',
