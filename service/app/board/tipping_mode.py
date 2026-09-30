@@ -1,4 +1,4 @@
-"""翘板模式04 取数（内部 builder；合并进 ``GET /board/first-board-auction``）。
+"""翘板模式04 取数（内部 builder；合并进看板 SSE 流（``broadcast.build_panels``））。
 
 **定义**：今日曾跌停（`low <= 跌停价`）∧ 已撬开（最新价 > 跌停价）。
 

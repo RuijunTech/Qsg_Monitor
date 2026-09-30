@@ -22,11 +22,10 @@ NEWS_GROUP = ("news", "资讯组", "资讯+补充")
 def build_panels(date: str | None = None) -> dict:
     """读取指定交易日的看板数据并组装响应。
 
-    ``date`` 缺省取**最近有数据的交易日**（``sources.latest_trade_date``）：写入端按
-    交易日落库（实盘取 trade_cal 最近交易日、回放取回放日期），读取端缺省必须落在同一个
-    键上，否则非交易日会取不到「昨日涨停」，连板/首板分组整体退化。
+    ``date`` 缺省取**日历今日**（``sources.panels_trade_date``）：只显示当日数据，
+    当日无数据（盘前/非交易日）时各表为空，不回落到上一交易日；历史日期需显式传 ``?date=``。
     """
-    trade_date = date or sources.latest_trade_date()
+    trade_date = date or sources.panels_trade_date()
     facts = sources.collect(trade_date)
     return build_from_facts(facts, trade_date)
 
@@ -96,14 +95,7 @@ def _row_from(facts: BoardFacts, tables: dict[str, StrategyTable]) -> dict:
     return groups.build_row(facts, groups.STRATEGY_TABLES[0])
 
 
-# 四价 → 取值字段。收（收盘/最新）与行内「涨幅」列同一个价：live 优先 shm 快照、
-# 不可用时回落 stock_status.price（见 sources._build_facts 的盘中来源切换）。
-FOUR_PRICE_FIELDS: tuple[tuple[str, str], ...] = (
-    ("open_pct", "open"),
-    ("high_pct", "high"),
-    ("low_pct", "low"),
-    ("close_pct", "price"),
-)
+# 四价与「收」的取值字段已移至 sources.FOUR_PRICE_FIELDS（组级指标口径统一由 sources.group_metrics 负责）。
 
 
 def _group_ts_codes(tables: dict[str, StrategyTable], table_ids: tuple[str, ...]) -> list[str]:
@@ -118,28 +110,21 @@ def _group_ts_codes(tables: dict[str, StrategyTable], table_ids: tuple[str, ...]
 def _metrics(facts_by_code: dict[str, BoardFacts], ts_codes: list[str]) -> dict:
     """组级指标：四价相对昨收的等权平均百分比（契约 §3.2）。
 
-    四项逐列独立取有效样本（`pre_close > 0` 且该项价格 `> 0`），某项无有效样本即 None，
-    不用其它列兜底。情绪 / 仓位仍无业务口径，恒 None。
+    facts 的 open/high/low/pre_close 已由 ``sources.collect`` 按统一口径填好
+    （当日内存 tick 快照优先 → stock_status 回落），这里只做等权平均，口径实现见
+    ``sources.group_metrics``；情绪 / 仓位仍无业务口径，恒 None。
     """
-    return {
-        key: _mean_pct(facts_by_code, ts_codes, field)
-        for key, field in FOUR_PRICE_FIELDS
-    } | {"emotion": None, "status": "监控中", "position": None}
-
-
-def _mean_pct(facts_by_code: dict[str, BoardFacts], ts_codes: list[str], field: str) -> float | None:
-    """组内标的 (价格 − 昨收) / 昨收 的等权均值（百分比，2 位小数）；无样本 → None。"""
-    values: list[float] = []
-    for ts_code in ts_codes:
-        row = facts_by_code.get(ts_code)
-        if row is None:
-            continue
-        prev_close = row.prev_close
-        price = getattr(row, field)
-        if prev_close is None or prev_close <= 0 or price is None or price <= 0:
-            continue
-        values.append((price - prev_close) / prev_close * 100.0)
-    return round(sum(values) / len(values), 2) if values else None
+    day_prices = {
+        ts_code: {
+            "open": row.open,
+            "high": row.high,
+            "low": row.low,
+            "pre_close": row.prev_close,
+        }
+        for ts_code, row in facts_by_code.items()
+    }
+    close_prices = {ts_code: row.price for ts_code, row in facts_by_code.items()}
+    return sources.group_metrics(ts_codes, day_prices, close_prices)
 
 
 def _market_time(facts: list[BoardFacts]) -> str:

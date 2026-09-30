@@ -2,12 +2,7 @@
 
 import sqlite3
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-
-from app.auth.deps import get_current_user
-from app.board import columns, consecutive_auction, first_board_auction, sources
-from app.board.router import router as board_routes
+from app.board import broadcast, columns, consecutive_auction, first_board_auction, sources
 from app.persistence.schema import init_immutable_db
 
 
@@ -96,10 +91,10 @@ def test_writer_freezes_auction_and_updates_live_only(monkeypatch, tmp_path):
     assert row["pct_chg"] == 15.0
 
 
-def test_endpoint_merges_consecutive_auction(monkeypatch, tmp_path):
+def test_build_panels_merges_consecutive_auction(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     _seed_daily_limit(path, "20260915", {"600001.SH": 2})
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260915")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
 
     first_board_auction.update_snapshot(
         "20260915",
@@ -110,13 +105,7 @@ def test_endpoint_merges_consecutive_auction(monkeypatch, tmp_path):
         {"600001.SH": _snap(_ns(9, 25), price=11.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)},
     )
 
-    app = FastAPI()
-    app.include_router(board_routes)
-    app.dependency_overrides[get_current_user] = lambda: object()
-
-    response = TestClient(app).get("/board/first-board-auction?date=20260915")
-    assert response.status_code == 200
-    payload = response.json()
+    payload = broadcast.build_panels()
     tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}
     assert tables["first_board_auction"]["count"] == 1
     assert tables["consecutive_auction"]["count"] == 1

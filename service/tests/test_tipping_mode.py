@@ -4,12 +4,8 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from app.auth.deps import get_current_user
-from app.board import columns, sources, tipping_mode
-from app.board.router import router as board_routes
+from app.board import broadcast, columns, sources, tipping_mode
 from app.persistence.schema import init_immutable_db
 
 
@@ -90,18 +86,12 @@ def test_tick_deletes_when_falls_back(monkeypatch, tmp_path):
     assert _read(path, "20260915") == {}
 
 
-def test_endpoint_merges_tipping_mode(monkeypatch, tmp_path):
+def test_build_panels_merges_tipping_mode(monkeypatch, tmp_path):
     _db(monkeypatch, tmp_path)
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260915")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
     tipping_mode.update_tick("20260915", _tick("600001", price=9.2, low=9.0, lower_limit=9.0))
 
-    app = FastAPI()
-    app.include_router(board_routes)
-    app.dependency_overrides[get_current_user] = lambda: object()
-
-    response = TestClient(app).get("/board/first-board-auction?date=20260915")
-    assert response.status_code == 200
-    payload = response.json()
+    payload = broadcast.build_panels()
     tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}
     assert tables["tipping_mode"]["count"] == 1
     row = tables["tipping_mode"]["rows"][0]

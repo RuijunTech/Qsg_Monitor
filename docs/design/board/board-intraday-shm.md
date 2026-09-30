@@ -167,7 +167,7 @@
 | `date` | 请求参数（缺省见 A4「默认交易日」） | 本次查询的**交易日**，回显实际使用的值 |
 | `market_time` | 本次全部事实里最大的时间（首封/首触/竞价） | 页面"市场时间"；无数据为空串 |
 | `session` | 由 `market_time` 推导 | 集合竞价 / 盘中 / 午间休市 / 收盘 / 无数据。**不得用墙钟**，否则查历史日期时显示的是今天所处时段 |
-| `groups[].metrics.open_pct` / `high_pct` / `low_pct` / `close_pct` | `board.panels._metrics`（取数源：`stock_status` 的 `open`/`high`/`low`/`price` + `pre_close`） | 组内**可见标的等权平均**的四价相对昨收涨跌幅（%）：开 = mean((open − pre_close)/pre_close)、高 = mean((high − pre_close)/pre_close)、低 = mean((low − pre_close)/pre_close)、收 = mean((price − pre_close)/pre_close)，保留 2 位小数。"收"与行内「涨幅」列同一个价。逐项独立取有效样本（`pre_close > 0` 且该项价格 `> 0`），某项无有效样本返回 `null`（前端 `-`），**不得**用其它列推算 |
+| `groups[].metrics.open_pct` / `high_pct` / `low_pct` / `close_pct` | `sources.load_day_prices`（载体验体切换：当日内存 tick 快照 → `stock_status` 回落）+ 行内「最新价」 | 组内**可见标的等权平均**的四价相对昨收涨跌幅（%）：开 = mean((open − pre_close)/pre_close)、高 = mean((high − pre_close)/pre_close)、低 = mean((low − pre_close)/pre_close)、收 = mean((price − pre_close)/pre_close)，保留 2 位小数。"收"与行内「涨幅」列同一个价。逐项独立取有效样本（`pre_close > 0` 且该项价格 `> 0`），某项无有效样本返回 `null`（前端 `-`），**不得**用其它列推算 |
 | `groups[].metrics.emotion`、`position` | **无口径（恒 null）** | 组级指标暂无业务定义 |
 | `groups[].metrics.status` | 固定 `监控中` | 展示态 |
 | `tables[].seal_rate` | `groups.build_tables` | 封板率 = 已封板标的 / 可见标的；可见标的为 0 时返回 `null`（前端 `-`） |
@@ -215,9 +215,10 @@
 写入点有两处：实盘启动（`main.lifespan`，键取 `trade_cal` 的最近交易日）与
 回放加载上下文（`market/context.load_for_trade_date`，键取回放日期）。
 
-**默认交易日（读取端）**：`/board/panels` 不带 `?date=` 时取 `sources.latest_trade_date()`——
-`immutable.db` 中 `daily_limit` / `auction_limit` / `stock_status` 三表 `MAX(trade_date)` 里
-≤ 今日的最大值，库为空时回退日历今日。这样周末/节假日缺省查询仍落在最近一个有数据的交易日上。
+**默认交易日（读取端）**：`/board/panels` 与看板 SSE 不带 `?date=` 时取 `sources.panels_trade_date()`
+= **日历今日**（Asia/Shanghai）。当日无数据（盘前/非交易日）时各表为空，**不回落到上一交易日**；
+历史日期需显式传 `?date=YYYYMMDD`。
+> 2026-09-30 产品决定，取代旧规则（`daily_limit` / `auction_limit` / `stock_status` 三表 `MAX(trade_date) <= 今日`）。
 
 ## A5. 取数链路
 
@@ -259,7 +260,7 @@
 
 - `service/app/board/columns.py`：13 列契约（唯一事实来源，供测试与本文档对齐）。
 - `service/app/board/sources.py`：逐列权威来源读取 + 按来源整体降级（不推算数值）；
-  `latest_trade_date()` 提供缺省交易日。
+  `panels_trade_date()` 提供缺省交易日（= 日历今日）。
 - `service/app/board/groups.py`：6 张表池规则（策略库替身，常量可配）。
 - `service/app/board/panels.py`：组装响应（含 `session` 按数据时间推导）；移除 `scoring.py` / `selectors.py`。
 
@@ -395,7 +396,7 @@ ABI 槽位余量与既存漂移、`[09:25,09:30)` 窗口在 `--speed N` 回放�
 | 候选池 | 连板/首板依赖「昨日涨停」，共享内存没有，**继续用 `immutable.db.daily_limit`** 等 |
 | 金额 | 按「本地 Rust 缺 amount，需补写」处理 |
 | 首触时间 | **不**加入共享内存；「触板未封板」类票的「时间」列允许为空（前端 `-`） |
-| 组级四价 `open/high/low` | 继续读 `stock_status`（共享内存槽无该字段） |
+| 组级四价 `open/high/low` | 该三列共享内存槽没有 → 当日取 Python 内存 tick 快照 `market_state.tick_cache`（原始 tick 的 open/high/low/pre_close，全市场覆盖），历史/快照缺失时回落 `stock_status` |
 | 来源切换粒度 | **按来源整体切换**：快照段可用时，当日盘中列一律取共享内存，无 tick 即 null，不逐票回落 |
 
 ## C3. 目标与非目标
@@ -538,7 +539,7 @@ def _build_facts(
     - snapshot 非 None（当日且快照段可用）：价/涨幅/金额/涨停价/昨收/封板状态/首封时间
       全部取共享内存；该票无 tick → 相应列为 null，**不回落 stock_status**。
     - snapshot 为 None（历史日期或快照段打不开）：回落 stock_status 事件时点值。
-    - 组级四价 open/high/low 与 zhaban_count 仍取 stock_status（快照槽无该字段）。
+    - 组级四价 open/high/low 取当日内存 tick 快照（`market_state.tick_cache`）；该标的不在内存时回落 stock_status。
     """
     prev = prev_limit.get(ts_code, {})
     seal = status.get(ts_code, {})
@@ -652,6 +653,6 @@ def _build_facts(
 
 - `first_touch_time` 仍未落共享内存，触板未封板票「时间」列为 `-`（本设计接受）。
   若要补，需在 Rust 侧首触边沿 emit 事件（跨仓库 ABI 变更，本设计未纳入）。
-- 组级四价 `open/high/low` 仍读 `stock_status`；若也要走共享内存，需再加 3 个槽位。
+- 组级四价 `open/high/low` 当日取 Python 内存 tick 快照（原始 tick 字段，无需改共享内存槽）；历史日期回落 `stock_status`（否则无样本 → 前端 `-`）。
 - `rows[].hidden` 仍无产出方；实时刷新（轮询/SSE）仍未接，端到端按需拉取。
 - `immutable.db.auction_limit` 退役时机未定（当前仍是竞价列权威源，见 §B）。

@@ -1,4 +1,4 @@
-"""连板盘中06 取数（内部 builder；合并进 ``GET /board/first-board-auction``）。
+"""连板盘中06 取数（内部 builder；合并进看板 SSE 流（``broadcast.build_panels``））。
 
 与「首板盘中03」**完全对称**，唯一差别是入池判据：**昨日涨停（`limit_times >= 1`）**。
 

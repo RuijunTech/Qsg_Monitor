@@ -1,4 +1,4 @@
-"""容量模式02 取数（内部 builder；合并进 ``GET /board/first-board-auction``）。
+"""容量模式02 取数（内部 builder；合并进看板 SSE 流（``broadcast.build_panels``））。
 
 **定义**：流通市值 ≥ 50 亿 **∧** 昨日成交额 ≥ 5 亿 **∧** 今日涨幅 ≥ 7%（**不要求今日有板**）。
 

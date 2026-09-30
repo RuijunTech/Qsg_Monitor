@@ -1,4 +1,4 @@
-"""首板盘中03 取数（内部 builder；合并进 ``GET /board/first-board-auction``）。
+"""首板盘中03 取数（内部 builder；合并进看板 SSE 流（``broadcast.build_panels``））。
 
 数据流：shm 行情快照 ──(0.5s 轮询，`quote/signal_ingest.py::_poll_loop`)──▶
 ``first_board_intraday_snapshot`` 表 ──▶ ``build_panels`` 只读表。

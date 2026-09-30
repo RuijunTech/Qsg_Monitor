@@ -287,9 +287,14 @@ async def lifespan(app: FastAPI):
         await state.signal_ingest.start("live")
     except Exception as exc:  # noqa: BLE001
         logger.error("signal ingest: 启动失败，信号链路降级：%s", exc)
+    # 5. 看板 SSE 广播（单生产者 0.5s 构建 + 多连接共享，供 /board/first-board-auction/stream）
+    from .board.broadcast import broadcaster
+
+    await broadcaster.start()
     yield
     mock_task.cancel()
     await state.signal_ingest.stop()
+    await broadcaster.stop()
     await state.quote_control.shutdown()
     await asyncio.gather(mock_task, return_exceptions=True)
 

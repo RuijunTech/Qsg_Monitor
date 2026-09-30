@@ -326,8 +326,8 @@ def test_non_positive_day_prices_become_none(monkeypatch, tmp_path):
     assert row.low is None
 
 
-def test_latest_trade_date_prefers_latest_persisted(monkeypatch, tmp_path):
-    """缺省交易日 = 三张按日表里 <= 今日的最大 trade_date。"""
+def test_panels_trade_date_is_calendar_today(monkeypatch, tmp_path):
+    """缺省交易日 = 日历今日，不理会库里已落库的其它日期（不回落到上一交易日）。"""
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
     conn.execute(
@@ -335,17 +335,16 @@ def test_latest_trade_date_prefers_latest_persisted(monkeypatch, tmp_path):
         "VALUES ('20200101', '000001.SZ', 'U', 1, 10.0, 'x')"
     )
     conn.execute(
-        "INSERT INTO auction_limit (trade_date, ts_code, bid_p, upper_limit) VALUES (?, '000002.SZ', 11.0, 11.0)",
-        (sources.today(),),
+        "INSERT INTO auction_limit (trade_date, ts_code, bid_p, upper_limit) VALUES ('20200102', '000002.SZ', 11.0, 11.0)"
     )
     conn.commit()
     conn.close()
 
-    assert sources.latest_trade_date() == sources.today()
+    assert sources.panels_trade_date() == sources.today()
 
 
-def test_latest_trade_date_ignores_future_dates(monkeypatch, tmp_path):
-    """未来日期（脏数据/节假日回补）不能当选缺省交易日。"""
+def test_panels_trade_date_ignores_future_dates(monkeypatch, tmp_path):
+    """未来日期（脏数据/节假日回补）不会影响缺省交易日。"""
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
     conn.execute(
@@ -355,9 +354,9 @@ def test_latest_trade_date_ignores_future_dates(monkeypatch, tmp_path):
     conn.commit()
     conn.close()
 
-    assert sources.latest_trade_date() == sources.today()
+    assert sources.panels_trade_date() == sources.today()
 
 
-def test_latest_trade_date_without_db_is_today(monkeypatch, tmp_path):
+def test_panels_trade_date_without_db_is_today(monkeypatch, tmp_path):
     monkeypatch.setenv("IMMUTABLE_DB", str(tmp_path / "missing.db"))
-    assert sources.latest_trade_date() == sources.today()
+    assert sources.panels_trade_date() == sources.today()

@@ -36,25 +36,20 @@ def immutable_db_path() -> str:
     return os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
 
 
-# 缺省交易日取值时查看的按日表（与写入端同一批表）
-TRADE_DATE_TABLES: tuple[str, ...] = ("daily_limit", "auction_limit", "stock_status")
+# ── 缺省交易日 ────────────────────────────────────────────────────────────────
 
 
-def latest_trade_date() -> str:
-    """最近有看板数据的交易日（<= 今日）；无库/无数据时回退日历今日。
+def panels_trade_date() -> str:
+    """看板缺省交易日 = 日历今日（Asia/Shanghai）。
 
-    供 ``/board/panels`` 缺省 ``?date=`` 使用：写入端按交易日落库（实盘取 trade_cal
-    最近交易日、回放取回放日期），读取端缺省必须落在同一个键上，否则非交易日会取不到
-    「昨日涨停」，连板/首板分组整体退化为「一律首板」。
+    只显示当日数据：盘前、非交易日或当日行情链路尚未产出时，各表一律为空，
+    **不回落上一交易日**——回落会把昨日行情当成今日展示（行情日期、读数全是昨天的）。
+    要看历史日期必须显式传 ``?date=YYYYMMDD``。
+
+    2026-09-30 产品决定，取代原 ``latest_trade_date()``（取 ``daily_limit`` /
+    ``auction_limit`` / ``stock_status`` 三表 ``MAX(trade_date) <= 今日``）。
     """
-    today_str = today()
-    dates: list[str] = []
-    for table in TRADE_DATE_TABLES:
-        for row in _select(table, "MAX(trade_date) AS trade_date", "1=1", ()):
-            value = str(row["trade_date"] or "")
-            if value and value <= today_str:
-                dates.append(value)
-    return max(dates) if dates else today_str
+    return today()
 
 
 # ── 结果类型 ──────────────────────────────────────────────────────────────────
@@ -144,6 +139,12 @@ def _first(*values: Any) -> float | None:
 def _int(value: Any, default: int = 0) -> int:
     number = _number(value)
     return int(number) if number is not None else default
+
+
+def _positive(value: Any) -> float | None:
+    """>0 才是合法价（0/负是「尚无成交」或脏值），按缺失处理（契约 §2 规则 4 的唯一例外）。"""
+    number = _number(value)
+    return number if number is not None and number > 0 else None
 
 
 # ── 盘前来源 ──────────────────────────────────────────────────────────────────
@@ -296,6 +297,89 @@ def load_market_snapshot() -> dict[str, dict[str, Any]]:
         reader.close()
 
 
+# ── 组级四价（契约 §3.2） ──────────────────────────────────────────────────────
+
+# 四价字段名 → 价格字段名。收（收盘/最新）与行内「涨幅」列同一个价。
+FOUR_PRICE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("open_pct", "open"),
+    ("high_pct", "high"),
+    ("low_pct", "low"),
+    ("close_pct", "price"),
+)
+
+
+def mean_pct(samples: Iterable[tuple[Any, Any]]) -> float | None:
+    """(价格, 昨收) 样本 → (价格 − 昨收) / 昨收 × 100 的等权均值（2 位小数）。
+
+    逐样本先判有效性（昨收 > 0 且价格 > 0；0/负不是合法价，按缺失丢弃），
+    无有效样本返回 None（前端 ``-``），**不用其它列推算**。
+    """
+    values: list[float] = []
+    for price, prev_close in samples:
+        value = _positive(price)
+        base = _positive(prev_close)
+        if value is None or base is None:
+            continue
+        values.append((value - base) / base * 100.0)
+    return round(sum(values) / len(values), 2) if values else None
+
+
+def load_day_prices(trade_date: str) -> dict[str, dict[str, float | None]]:
+    """当日 开/高/低/昨收（组级四价用）。载体按「同一语义、不同载体」整体切换：
+
+    1. 当日（``trade_date == 今日``）：内存 tick 快照 ``market_state.tick_cache``
+       —— 原始 tick 的 open/high/low/pre_close，每 tick 更新、全市场覆盖；
+    2. ``immutable.db.stock_status``：封板/炸板/回封事件时点值（仅这些标的在表内），
+       历史日期的唯一来源，也是当日内存里没有该标的时的回落来源。
+
+    切换粒度是**按标的整体切换**（有内存记录就整份用内存，缺的字段即 None），
+    与 ``_build_facts`` 的盘中来源切换一致，不逐字段拼两个载体。
+    字段有效性：``<=0`` 视为缺失（0 不是合法价，快照/落库端的 0.0 代表「尚无成交」）。
+    """
+    prices: dict[str, dict[str, float | None]] = {}
+    for row in _select("stock_status", "ts_code, open, high, low, pre_close", "trade_date = ?", (trade_date,)):
+        prices[str(row["ts_code"])] = {
+            "open": _positive(row["open"]),
+            "high": _positive(row["high"]),
+            "low": _positive(row["low"]),
+            "pre_close": _positive(row["pre_close"]),
+        }
+    if trade_date == today():
+        from ..market import state as market_state
+
+        for ts_code, snap in market_state.tick_cache.get_all().items():
+            prices[ts_code] = {
+                "open": _positive(snap.open),
+                "high": _positive(snap.high),
+                "low": _positive(snap.low),
+                "pre_close": _positive(snap.pre_close),
+            }
+    return prices
+
+
+def group_metrics(
+    ts_codes: Iterable[str],
+    day_prices: dict[str, dict[str, float | None]],
+    close_prices: dict[str, float | None],
+) -> dict[str, Any]:
+    """组级指标（契约 §3.2）：组内**可见标的**等权平均的四价相对昨收涨跌幅。
+
+    ``ts_codes`` 传组内可见标的（同一标的只算一次）；``day_prices`` 见 ``load_day_prices``；
+    ``close_prices`` 是「收」用的价（= 行内「涨幅」列同一个价）。
+    四项逐列独立取有效样本，某项无样本即 None；情绪/仓位无口径，恒 None。
+    """
+    samples: dict[str, list[tuple[Any, Any]]] = {field: [] for _, field in FOUR_PRICE_FIELDS}
+    for ts_code in dict.fromkeys(ts_codes):
+        day = day_prices.get(ts_code) or {}
+        prev_close = day.get("pre_close")
+        for _, field in FOUR_PRICE_FIELDS:
+            price = close_prices.get(ts_code) if field == "price" else day.get(field)
+            samples[field].append((price, prev_close))
+    return {
+        key: mean_pct(samples[field]) for key, field in FOUR_PRICE_FIELDS
+    } | {"emotion": None, "status": "监控中", "position": None}
+
+
 # ── 题材 / 事件 ───────────────────────────────────────────────────────────────
 
 
@@ -410,6 +494,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
     names = load_names(trade_date)
     auction = load_auction(trade_date)
     status = load_seal_status(trade_date)
+    day = load_day_prices(trade_date)
     snapshot = load_market_snapshot() if live else {}
     float_mv = load_float_mv()
     scores = load_strategy_scores(trade_date)
@@ -427,7 +512,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
     for ts_code in sorted(watch):
         if not ts_code:
             continue
-        facts.append(_build_facts(ts_code, prev_limit, names, auction, status, snapshot, float_mv, scores, events))
+        facts.append(_build_facts(ts_code, prev_limit, names, auction, status, day, snapshot, float_mv, scores, events))
     return facts
 
 
@@ -437,6 +522,7 @@ def _build_facts(
     names: dict[str, str],
     auction: dict[str, dict[str, Any]],
     status: dict[str, dict[str, Any]],
+    day_prices: dict[str, dict[str, float | None]],
     snapshot: dict[str, dict[str, Any]],
     float_mv: dict[str, float],
     scores: dict[tuple[str, str], dict[str, float | None]],
@@ -476,9 +562,11 @@ def _build_facts(
     pct_chg = intraday("pct_chg") if price is not None else None
 
     def day_price(key: str) -> float | None:
-        """当日开/高/低价：只读 stock_status 口径，<=0 不是合法价，按缺失处理（§3.1）。"""
-        value = _number(seal.get(key))
-        return value if value is not None and value > 0 else None
+        """当日开/高/低价：取 ``load_day_prices``（当日内存 tick 快照优先→ stock_status 回落）。
+
+        非正价格不是合法价，按缺失处理（§3.1）；不在该表/无内存记录的标的三项均为 None。
+        """
+        return _positive((day_prices.get(ts_code) or {}).get(key))
 
     return BoardFacts(
         ts_code=ts_code,
@@ -486,7 +574,7 @@ def _build_facts(
         name=names.get(ts_code) or str(prev.get("name") or "") or ts_code.split(".")[0],
         prev_limit_times=_int(prev.get("limit_times")),
         prev_limit_type=str(prev.get("limit_type") or ""),
-        prev_close=_first(snap.get("pre_close"), seal.get("pre_close"), prev.get("close")),
+        prev_close=_first(snap.get("pre_close"), (day_prices.get(ts_code) or {}).get("pre_close"), seal.get("pre_close"), prev.get("close")),
         float_mv=float_mv.get(ts_code),
         auction_price=_number(auc.get("bid_p")),
         auction_upper_limit=_number(auc.get("upper_limit")),

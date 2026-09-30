@@ -2,12 +2,7 @@
 
 import sqlite3
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-
-from app.auth.deps import get_current_user
-from app.board import columns, first_board_auction, sources
-from app.board.router import router as board_routes
+from app.board import broadcast, columns, first_board_auction, sources
 from app.persistence.schema import init_immutable_db
 
 
@@ -150,10 +145,10 @@ def test_update_snapshot_drops_transient_flash_at_match(monkeypatch, tmp_path):
     )
     assert "000509.SZ" in _read(path, "20260915")
 
-    # 09:26：撮合价 3.77（+0.27%）< 涨停价 4.14 → 临时行删除
+    # 09:25:10：撮合价 3.77（+0.27%）< 涨停价 4.14 → 临时行删除
     first_board_auction.update_snapshot(
         "20260915",
-        {"000509.SZ": _snap(_ns(9, 26), price=3.77, pre_close=3.76, amount=1.6e6, bid_p1=3.77, upper_limit=4.14)},
+        {"000509.SZ": _snap(_ns(9, 25, 10), price=3.77, pre_close=3.76, amount=1.6e6, bid_p1=3.77, upper_limit=4.14)},
     )
     assert _read(path, "20260915") == {}
 
@@ -189,6 +184,28 @@ def test_update_snapshot_confirm_uses_match_price_when_bid_below_limit(monkeypat
     row = _read(path, "20260915")["000910.SZ"]
     assert row["auction_pct"] == 10.03
     assert row["auction_amount"] == 95720682.0
+
+
+def test_update_snapshot_no_new_rows_after_settle(monkeypatch, tmp_path):
+    """09:25:30 撮合结算后名单冻结：即使撮合价达标也不再新增行，只更新已知行的字段。"""
+    path = _db(monkeypatch, tmp_path)
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=1.0e7, bid_p1=5.9, upper_limit=5.9)},
+    )
+    assert set(_read(path, "20260915")) == {"600488.SH"}
+    # 09:26（结算窗口后）：新票 600999 撮合价达标也不得入表；已知行只更新实时列
+    first_board_auction.update_snapshot(
+        "20260915",
+        {
+            "600488.SH": _snap(_ns(9, 26), price=6.0, pre_close=5.36, amount=2.0e7, bid_p1=6.0, upper_limit=5.9),
+            "600999.SH": _snap(_ns(9, 26), price=5.9, pre_close=5.36, amount=1.0e7, bid_p1=5.9, upper_limit=5.9),
+        },
+    )
+    rows = _read(path, "20260915")
+    assert set(rows) == {"600488.SH"}
+    assert rows["600488.SH"]["price"] == 6.0
+    assert rows["600488.SH"]["auction_pct"] == 10.07  # 冻结在 09:25 撮合
 
 
 def test_update_snapshot_ignores_uninitialized_slot(monkeypatch, tmp_path):
@@ -256,10 +273,10 @@ def test_auction_table_uses_own_realtime_auction_columns(monkeypatch, tmp_path):
     assert row["auction_amount"] == 0.0
 
 
-def test_first_board_auction_endpoint_merges_auction_and_intraday(monkeypatch, tmp_path):
-    """端点合并两个 builder：首板竞价01 + 首板盘中03 同时返回，其余表空。"""
+def test_build_panels_merges_auction_and_intraday(monkeypatch, tmp_path):
+    """全量构建合并两个 builder：首板竞价01 + 首板盘中03 同时返回，其余表空。"""
     _db(monkeypatch, tmp_path)
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260915")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
 
     from app.board import first_board_intraday
 
@@ -272,13 +289,7 @@ def test_first_board_auction_endpoint_merges_auction_and_intraday(monkeypatch, t
         {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.5e8, bid_p1=11.0, upper_limit=11.0)},
     )
 
-    app = FastAPI()
-    app.include_router(board_routes)
-    app.dependency_overrides[get_current_user] = lambda: object()
-
-    response = TestClient(app).get("/board/first-board-auction?date=20260915")
-    assert response.status_code == 200
-    payload = response.json()
+    payload = broadcast.build_panels()
     assert payload["date"] == "20260915"
     assert "market_time" not in payload and "session" not in payload
     assert [group["id"] for group in payload["groups"]] == ["first", "consecutive", "capacity", "news"]
@@ -290,14 +301,57 @@ def test_first_board_auction_endpoint_merges_auction_and_intraday(monkeypatch, t
     assert tables["consecutive_auction"]["count"] == 0
 
 
-def test_first_board_auction_default_date_uses_latest_trade_date(monkeypatch, tmp_path):
+def test_build_panels_default_date_uses_panels_trade_date(monkeypatch, tmp_path):
     _db(monkeypatch, tmp_path)
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260911")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260911")
 
-    app = FastAPI()
-    app.include_router(board_routes)
-    app.dependency_overrides[get_current_user] = lambda: object()
+    assert broadcast.build_panels()["date"] == "20260911"
 
-    response = TestClient(app).get("/board/first-board-auction")
-    assert response.status_code == 200
-    assert response.json()["date"] == "20260911"
+
+def test_envelope_group_metrics_use_day_prices_and_row_price(monkeypatch, tmp_path):
+    """组级四价（契约 §3.2）：开/高/低取当日开高低价，收取行内「最新价」列，等权平均。
+
+    与 `/board/panels` 同一口径，`first_board_auction` 与 `first_board_intraday`
+    属同一组 → 标的去重后一起平均。
+    """
+    path = _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO stock_status (trade_date, ts_code, price, pre_close, open, high, low) VALUES (?,?,?,?,?,?,?)",
+        [
+            ("20260915", "600488.SH", 5.9, 5.36, 5.50, 5.90, 5.40),
+            ("20260915", "600001.SH", 11.0, 10.0, 10.5, 11.0, 10.2),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    from app.board import first_board_intraday
+
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
+    )
+    first_board_intraday.update_snapshot(
+        "20260915",
+        {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.5e8, bid_p1=11.0, upper_limit=11.0)},
+    )
+
+    first_group = broadcast.build_panels()["groups"][0]
+    metrics = first_group["metrics"]
+    # 开：(5.50/5.36-1)*100=2.612 → 2.61 ；(10.5/10-1)*100=5.0 → 均值 3.81
+    assert metrics["open_pct"] == 3.81
+    # 高：(5.90/5.36-1)*100=10.07 ；10.0 → 均值 10.04
+    assert metrics["high_pct"] == 10.04
+    # 低：(5.40/5.36-1)*100=0.75 ；(10.2/10-1)*100=2.0 → 均值 1.37
+    assert metrics["low_pct"] == 1.37
+    # 收：行内 price 5.9/5.36 与 11.0/10.0 → 均值 10.04
+    assert metrics["close_pct"] == 10.04
+    assert metrics["emotion"] is None and metrics["position"] is None
+    assert metrics["status"] == "监控中"
+
+    # 其余组无标的 → 四项皆 null（不是 0）
+    for group in broadcast.build_panels()["groups"][1:]:
+        assert group["metrics"]["open_pct"] is None
+        assert group["metrics"]["close_pct"] is None

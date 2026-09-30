@@ -2,12 +2,7 @@
 
 import sqlite3
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-
-from app.auth.deps import get_current_user
-from app.board import columns, consecutive_intraday, sources
-from app.board.router import router as board_routes
+from app.board import broadcast, columns, consecutive_intraday, sources
 from app.persistence.schema import init_immutable_db
 
 
@@ -97,23 +92,17 @@ def test_writer_ignores_pre_auction_and_deletes_when_below_limit(monkeypatch, tm
     assert _read(path, "20260915") == {}
 
 
-def test_endpoint_merges_consecutive_intraday(monkeypatch, tmp_path):
+def test_build_panels_merges_consecutive_intraday(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     _seed_daily_limit(path, "20260915", {"600001.SH": 2})
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260915")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
 
     consecutive_intraday.update_snapshot(
         "20260915",
         {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0)},
     )
 
-    app = FastAPI()
-    app.include_router(board_routes)
-    app.dependency_overrides[get_current_user] = lambda: object()
-
-    response = TestClient(app).get("/board/first-board-auction?date=20260915")
-    assert response.status_code == 200
-    payload = response.json()
+    payload = broadcast.build_panels()
     tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}
     assert tables["consecutive_intraday"]["count"] == 1
 

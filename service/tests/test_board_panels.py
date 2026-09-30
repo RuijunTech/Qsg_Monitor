@@ -176,15 +176,15 @@ def test_panels_endpoint_serializes_full_response(monkeypatch):
 # ── 响应信封：缺省交易日 + 时段（契约 §3.2 / §4） ──────────────────────────────
 
 
-def test_default_date_uses_latest_available_trade_date(monkeypatch):
-    """缺省 ?date= 落在最近有数据的交易日，避免非交易日取不到昨日涨停。"""
+def test_default_date_uses_panels_trade_date(monkeypatch):
+    """缺省 ?date= 落在日历今日；当日无数据时看板为空，不回落到上一交易日。"""
     seen: dict[str, str] = {}
 
     def _collect(date: str):
         seen["date"] = date
         return [_facts()]
 
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260911")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260911")
     monkeypatch.setattr(sources, "collect", _collect)
 
     result = panels.build_panels()
@@ -193,7 +193,7 @@ def test_default_date_uses_latest_available_trade_date(monkeypatch):
 
 
 def test_explicit_date_wins_over_default(monkeypatch):
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260911")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260911")
     monkeypatch.setattr(sources, "collect", lambda date: [_facts()])
     assert panels.build_panels("20260915")["date"] == "20260915"
 

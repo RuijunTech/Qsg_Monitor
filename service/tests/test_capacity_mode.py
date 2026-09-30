@@ -2,12 +2,7 @@
 
 import sqlite3
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-
-from app.auth.deps import get_current_user
-from app.board import capacity_mode, columns, sources
-from app.board.router import router as board_routes
+from app.board import broadcast, capacity_mode, columns, sources
 from app.persistence.schema import init_immutable_db
 
 
@@ -86,19 +81,13 @@ def test_writer_ignores_pre_auction_slot(monkeypatch, tmp_path):
     assert _read(path, "20260915") == {}
 
 
-def test_endpoint_merges_capacity_mode(monkeypatch, tmp_path):
+def test_build_panels_merges_capacity_mode(monkeypatch, tmp_path):
     _db(monkeypatch, tmp_path)
     _mock_hist(monkeypatch, {"600001.SH": 6e9}, {"600001.SH": 6e8})
-    monkeypatch.setattr(sources, "latest_trade_date", lambda: "20260915")
+    monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
     capacity_mode.update_snapshot("20260915", {"600001.SH": _snap(_ns(10, 0), price=10.7)})
 
-    app = FastAPI()
-    app.include_router(board_routes)
-    app.dependency_overrides[get_current_user] = lambda: object()
-
-    response = TestClient(app).get("/board/first-board-auction?date=20260915")
-    assert response.status_code == 200
-    payload = response.json()
+    payload = broadcast.build_panels()
     tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}
     assert tables["capacity_mode"]["count"] == 1
     row = tables["capacity_mode"]["rows"][0]

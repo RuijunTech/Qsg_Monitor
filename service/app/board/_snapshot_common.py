@@ -24,6 +24,9 @@ SNAPSHOT_SEGMENT = os.getenv("MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregatio
 AUCTION_END_NS = (9 * 3600 + 30 * 60) * 1_000_000_000
 # 09:25:00 集合竞价撮合时点：此后以撮合价（`price`）作为入池竞价价
 AUCTION_MATCH_NS = (9 * 3600 + 25 * 60) * 1_000_000_000
+# 09:25:30 撮合结算窗口结束：`[09:25:00, 09:25:30)` 内按撮合价做名单最终确认（可增删），
+# 之后名单冻结，只改字段。30s 覆盖撮合数据零星晚到的 tick（实测最晚 09:25:29）。
+AUCTION_SETTLE_END_NS = (9 * 3600 + 25 * 60 + 30) * 1_000_000_000
 # 竞价窗口（与 `/market` 的 is_auction 口径一致）：09:15–09:30 开盘竞价、14:57–15:00 收盘竞价
 AUCTION_RANGES_SEC = (
     (9 * 3600 + 15 * 60, 9 * 3600 + 30 * 60),
@@ -55,14 +58,17 @@ def write_auction_snapshot(
     eligible: Any,
     align_price: bool = False,
 ) -> int:
-    """竞价类快照表写入：`<09:30` 判入池并全列 UPSERT；`>=09:30` 只更已入表行的实时列。
+    """竞价类快照表写入，按阶段推进：**09:25 撮合结算后名单冻结，之后只改字段不改行数**。
 
     ``eligible(limit_times) -> bool`` 是各表自己的"昨日"池判据（首板 `== 0` / 连板 `>= 1`）。
-    竞价窗口分两段（契约 §3：池 = **09:25 竞价价 ≥ 涨停价**）：
+    契约 §3：池 = **09:25 竞价价 ≥ 涨停价**。
 
-    - `09:15–09:25`：**实时观察列表**——虚拟撮合价 `bid_p1` 触涨停即入池；
-    - `09:25–09:30`：以**撮合价** `price`（缺失回落 `bid_p1`）判定；未涨停的临时行删除，
-      避免"闪现一下涨停价就撤单"的票污染全表。
+    - `09:15–09:25`（集合竞价观察）：**行数可变**——虚拟撮合价 `bid_p1` 触涨停即 UPSERT 入池；
+    - `09:25–09:25:30`（撮合结算）：按撮合价 `price` 做名单**最终确认**——成交在涨停价的
+      UPSERT（含冻结列 `auction_pct/auction_amount`），未成交在涨停价的临时行删除
+      （避免"闪现一下涨停价就撤单"的票污染全表，如 000509）；
+    - `>=09:25:30`（名单冻结）：**行数固定**——只更新已入表行的实时列 `time/pct_chg/amount/price`，
+      冻结列 `auction_pct/auction_amount` 不动。
 
     ``align_price=True`` 时，``#11 最新价`` 按竞价价对齐（仅首板组两张表）；``#12 竞价涨幅``
     无论是否对齐都取竞价价：竞价窗口内 shm `last_price` 恒 0（没有连续成交），
@@ -90,26 +96,16 @@ def write_auction_snapshot(
             # #12 竞价涨幅用竞价价算（竞价窗口内 shm last_price=0，不能用它）。
             auction_price = raw_price if (tick_ns >= AUCTION_MATCH_NS and (raw_price or 0) > 0) else aligned
             auction_value = pct_chg(auction_price, pre_close)
-            if tick_ns < AUCTION_END_NS:
+            # ── 阶段 1：09:15–09:25 集合竞价观察——行数可变，虚拟撮合价触涨停即入池 ──
+            if tick_ns < AUCTION_MATCH_NS:
                 if not eligible(int_(prev_limit.get(ts_code, {}).get("limit_times"))):
                     continue
                 bid_p = number(snap.get("bid_p1"))
                 upper_limit = number(snap.get("upper_limit"))
                 if not (upper_limit and upper_limit > 0):
                     continue
-                if tick_ns >= AUCTION_MATCH_NS:
-                    # 09:25 撮合后：池 = 撮合价 ≥ 涨停价（契约 §3）。竞价窗口内闪现涨停价、
-                    # 09:25 未成交在涨停价的临时行在此删除，避免全表噪声（如 000509）。
-                    if not (auction_price and auction_price >= upper_limit):
-                        if ts_code in existing:
-                            conn.execute(
-                                f"DELETE FROM {table} WHERE trade_date=? AND ts_code=?", (trade_date, ts_code)
-                            )
-                            existing.discard(ts_code)
-                            written += 1
-                        continue
-                elif not (bid_p and bid_p > 0 and bid_p >= upper_limit):
-                    continue  # 09:15–09:25：实时观察列表，虚拟竞价价触涨停即入池
+                if not (bid_p and bid_p > 0 and bid_p >= upper_limit):
+                    continue
                 conn.execute(
                     f"INSERT INTO {table} "
                     "(trade_date, ts_code, time, pct_chg, amount, price, auction_pct, auction_amount) "
@@ -121,7 +117,40 @@ def write_auction_snapshot(
                 )
                 existing.add(ts_code)
                 written += 1
-            elif ts_code in existing:
+                continue
+
+            # ── 阶段 2：09:25–09:25:30 撮合结算——按撮合价做名单最终确认（可增删） ──
+            # 成交在涨停价 → UPSERT（含冻结列）；未成交在涨停价的临时代删除
+            # （避免"闪现一下涨停价就撤单"的票污染全表，如 000509）。
+            if tick_ns < AUCTION_SETTLE_END_NS:
+                if not eligible(int_(prev_limit.get(ts_code, {}).get("limit_times"))):
+                    continue
+                upper_limit = number(snap.get("upper_limit"))
+                if not (upper_limit and upper_limit > 0):
+                    continue
+                if not (auction_price and auction_price >= upper_limit):
+                    if ts_code in existing:
+                        conn.execute(
+                            f"DELETE FROM {table} WHERE trade_date=? AND ts_code=?", (trade_date, ts_code)
+                        )
+                        existing.discard(ts_code)
+                        written += 1
+                    continue
+                conn.execute(
+                    f"INSERT INTO {table} "
+                    "(trade_date, ts_code, time, pct_chg, amount, price, auction_pct, auction_amount) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
+                    "time=excluded.time, pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price, "
+                    "auction_pct=excluded.auction_pct, auction_amount=excluded.auction_amount",
+                    (trade_date, ts_code, time_text, value, amount, price, auction_value, amount),
+                )
+                existing.add(ts_code)
+                written += 1
+                continue
+
+            # ── 阶段 3：>=09:25:30 名单冻结——只更新已入表行的实时列，冻结列不动 ──
+            if ts_code in existing:
                 conn.execute(
                     f"UPDATE {table} SET time=?, pct_chg=?, amount=?, price=? "
                     "WHERE trade_date=? AND ts_code=?",
@@ -260,7 +289,7 @@ def build_rows(
 
     ``#12 竞价涨幅`` / ``#13 竞价金额`` 的来源**按表区分**（不是兑底）：
     - 竞价类表（``own_auction=True``，首板竞价01 / 连板竞价05）：用**表自己**的
-      ``auction_pct/auction_amount``——写入端在 ``<09:30`` 从实时行情（shm）冻结；
+      ``auction_pct/auction_amount``——写入端在 ``<09:25:30`` 从实时行情（shm）冻结；
     - 其余表（盘中×2 / 翘板 / 容量）：取全市场 09:25 竞价快照 ``auction_limit``。
     """
     rows = sources._select(table, READ_COLUMNS, "trade_date = ?", (trade_date,))
@@ -313,19 +342,6 @@ def build_rows(
     return result
 
 
-def empty_metrics() -> dict[str, Any]:
-    """组级指标本期不计算：四价/情绪/仓位恒 null，仅 status 固定展示态。"""
-    return {
-        "open_pct": None,
-        "high_pct": None,
-        "low_pct": None,
-        "close_pct": None,
-        "emotion": None,
-        "status": "监控中",
-        "position": None,
-    }
-
-
 def strategy_table(table_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     spec = next((item for item in groups.STRATEGY_TABLES if item.id == table_id), None)
     return {
@@ -336,6 +352,36 @@ def strategy_table(table_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
         "count": len(rows),
         "rows": rows,
     }
+
+
+def group_metrics(
+    rows_by_table: dict[str, list[dict[str, Any]]],
+    table_ids: tuple[str, ...],
+    day_prices: dict[str, dict[str, float | None]],
+) -> dict[str, Any]:
+    """组级四价（契约 §3.2）：组内**可见标的**去重后等权平均，口径实现见 ``sources.group_metrics``。
+
+    与 `/board/panels` 同一套口径：开/高/低 取 ``sources.load_day_prices``（当日内存 tick 快照
+    优先 → ``stock_status`` 回落），收取行内「最新价」列（即行内「涨幅」列同一个价）。
+    """
+    visible = [
+        row
+        for table_id in table_ids
+        for row in rows_by_table.get(table_id, [])
+        if not row.get("hidden") and row.get("row_id")
+    ]
+    ts_codes = [str(row["row_id"]) for row in visible]
+    close_prices = {str(row["row_id"]): number(row.get("price")) for row in visible}
+    return sources.group_metrics(ts_codes, day_prices, close_prices)
+
+
+def metrics_from_tables(
+    tables: list[dict[str, Any]],
+    day_prices: dict[str, dict[str, float | None]],
+) -> dict[str, Any]:
+    """按**已组装好的组内表**（合并后的 tables）算组级四价，供 merge 阶段重算使用。"""
+    rows_by_table = {str(table["id"]): list(table.get("rows") or []) for table in tables}
+    return group_metrics(rows_by_table, tuple(rows_by_table), day_prices)
 
 
 def news_group() -> dict[str, Any]:
@@ -353,22 +399,24 @@ def news_group() -> dict[str, Any]:
                 "rows": [],
             }
         ],
-        "metrics": empty_metrics(),
+        "metrics": sources.group_metrics([], {}, {}),
         "note": "",
     }
 
 
 def envelope(date: str, rows_by_table: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     """组装 `{date, groups}`：6 张策略表结构齐全，rows 由 rows_by_table 提供，其余为空。"""
+    day_prices = sources.load_day_prices(date)
     result_groups: list[dict[str, Any]] = []
     for group_id, group_name, subtitle, table_ids in panels.GROUP_LAYOUT:
+        tables = [strategy_table(table_id, rows_by_table.get(table_id, [])) for table_id in table_ids]
         result_groups.append(
             {
                 "id": group_id,
                 "name": group_name,
                 "subtitle": subtitle,
-                "tables": [strategy_table(table_id, rows_by_table.get(table_id, [])) for table_id in table_ids],
-                "metrics": empty_metrics(),
+                "tables": tables,
+                "metrics": metrics_from_tables(tables, day_prices),
             }
         )
     result_groups.append(news_group())

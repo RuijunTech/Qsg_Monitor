@@ -112,7 +112,7 @@ DDL = [
         updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code, strategy_id)
     )""",
-    # 首板竞价快照（shm 行情 → 表 → GET /board/first-board-auction）
+    # 首板竞价快照（shm 行情 → 表 → 看板 SSE 流）
     # 列 = 前端展示的 tick 派生字段：time/pct_chg/amount/price 为实时列（每条 tick 覆盖），
     # auction_pct/auction_amount 为 <09:30 冻结列（之后不再更新）。见 docs/design/board/board-contract.md。
     """CREATE TABLE IF NOT EXISTS first_board_auction_snapshot (
@@ -126,7 +126,7 @@ DDL = [
         auction_amount REAL,
         PRIMARY KEY(trade_date, ts_code)
     )""",
-    # 首板盘中快照（shm 行情 → 表 → 合并进 GET /board/first-board-auction）。
+    # 首板盘中快照（shm 行情 → 表 → 合并进看板 SSE 流）。
     # 实时视图：仅当 tick_time >= 09:30 且 price >= 涨停价时该行存在，炸板即删。
     # auction_pct/auction_amount 为预留列，当前不填（恒 null）。
     """CREATE TABLE IF NOT EXISTS first_board_intraday_snapshot (

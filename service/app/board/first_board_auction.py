@@ -4,7 +4,7 @@
 ``first_board_auction_snapshot`` 表 ──▶ ``build_panels`` 只读表。
 
 规则（见 docs/design/board/board-contract.md §6）：池 = 昨日未涨停（`limit_times == 0`）∧ 竞价价 ≥ 涨停价；
-`<09:30` 全列 UPSERT（含冻结列）、`>=09:30` 只更已入表行的实时列。写入逻辑见 `_snapshot_common`。
+`09:25–09:25:30` 撮合结算（含冻结列）、`>=09:25:30` 名单冻结、只更已入表行的实时列。写入逻辑见 `_snapshot_common`。
 """
 from __future__ import annotations
 
