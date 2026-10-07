@@ -250,11 +250,11 @@ def run(
             if frames:
                 update_latest(latest, frames)
                 stats = process_cycle(latest, trade_date, required_cols, predict_fn, db_path, strategy_id)
-                if stats["rows"]:
-                    logger.info(
-                        "因子帧=%d latest=%d 可打分=%d 不完整=%d 写入=%d",
-                        len(frames), len(latest), stats["rows"], stats["incomplete"], stats["written"],
-                    )
+                # 即使可打分=0 也打日志（能看到「不完整」计数，避免误以为 worker 没工作）
+                logger.info(
+                    "因子帧=%d latest=%d 可打分=%d 不完整=%d 写入=%d",
+                    len(frames), len(latest), stats["rows"], stats["incomplete"], stats["written"],
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("一轮失败：%s", exc)
         if once:
