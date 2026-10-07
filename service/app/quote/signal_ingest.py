@@ -1,26 +1,33 @@
-"""SignalIngestManager：管理 quote-ingest（Rust）子进程 + 共享内存信号轮询。
+"""SignalIngestManager：管理两条 Rust 子进程链路 + 共享内存轮询。
 
-整合改造后，Python 侧不再逐条消费 tick，而是：
-1. 启动 quote-ingest 子进程（Rust 从 MDBX 读 tick → .so 信号 → 写共享内存）
-2. 定期从共享内存读信号（shm_reader），更新 market 快照（signal_update）
+**链路一（既有）**：`quote-ingest`（qsg-aggregation）——MDBX tick → kline/seal 信号
+→ `/dev/shm/qsg_aggregation`；本管理器轮询读回更新内存快照并落 SQLite。
 
-支持 live（实时轮询）与 replay（回放后退出）两种模式。
+**链路二（本方案）**：`qsg-signal-live`（hlib）——它自己 spawn `market-ingest`
+（qsg-aggregation，MDBX tick+order → 定长协议流）→ 归并/timer → 驱动 8 个因子
+`.so` → 每 `QSG_FACTOR_FLUSH_MS` 写 `/dev/shm/qsg_factors`；本管理器轮询读回进
+`factor_store`（`(name, symbol)` 最新值表）。
+
+两条链路**彼此独立降级**：任一二进制缺失/启动失败只置该链路的 degraded，不影响另一条。
+支持 live（实时跟随）与 replay（回放后退出）两种模式。
 """
 
 import asyncio
 import logging
 import os
 import signal
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from ..market.factor_store import update_factors
 from ..market.signal_update import apply_signals
 from ..persistence.persist_signals import persist_signals
 from ..persistence.shm_reader import ShmSignalReader
 
 logger = logging.getLogger(__name__)
 
-# 配置（环境变量覆盖）
+# ── 链路一：quote-ingest（既有）─────────────────────────────────────────────
 QUOTE_INGEST_BIN = os.getenv(
     "QUOTE_INGEST_BIN",
     "/home/huajun/ai_projects/qsg-aggregation/target/release/quote-ingest",
@@ -39,21 +46,92 @@ QUOTE_INGEST_CURSOR_DIR = os.getenv(
 # 信号轮询间隔（秒）
 POLL_INTERVAL = float(os.getenv("QUOTE_INGEST_POLL", "0.5"))
 
+# ── 链路二：qsg-signal-live + market-ingest（本方案）────────────────────────
+QSG_SIGNAL_LIVE_BIN = os.getenv(
+    "QSG_SIGNAL_LIVE_BIN",
+    "/home/huajun/ai_projects/hlib_rs/target/release/qsg-signal-live",
+)
+QSG_MARKET_INGEST_BIN = os.getenv(
+    "QSG_MARKET_INGEST_BIN",
+    "/home/huajun/ai_projects/qsg-aggregation/target/release/market-ingest",
+)
+# 8 个因子信号 .so（逗号分隔；默认按 hlib 构建目录拼）
+_FACTOR_SIGNAL_NAMES = (
+    "limit_up_time",
+    "limit_up_amount",
+    "limit_up_cancel",
+    "limit_up_strength",
+    "limit_up_jump",
+    "limit_up_momentum",
+    "auction_metrics_0920",
+    "tw_active_order_flow_decay10m",
+)
+QSG_SIGNAL_LIVE_SIGNALS = os.getenv(
+    "QSG_SIGNAL_LIVE_SIGNALS",
+    ",".join(
+        f"/home/huajun/ai_projects/hlib_rs/target/release/lib{n}_signal.so"
+        for n in _FACTOR_SIGNAL_NAMES
+    ),
+)
+QSG_FACTOR_SEGMENT = os.getenv("QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
+QSG_FACTOR_FLUSH_MS = int(os.getenv("QSG_FACTOR_FLUSH_MS", "2000"))
+# 宿主 RLIMIT_AS 软限（防宿主 OOM 波及同机 quote_server）。注意 market-ingest 会
+# mmap MDBX 整库（虚拟地址空间可达数十 GB），因此只压软限、不压硬限——
+# qsg-signal-live 在 spawn 子进程前会临时把软限抬到硬限，spawn 后收回。
+QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES = int(
+    os.getenv("QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES", str(4 * 1024**3))
+)
+# 调试/联调灰度：只跑指定 6 位代码（逗号分隔；透传宿主 → market-ingest）
+QSG_SIGNAL_LIVE_SYMBOLS = os.getenv("QSG_SIGNAL_LIVE_SYMBOLS", "").strip()
+
+# 宿主崩溃自动重启：退避序列（秒）/ 计数窗口 / 窗口内最大次数
+_FACTOR_RESTART_BACKOFF = (10.0, 30.0, 120.0)
+_FACTOR_RESTART_WINDOW = 3600.0
+_FACTOR_RESTART_MAX = 5
+
+
+def _make_as_limit_preexec(limit_bytes: int):
+    """返回只压低 RLIMIT_AS **软限**的 preexec（硬限保持不变）。
+
+    硬限不降 → qsg-signal-live 才能临时抬软限去 spawn market-ingest（后者要 mmap
+    MDBX 整库）；而宿主自身的堆仍被软限约束，分配失败即崩溃 → 由本管理器的
+    自动重启兜住（重启 = 全天重放自愈）。
+    """
+
+    def _apply() -> None:  # pragma: no cover - 子进程 fork 后执行
+        try:
+            import resource  # noqa: PLC0415
+
+            _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, hard))
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _apply
+
 
 class SignalIngestManager:
-    """管理 quote-ingest 子进程与共享内存信号轮询。"""
+    """管理 quote-ingest / qsg-signal-live 两条子进程链路与共享内存轮询。"""
 
     def __init__(self) -> None:
         self._proc: asyncio.subprocess.Process | None = None
+        self._factor_proc: asyncio.subprocess.Process | None = None
         self._poll_task: asyncio.Task | None = None
         self._reader = ShmSignalReader(QUOTE_INGEST_SEGMENT)
+        self._factor_reader = ShmSignalReader(QSG_FACTOR_SEGMENT)
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
+        self._factor_signals = [s.strip() for s in QSG_SIGNAL_LIVE_SIGNALS.split(",") if s.strip()]
         self._mode = "live"  # 当前模式（供前端查询）
         self._date = ""      # 当前交易日（落 SQLite 用）
-        self._speed = 0.0    # 回放倍速（0=极速）
+        self._speed = 0.0    # 回放倍速（0=极速；仅链路一支持）
         self._paused = False  # 暂停状态（SIGSTOP/SIGCONT）
-        self._degraded = ""   # 非空 = 信号链路降级原因（如二进制缺失）
+        self._degraded = ""   # 非空 = 链路一降级原因（如二进制缺失）
+        self._factor_degraded = ""  # 非空 = 链路二降级原因
+        self._active = False  # 是否已启动（轮询循环存活条件）
+        self._factor_restarts: list[float] = []  # 宿主重启时间戳（monotonic）
+        self._factor_next_retry = 0.0
 
+    # ── 对外状态 ────────────────────────────────────────────────
     @property
     def mode(self) -> str:
         return self._mode
@@ -64,7 +142,13 @@ class SignalIngestManager:
 
     @property
     def running(self) -> bool:
+        """链路一（quote-ingest）是否在跑。"""
         return self._proc is not None and self._proc.returncode is None
+
+    @property
+    def factor_running(self) -> bool:
+        """链路二（qsg-signal-live）是否在跑。"""
+        return self._factor_proc is not None and self._factor_proc.returncode is None
 
     @property
     def paused(self) -> bool:
@@ -76,18 +160,36 @@ class SignalIngestManager:
 
     @property
     def degraded(self) -> str:
-        """信号链路降级原因；空串表示未降级。"""
+        """链路一降级原因；空串表示未降级。"""
         return self._degraded
 
+    @property
+    def factor_degraded(self) -> str:
+        """链路二降级原因；空串表示未降级。"""
+        return self._factor_degraded
+
+    # ── 就绪检查 ────────────────────────────────────────────────
     @staticmethod
     def _binary_ready() -> bool:
         """quote-ingest 二进制是否可用（本机可能没有 Rust 工具链）。"""
         return os.path.isfile(QUOTE_INGEST_BIN) and os.access(QUOTE_INGEST_BIN, os.X_OK)
 
     @staticmethod
+    def _factor_binary_ready() -> bool:
+        """链路二所需二进制/信号是否齐备。"""
+        return (
+            os.path.isfile(QSG_SIGNAL_LIVE_BIN)
+            and os.access(QSG_SIGNAL_LIVE_BIN, os.X_OK)
+            and os.path.isfile(QSG_MARKET_INGEST_BIN)
+            and os.access(QSG_MARKET_INGEST_BIN, os.X_OK)
+            and bool(QSG_SIGNAL_LIVE_SIGNALS.strip())
+        )
+
+    @staticmethod
     def _today() -> str:
         return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
 
+    # ── 命令构造 ────────────────────────────────────────────────
     def _build_cmd(self, mode: str, date: str, speed: float = 0.0) -> list[str]:
         """构建 quote-ingest 启动命令。"""
         db_dir = os.path.join(MDBX_ROOT, date or self._today())
@@ -101,6 +203,25 @@ class SignalIngestManager:
                 cmd += ["--speed", str(speed)]
         return cmd
 
+    def _build_factor_cmd(self, mode: str) -> list[str]:
+        """构建 qsg-signal-live 启动命令（它自己 spawn market-ingest）。"""
+        cmd = [
+            QSG_SIGNAL_LIVE_BIN,
+            "--db-root", MDBX_ROOT,
+            "--date", self._date,
+            "--market-ingest", QSG_MARKET_INGEST_BIN,
+            "--segment", QSG_FACTOR_SEGMENT,
+            "--flush-interval-ms", str(QSG_FACTOR_FLUSH_MS),
+        ]
+        for so in self._factor_signals:
+            cmd += ["--signal", so]
+        if mode == "replay":
+            cmd.append("--catchup")
+        if QSG_SIGNAL_LIVE_SYMBOLS:
+            cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
+        return cmd
+
+    # ── 游标 / 段清理 ──────────────────────────────────────────
     def _resolve_start(self, mode: str, date: str) -> int:
         """解析 quote-ingest 实际使用的起始 RecvIdx。
 
@@ -119,14 +240,15 @@ class SignalIngestManager:
         except (FileNotFoundError, ValueError):
             return 1
 
-    def _reset_segment(self) -> None:
-        """删除旧共享内存段（flink + shmem），让 quote-ingest 重新创建空段。
+    @staticmethod
+    def _reset_segment(segment: str) -> None:
+        """删除旧共享内存段（flink + shmem），让写端重新创建空段。
 
-        避免模式切换时信号累积爆满：replay 从头重放会向旧段追加，
+        避免模式切换/重启时信号累积爆满：重放会向旧段追加，
         多次切换后超过段容量（payload too large）。
         """
         try:
-            with open(QUOTE_INGEST_SEGMENT, "r") as f:
+            with open(segment, "r") as f:
                 unique_id = f.read().strip()
             shmem_path = "/dev/shm/" + unique_id.lstrip("/")
             if os.path.exists(shmem_path):
@@ -134,121 +256,228 @@ class SignalIngestManager:
         except (FileNotFoundError, OSError):
             pass
         try:
-            os.remove(QUOTE_INGEST_SEGMENT)
+            os.remove(segment)
         except (FileNotFoundError, OSError):
             pass
 
+    # ── 启动 / 停止 ────────────────────────────────────────────
     async def start(self, mode: str, date: str = "", speed: float = 0.0) -> None:
-        """启动 quote-ingest 子进程 + 信号轮询。"""
+        """启动两条链路（各自独立降级）+ 共享内存轮询。"""
         await self.stop()
         self._mode = mode
         self._date = date or self._today()
         self._speed = speed
-        # 二进制缺失（未构建/路径不对）时降级：不拉起子进程，也不碰共享内存段，
-        # 其余链路（tick 消费、看板、回放控制）继续可用。
-        if not self._binary_ready():
+        self._paused = False
+        self._degraded = ""
+        self._factor_degraded = ""
+        self._factor_restarts = []
+        self._factor_next_retry = 0.0
+
+        started = False
+
+        # 链路一：quote-ingest
+        if self._binary_ready():
+            self._reset_segment(QUOTE_INGEST_SEGMENT)
+            # 段被删除后 quote-ingest 必然重建，send_seq 从 1 重新计数；因此
+            # shm_reader 游标必须无条件重置（旧游标会超前 → 跳过新区间的信号）。
+            self._reader.reset_cursor()
+            cmd = self._build_cmd(mode, date, speed)
+            logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s cmd=%s", mode, date, cmd)
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            asyncio.create_task(self._drain_stderr(self._proc, "quote-ingest"))
+            started = True
+        else:
             self._degraded = f"quote-ingest 不可用: {QUOTE_INGEST_BIN}"
             logger.warning(
-                "signal ingest: %s，信号链路降级（封板/K线信号不可用）", self._degraded
+                "signal ingest: %s，封板/K线链路降级", self._degraded
             )
-            return
-        self._degraded = ""
-        # 重置共享内存段（避免模式切换时信号累积爆满）
-        self._reset_segment()
-        # 段被删除后 quote-ingest 必然重建，send_seq 从 1 重新计数；因此
-        # shm_reader 游标必须无条件重置（旧游标会超前 → 直接跳过新区间的信号）。
-        # 注意不能用「MDBX start<=1」判断：段序号与 MDBX 游标是两个独立空间。
-        start = self._resolve_start(mode, date)
-        self._reader.reset_cursor()
-        cmd = self._build_cmd(mode, date, speed)
-        logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s start=%d cmd=%s", mode, date, start, cmd)
-        self._proc = await asyncio.create_subprocess_exec(
+
+        # 链路二：qsg-signal-live（自己 spawn market-ingest）
+        if self._factor_binary_ready():
+            self._reset_segment(QSG_FACTOR_SEGMENT)
+            self._factor_reader.reset_cursor()
+            await self._spawn_factor(mode)
+            started = True
+        else:
+            self._factor_degraded = (
+                f"qsg-signal-live 不可用: {QSG_SIGNAL_LIVE_BIN} / "
+                f"market-ingest: {QSG_MARKET_INGEST_BIN}"
+            )
+            logger.warning(
+                "signal ingest: %s，因子链路降级", self._factor_degraded
+            )
+
+        self._active = started
+        if started:
+            self._poll_task = asyncio.create_task(self._poll_loop())
+
+    async def _spawn_factor(self, mode: str) -> None:
+        """拉起 qsg-signal-live（带 RLIMIT_AS 软限 + 独立会话，便于整组回收）。"""
+        cmd = self._build_factor_cmd(mode)
+        limit = QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES
+        kwargs: dict = {}
+        if limit > 0:
+            kwargs["preexec_fn"] = _make_as_limit_preexec(limit)
+        logger.info(
+            "signal ingest: 启动 qsg-signal-live mode=%s limit_as=%s cmd=%s", mode, limit, cmd
+        )
+        self._factor_proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,  # 宿主与其子进程 market-ingest 同组，便于整组回收
+            **kwargs,
         )
-        # 异步排空 stderr（避免 pipe 满阻塞），转发到日志
-        asyncio.create_task(self._drain_stderr())
-        # 启动信号轮询
-        self._poll_task = asyncio.create_task(self._poll_loop())
+        asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live"))
 
-    async def _drain_stderr(self) -> None:
-        if self._proc is None:
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process, tag: str) -> None:
+        """异步排空子进程 stderr（避免 pipe 满阻塞），转发到日志。"""
+        if proc is None or proc.stderr is None:
             return
         try:
             while True:
-                line = await self._proc.stderr.readline()
+                line = await proc.stderr.readline()
                 if not line:
                     break
                 text = line.decode("utf-8", "replace").strip()
                 if text:
-                    logger.info("[quote-ingest] %s", text)
+                    logger.info("[%s] %s", tag, text)
         except Exception:  # noqa: BLE001
             pass
 
+    # ── 轮询循环 ────────────────────────────────────────────────
     async def _poll_loop(self) -> None:
-        """定期读共享内存信号，更新快照。"""
+        """定期读两条共享内存段：链路一更新快照/落库，链路二进 factor_store。"""
         try:
-            # 等子进程创建共享内存段
-            for _ in range(20):
-                if self._reader.open():
-                    break
-                await asyncio.sleep(0.1)
-            else:
-                logger.warning("signal ingest: 共享内存段未就绪")
-                return
+            # 等两条段就绪（各自独立，缺一条不阻塞另一条）
+            await self._wait_open(self._reader, QUOTE_INGEST_SEGMENT, "quote-ingest")
+            await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
 
-            while self.running:
-                try:
-                    signals = await asyncio.to_thread(self._reader.read_signals, 5000)
-                    if signals:
-                        # 统一流程：增量信号 → 落 SQLite（K线/封板/最新状态）
-                        stats = await asyncio.to_thread(
-                            persist_signals, signals, self._date
-                        )
-                        # 过渡：同步更新内存快照（前端暂读快照，后续改读 SQLite）
-                        apply_signals(signals)
-                        logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("signal ingest: 读信号失败 %s", exc)
-                # 策略表快照：读一次 shm 行情快照，更新各快照表（复用同一 0.5s 心跳）
-                try:
-                    from ..board import (
-                        capacity_mode,
-                        consecutive_auction,
-                        consecutive_intraday,
-                        first_board_auction,
-                        first_board_intraday,
-                    )
-                    from ..board._snapshot_common import read_snapshots
-
-                    snapshots = await asyncio.to_thread(read_snapshots)
-                    if snapshots:
-                        for updater in (
-                            first_board_auction.update_snapshot,
-                            first_board_intraday.update_snapshot,
-                            consecutive_auction.update_snapshot,
-                            consecutive_intraday.update_snapshot,
-                            capacity_mode.update_snapshot,
-                        ):
-                            await asyncio.to_thread(updater, self._date, snapshots)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("signal ingest: 策略表快照更新失败 %s", exc)
+            while self._active:
+                await self._maybe_restart_factor()
+                await self._poll_quote_ingest()
+                await self._poll_factors()
+                await self._update_board_snapshots()
                 await asyncio.sleep(POLL_INTERVAL)
 
-            # 子进程退出后，最后读一次剩余信号
-            try:
-                signals = await asyncio.to_thread(self._reader.read_signals, 5000)
-                if signals:
-                    await asyncio.to_thread(persist_signals, signals, self._date)
-                    apply_signals(signals)
-            except Exception:  # noqa: BLE001
-                pass
+            # 退出前各读一次剩余
+            await self._drain_quote_ingest_once()
+            await self._drain_factors_once()
         finally:
             self._reader.close()
+            self._factor_reader.close()
 
+    async def _wait_open(self, reader: ShmSignalReader, segment: str, tag: str) -> None:
+        """等共享内存段出现（最多 ~2s），超时记 warning 但不阻塞另一条链路。"""
+        for _ in range(20):
+            if reader.open():
+                return
+            await asyncio.sleep(0.1)
+        logger.warning("signal ingest: %s 共享内存段未就绪（%s）", tag, segment)
+
+    async def _poll_quote_ingest(self) -> None:
+        try:
+            signals = await asyncio.to_thread(self._reader.read_signals, 5000)
+            if signals:
+                stats = await asyncio.to_thread(persist_signals, signals, self._date)
+                apply_signals(signals)
+                logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("signal ingest: 读信号失败 %s", exc)
+
+    async def _poll_factors(self) -> None:
+        try:
+            signals = await asyncio.to_thread(self._factor_reader.read_signals, 5000)
+            if signals:
+                n = await asyncio.to_thread(update_factors, signals)
+                logger.info("signal ingest: 因子更新 %d 条（本批 %d）", n, len(signals))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("signal ingest: 读因子失败 %s", exc)
+
+    async def _drain_quote_ingest_once(self) -> None:
+        try:
+            signals = await asyncio.to_thread(self._reader.read_signals, 5000)
+            if signals:
+                await asyncio.to_thread(persist_signals, signals, self._date)
+                apply_signals(signals)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _drain_factors_once(self) -> None:
+        try:
+            signals = await asyncio.to_thread(self._factor_reader.read_signals, 5000)
+            if signals:
+                await asyncio.to_thread(update_factors, signals)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _update_board_snapshots(self) -> None:
+        """策略表快照：读一次 shm 行情快照，更新各快照表（复用同一 0.5s 心跳）。"""
+        try:
+            from ..board import (
+                capacity_mode,
+                consecutive_auction,
+                consecutive_intraday,
+                first_board_auction,
+                first_board_intraday,
+            )
+            from ..board._snapshot_common import read_snapshots
+
+            snapshots = await asyncio.to_thread(read_snapshots)
+            if snapshots:
+                for updater in (
+                    first_board_auction.update_snapshot,
+                    first_board_intraday.update_snapshot,
+                    consecutive_auction.update_snapshot,
+                    consecutive_intraday.update_snapshot,
+                    capacity_mode.update_snapshot,
+                ):
+                    await asyncio.to_thread(updater, self._date, snapshots)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("signal ingest: 策略表快照更新失败 %s", exc)
+
+    # ── 宿主崩溃自动重启（指数退避 + 上限）──────────────────────
+    async def _maybe_restart_factor(self) -> None:
+        if self._factor_proc is None or self._factor_proc.returncode is None:
+            return
+        if self._factor_degraded:
+            return
+        now = time.monotonic()
+        self._factor_restarts = [
+            t for t in self._factor_restarts if now - t < _FACTOR_RESTART_WINDOW
+        ]
+        if len(self._factor_restarts) >= _FACTOR_RESTART_MAX:
+            self._factor_degraded = (
+                f"qsg-signal-live 重启超限（{_FACTOR_RESTART_MAX} 次/小时），等待人工处置"
+            )
+            logger.error("signal ingest: %s", self._factor_degraded)
+            return
+        if now < self._factor_next_retry:
+            return
+
+        idx = min(len(self._factor_restarts), len(_FACTOR_RESTART_BACKOFF) - 1)
+        backoff = _FACTOR_RESTART_BACKOFF[idx]
+        self._factor_restarts.append(now)
+        self._factor_next_retry = now + backoff
+        logger.warning(
+            "signal ingest: qsg-signal-live 退出（rc=%s），%.0fs 后重启（窗口内第 %d 次）",
+            self._factor_proc.returncode, backoff, len(self._factor_restarts),
+        )
+        # 宿主重启 = 段重建 + 全天重放：关旧 mmap、清段、重置游标、重新拉起
+        self._factor_reader.close()
+        self._reset_segment(QSG_FACTOR_SEGMENT)
+        self._factor_reader.reset_cursor()
+        await self._spawn_factor(self._mode)
+        await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
+
+    # ── 停止 / 暂停 ────────────────────────────────────────────
     async def stop(self) -> None:
-        """停止信号轮询 + 终止子进程。"""
+        """停止轮询 + 终止两条链路的子进程。"""
+        self._active = False
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -256,35 +485,68 @@ class SignalIngestManager:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
             self._poll_task = None
-        if self._proc is not None and self._proc.returncode is None:
-            self._proc.terminate()
-            try:
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
-                # terminate 超时（回放子进程 CPU 密集不响应），强制 kill
-                try:
-                    self._proc.kill()
-                    await self._proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
+        await self._terminate(self._proc)
         self._proc = None
+        await self._terminate_group(self._factor_proc)
+        self._factor_proc = None
+
+    @staticmethod
+    async def _terminate(proc: asyncio.subprocess.Process | None) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    async def _terminate_group(proc: asyncio.subprocess.Process | None) -> None:
+        """终止宿主及其 market-ingest 子进程（宿主以独立会话启动）。"""
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            try:
+                await proc.wait()
+            except Exception:  # noqa: BLE001
+                pass
 
     def pause(self) -> None:
-        """暂停回放：SIGSTOP 冻结 quote-ingest 进程（保留内存状态，SIGCONT 恢复）。"""
-        if self._proc is not None and self._proc.returncode is None:
-            try:
-                os.kill(self._proc.pid, signal.SIGSTOP)
-                self._paused = True
-                logger.info("signal ingest: 暂停回放 pid=%d", self._proc.pid)
-            except (ProcessLookupError, PermissionError) as exc:
-                logger.warning("signal ingest: 暂停失败 %s", exc)
+        """暂停回放：SIGSTOP 冻结两条链路的子进程（保留内存状态，SIGCONT 恢复）。
+
+        宿主的 market-ingest 子进程无需显式停：宿主不再读管道后，管道写满即反压，
+        子进程自然停在 MDBX 游标处。
+        """
+        for proc, tag in ((self._proc, "quote-ingest"), (self._factor_proc, "qsg-signal-live")):
+            if proc is not None and proc.returncode is None:
+                try:
+                    os.kill(proc.pid, signal.SIGSTOP)
+                    logger.info("signal ingest: 暂停 %s pid=%d", tag, proc.pid)
+                except (ProcessLookupError, PermissionError) as exc:
+                    logger.warning("signal ingest: 暂停 %s 失败 %s", tag, exc)
+        self._paused = True
 
     def resume(self) -> None:
-        """继续回放：SIGCONT 解冻 quote-ingest 进程。"""
-        if self._proc is not None and self._proc.returncode is None:
-            try:
-                os.kill(self._proc.pid, signal.SIGCONT)
-                self._paused = False
-                logger.info("signal ingest: 继续回放 pid=%d", self._proc.pid)
-            except (ProcessLookupError, PermissionError) as exc:
-                logger.warning("signal ingest: 继续失败 %s", exc)
+        """继续回放：SIGCONT 解冻两条链路的子进程。"""
+        for proc, tag in ((self._proc, "quote-ingest"), (self._factor_proc, "qsg-signal-live")):
+            if proc is not None and proc.returncode is None:
+                try:
+                    os.kill(proc.pid, signal.SIGCONT)
+                    logger.info("signal ingest: 继续 %s pid=%d", tag, proc.pid)
+                except (ProcessLookupError, PermissionError) as exc:
+                    logger.warning("signal ingest: 继续 %s 失败 %s", tag, exc)
+        self._paused = False

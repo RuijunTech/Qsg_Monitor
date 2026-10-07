@@ -81,8 +81,23 @@ CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release
 echo ""
 echo "✓ 产物（与 service/.env.dev 的 QUOTE_INGEST_BIN/SIGNALS 对应）："
 ls -lh "$TARGET_DIR/release/quote-ingest" \
+       "$TARGET_DIR/release/market-ingest" \
        "$TARGET_DIR/release/libkline_signal.so" \
        "$TARGET_DIR/release/libseal_signal.so"
+
+# ── 5. 因子宿主二进制（hlib_rs 构建产物）────────────────────────
+# qsg-signal-live 是 hlib_rs 的交付物，本脚本不编它的依赖树（hlib 的 vendor/
+# 未随源码拉取）。若本机已有构建产物则拷到同一目录，保证两二进制成对部署。
+HOST_SRC="${QSG_SIGNAL_LIVE_SRC:-$HOME/qbuild/hlib_rs/target/release/qsg-signal-live}"
+if [[ -x "$HOST_SRC" ]]; then
+    cp -f "$HOST_SRC" "$TARGET_DIR/release/qsg-signal-live"
+    echo "✓ 已拷贝宿主：$TARGET_DIR/release/qsg-signal-live"
+else
+    echo "  ⚠ 未找到宿主二进制：$HOST_SRC"
+    echo "  因子链路需先构建 hlib_rs 的 qsg-signal-live 并拷贝到 $TARGET_DIR/release/（或设 QSG_SIGNAL_LIVE_SRC）"
+    echo "  构建：cd <hlib_rs> && cargo build --release -p qsg-signal-live"
+fi
 echo ""
-echo "重启后端即可自动拉起聚合层："
+echo "重启后端即可自动拉起两条链路："
+echo "  链路一 quote-ingest（封板/K线）· 链路二 qsg-signal-live→market-ingest（因子）"
 echo "  kill \$(cat $REPO_ROOT/logs/backend.pid)  # 再按 scripts/start-dev.sh 方式启动"
