@@ -14,7 +14,8 @@ build/
 .zread/
 
 # Node / 前端（后续）
-node_modules/
+# 同时匹配目录与软链（开发机常用软链复用旧树的 node_modules）
+node_modules
 .next/
 
 # 本地环境变量（含密钥，不进仓库）

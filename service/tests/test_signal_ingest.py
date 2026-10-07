@@ -79,6 +79,7 @@ def _patch_factor_paths(monkeypatch, host="/x/qsg-signal-live", mid="/x/market-i
     monkeypatch.setattr(sig_mod, "QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
     monkeypatch.setattr(sig_mod, "QSG_FACTOR_FLUSH_MS", 2000)
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_SYMBOLS", "")
+    monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_NO_CLOSE_CHECK", False)
 
 
 def test_build_factor_cmd_live(monkeypatch):
@@ -143,6 +144,16 @@ def test_reset_segment_removes_flink_and_shm(tmp_path):
     assert not os.path.exists(shm_path)
 
 
+def test_build_factor_cmd_no_close_check(monkeypatch):
+    _patch_factor_paths(monkeypatch)
+    mgr = SignalIngestManager()
+    mgr._date = "20260909"
+    mgr._factor_signals = ["/x/a.so"]
+    assert "--no-close-check" not in mgr._build_factor_cmd("live")
+    monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_NO_CLOSE_CHECK", True)
+    assert "--no-close-check" in mgr._build_factor_cmd("live")
+
+
 # ── 新增：宿主崩溃自动重启（退避 + 上限）───────────────────────
 
 
@@ -157,6 +168,24 @@ class _FakeReader:
 
     def reset_cursor(self):
         pass
+
+
+@pytest.mark.asyncio
+async def test_factor_normal_exit_not_restarted(monkeypatch):
+    """rc==0（正常收盘/EOF）不重启也不降级。"""
+    mgr = SignalIngestManager()
+    mgr._factor_proc = _FakeProc(returncode=0)
+    mgr._factor_reader = _FakeReader()
+    spawned: list[str] = []
+
+    async def fake_spawn(mode):
+        spawned.append(mode)
+
+    monkeypatch.setattr(mgr, "_spawn_factor", fake_spawn)
+    await mgr._maybe_restart_factor()
+    assert spawned == []
+    assert mgr._factor_closed is True
+    assert mgr._factor_degraded == ""
 
 
 @pytest.mark.asyncio

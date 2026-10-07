@@ -81,6 +81,10 @@ QSG_FACTOR_FLUSH_MS = int(os.getenv("QSG_FACTOR_FLUSH_MS", "2000"))
 QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES = int(
     os.getenv("QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES", str(4 * 1024**3))
 )
+# 盘后/联调：不做墙钟收盘收尾（否则当日 15:05 之后宿主一启动就退出→被反复重启）
+QSG_SIGNAL_LIVE_NO_CLOSE_CHECK = os.getenv(
+    "QSG_SIGNAL_LIVE_NO_CLOSE_CHECK", ""
+).strip().lower() in ("1", "true", "yes", "on")
 # 调试/联调灰度：只跑指定 6 位代码（逗号分隔；透传宿主 → market-ingest）
 QSG_SIGNAL_LIVE_SYMBOLS = os.getenv("QSG_SIGNAL_LIVE_SYMBOLS", "").strip()
 
@@ -128,6 +132,7 @@ class SignalIngestManager:
         self._degraded = ""   # 非空 = 链路一降级原因（如二进制缺失）
         self._factor_degraded = ""  # 非空 = 链路二降级原因
         self._active = False  # 是否已启动（轮询循环存活条件）
+        self._factor_closed = False  # 宿主已正常收盘退出（非降级，不再重启）
         self._factor_restarts: list[float] = []  # 宿主重启时间戳（monotonic）
         self._factor_next_retry = 0.0
 
@@ -167,6 +172,11 @@ class SignalIngestManager:
     def factor_degraded(self) -> str:
         """链路二降级原因；空串表示未降级。"""
         return self._factor_degraded
+
+    @property
+    def factor_closed(self) -> bool:
+        """宿主是否已正常收盘退出（非降级、不再自动重启）。"""
+        return self._factor_closed
 
     # ── 就绪检查 ────────────────────────────────────────────────
     @staticmethod
@@ -217,6 +227,8 @@ class SignalIngestManager:
             cmd += ["--signal", so]
         if mode == "replay":
             cmd.append("--catchup")
+        if QSG_SIGNAL_LIVE_NO_CLOSE_CHECK:
+            cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
             cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
         return cmd
@@ -270,6 +282,7 @@ class SignalIngestManager:
         self._paused = False
         self._degraded = ""
         self._factor_degraded = ""
+        self._factor_closed = False
         self._factor_restarts = []
         self._factor_next_retry = 0.0
 
@@ -394,7 +407,17 @@ class SignalIngestManager:
             signals = await asyncio.to_thread(self._factor_reader.read_signals, 5000)
             if signals:
                 n = await asyncio.to_thread(update_factors, signals)
-                logger.info("signal ingest: 因子更新 %d 条（本批 %d）", n, len(signals))
+                # 样例（最多 3 条）便于在服务日志确认因子落地（完整值见 [qsg-signal-live] 日志）
+                samples = []
+                for sig in signals[:3]:
+                    vals = {k: v for k, v in sig.get("values", [])}
+                    samples.append(
+                        f"{sig.get('name')}/{sig.get('symbol')} value={vals.get('value')}"
+                    )
+                logger.info(
+                    "signal ingest: 因子更新 %d 条（本批 %d），示例：%s",
+                    n, len(signals), "; ".join(samples),
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 读因子失败 %s", exc)
 
@@ -445,6 +468,14 @@ class SignalIngestManager:
         if self._factor_proc is None or self._factor_proc.returncode is None:
             return
         if self._factor_degraded:
+            return
+        # rc==0 = 正常退出（收盘收尾）；不重启也不降级
+        if self._factor_proc.returncode == 0:
+            if not self._factor_closed:
+                self._factor_closed = True
+                logger.info(
+                    "signal ingest: qsg-signal-live 正常退出（收盘/无数据），不再自动重启"
+                )
             return
         now = time.monotonic()
         self._factor_restarts = [
