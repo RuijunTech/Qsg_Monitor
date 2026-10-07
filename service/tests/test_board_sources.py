@@ -111,7 +111,7 @@ def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
     conn.close()
 
     scores = sources.load_strategy_scores("20260915")
-    assert scores[("000001.SZ", "first_board_intraday")] == {"score": 88.0, "seal_prob": 76.5}
+    assert scores["000001.SZ"] == {"score": 88.0, "seal_prob": 76.5}
 
 
 # ── 事件库 ────────────────────────────────────────────────────────────────────

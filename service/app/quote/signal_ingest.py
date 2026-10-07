@@ -16,8 +16,10 @@ import asyncio
 import logging
 import os
 import signal
+import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..market.factor_store import update_factors
@@ -88,6 +90,23 @@ QSG_SIGNAL_LIVE_NO_CLOSE_CHECK = os.getenv(
 # 调试/联调灰度：只跑指定 6 位代码（逗号分隔；透传宿主 → market-ingest）
 QSG_SIGNAL_LIVE_SYMBOLS = os.getenv("QSG_SIGNAL_LIVE_SYMBOLS", "").strip()
 
+# ── 链路三：打分 worker（因子段 → limit_up 模型 → strategy_score）────────────
+# 独立进程：读因子段（自己的游标）+ 用 pyz 缓存里的 pandas/xgboost 预测，落 strategy_score
+QSG_SCORE_ENABLED = os.getenv("QSG_SCORE_ENABLED", "1").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+QSG_SCORE_PYZ = os.getenv("QSG_SCORE_PYZ", "/home/liuhong/download/limit_up.pyz")
+QSG_SCORE_INTERVAL = float(os.getenv("QSG_SCORE_INTERVAL", "5"))
+QSG_SCORE_DB = os.getenv(
+    "QSG_SCORE_DB", os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
+)
+# worker 自己的游标库（不与 service 共用，避免两个读者互相推进游标）
+QSG_SCORE_CURSOR_DB = os.getenv(
+    "QSG_SCORE_CURSOR_DB", os.path.join(os.path.dirname(QSG_SCORE_DB) or ".", "shm_cursor_score.db")
+)
+# service 根目录（跑 worker 的 cwd，保证 `-m app.score.worker` 可导入）
+_SERVICE_DIR = str(Path(__file__).resolve().parents[2])
+
 # 宿主崩溃自动重启：退避序列（秒）/ 计数窗口 / 窗口内最大次数
 _FACTOR_RESTART_BACKOFF = (10.0, 30.0, 120.0)
 _FACTOR_RESTART_WINDOW = 3600.0
@@ -123,6 +142,7 @@ class SignalIngestManager:
         self._poll_task: asyncio.Task | None = None
         self._reader = ShmSignalReader(QUOTE_INGEST_SEGMENT)
         self._factor_reader = ShmSignalReader(QSG_FACTOR_SEGMENT)
+        self._score_proc: asyncio.subprocess.Process | None = None
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
         self._factor_signals = [s.strip() for s in QSG_SIGNAL_LIVE_SIGNALS.split(",") if s.strip()]
         self._mode = "live"  # 当前模式（供前端查询）
@@ -133,6 +153,9 @@ class SignalIngestManager:
         self._factor_degraded = ""  # 非空 = 链路二降级原因
         self._active = False  # 是否已启动（轮询循环存活条件）
         self._factor_closed = False  # 宿主已正常收盘退出（非降级，不再重启）
+        self._score_degraded = ""    # 非空 = 链路三（打分 worker）降级/跳过原因
+        self._score_restarts: list[float] = []
+        self._score_next_retry = 0.0
         self._factor_restarts: list[float] = []  # 宿主重启时间戳（monotonic）
         self._factor_next_retry = 0.0
 
@@ -178,6 +201,16 @@ class SignalIngestManager:
         """宿主是否已正常收盘退出（非降级、不再自动重启）。"""
         return self._factor_closed
 
+    @property
+    def score_running(self) -> bool:
+        """链路三（打分 worker）是否在跑。"""
+        return self._score_proc is not None and self._score_proc.returncode is None
+
+    @property
+    def score_degraded(self) -> str:
+        """链路三跳过/降级原因；空串表示正常。"""
+        return self._score_degraded
+
     # ── 就绪检查 ────────────────────────────────────────────────
     @staticmethod
     def _binary_ready() -> bool:
@@ -194,6 +227,12 @@ class SignalIngestManager:
             and os.access(QSG_MARKET_INGEST_BIN, os.X_OK)
             and bool(QSG_SIGNAL_LIVE_SIGNALS.strip())
         )
+
+    @staticmethod
+    def _score_ready() -> bool:
+        """链路三是否具备启动条件（开关 + pyz + worker 模块）。"""
+        worker = Path(_SERVICE_DIR) / "app" / "score" / "worker.py"
+        return QSG_SCORE_ENABLED and os.path.isfile(QSG_SCORE_PYZ) and worker.is_file()
 
     @staticmethod
     def _today() -> str:
@@ -231,6 +270,20 @@ class SignalIngestManager:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
             cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
+        return cmd
+
+    def _build_score_cmd(self) -> list[str]:
+        """构建打分 worker 启动命令（独立进程，跑在 service 目录下）。"""
+        cmd = [
+            sys.executable, "-m", "app.score.worker",
+            "--segment", QSG_FACTOR_SEGMENT,
+            "--trade-date", self._date,
+            "--db", QSG_SCORE_DB,
+            "--pyz", QSG_SCORE_PYZ,
+            "--interval", str(QSG_SCORE_INTERVAL),
+        ]
+        if QSG_SCORE_CURSOR_DB:
+            cmd += ["--cursor-db", QSG_SCORE_CURSOR_DB]
         return cmd
 
     # ── 游标 / 段清理 ──────────────────────────────────────────
@@ -283,6 +336,9 @@ class SignalIngestManager:
         self._degraded = ""
         self._factor_degraded = ""
         self._factor_closed = False
+        self._score_degraded = ""
+        self._score_restarts = []
+        self._score_next_retry = 0.0
         self._factor_restarts = []
         self._factor_next_retry = 0.0
 
@@ -324,6 +380,18 @@ class SignalIngestManager:
                 "signal ingest: %s，因子链路降级", self._factor_degraded
             )
 
+        # 链路三：打分 worker（只依赖链路二的因子段与 pyz；独立跳过）
+        if self._score_ready():
+            await self._spawn_score()
+            started = True
+        else:
+            self._score_degraded = (
+                "打分 worker 已关闭（QSG_SCORE_ENABLED=0）"
+                if not QSG_SCORE_ENABLED
+                else f"打分 worker 不可用（pyz={QSG_SCORE_PYZ}）"
+            )
+            logger.info("signal ingest: %s，打分链路跳过", self._score_degraded)
+
         self._active = started
         if started:
             self._poll_task = asyncio.create_task(self._poll_loop())
@@ -346,6 +414,22 @@ class SignalIngestManager:
             **kwargs,
         )
         asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live"))
+
+    async def _spawn_score(self) -> None:
+        """拉起打分 worker（独立会话，便于整组回收）。"""
+        cmd = self._build_score_cmd()
+        logger.info(
+            "signal ingest: 启动打分 worker trade_date=%s interval=%ss cmd=%s",
+            self._date, QSG_SCORE_INTERVAL, cmd,
+        )
+        self._score_proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=_SERVICE_DIR,
+            start_new_session=True,
+        )
+        asyncio.create_task(self._drain_stderr(self._score_proc, "score-worker"))
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process, tag: str) -> None:
         """异步排空子进程 stderr（避免 pipe 满阻塞），转发到日志。"""
@@ -372,6 +456,7 @@ class SignalIngestManager:
 
             while self._active:
                 await self._maybe_restart_factor()
+                await self._maybe_restart_score()
                 await self._poll_quote_ingest()
                 await self._poll_factors()
                 await self._update_board_snapshots()
@@ -505,6 +590,34 @@ class SignalIngestManager:
         await self._spawn_factor(self._mode)
         await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
 
+    # ── 打分 worker 崩溃自动重启（与宿主同退避策略）───────────────
+    async def _maybe_restart_score(self) -> None:
+        if self._score_proc is None or self._score_proc.returncode is None:
+            return
+        if self._score_degraded:
+            return
+        now = time.monotonic()
+        self._score_restarts = [
+            t for t in self._score_restarts if now - t < _FACTOR_RESTART_WINDOW
+        ]
+        if len(self._score_restarts) >= _FACTOR_RESTART_MAX:
+            self._score_degraded = (
+                f"打分 worker 重启超限（{_FACTOR_RESTART_MAX} 次/小时），等待人工处置"
+            )
+            logger.error("signal ingest: %s", self._score_degraded)
+            return
+        if now < self._score_next_retry:
+            return
+        idx = min(len(self._score_restarts), len(_FACTOR_RESTART_BACKOFF) - 1)
+        backoff = _FACTOR_RESTART_BACKOFF[idx]
+        self._score_restarts.append(now)
+        self._score_next_retry = now + backoff
+        logger.warning(
+            "signal ingest: 打分 worker 退出（rc=%s），%.0fs 后重启（窗口内第 %d 次）",
+            self._score_proc.returncode, backoff, len(self._score_restarts),
+        )
+        await self._spawn_score()
+
     # ── 停止 / 暂停 ────────────────────────────────────────────
     async def stop(self) -> None:
         """停止轮询 + 终止两条链路的子进程。"""
@@ -520,6 +633,8 @@ class SignalIngestManager:
         self._proc = None
         await self._terminate_group(self._factor_proc)
         self._factor_proc = None
+        await self._terminate_group(self._score_proc)
+        self._score_proc = None
 
     @staticmethod
     async def _terminate(proc: asyncio.subprocess.Process | None) -> None:
@@ -562,7 +677,11 @@ class SignalIngestManager:
         宿主的 market-ingest 子进程无需显式停：宿主不再读管道后，管道写满即反压，
         子进程自然停在 MDBX 游标处。
         """
-        for proc, tag in ((self._proc, "quote-ingest"), (self._factor_proc, "qsg-signal-live")):
+        for proc, tag in (
+            (self._proc, "quote-ingest"),
+            (self._factor_proc, "qsg-signal-live"),
+            (self._score_proc, "score-worker"),
+        ):
             if proc is not None and proc.returncode is None:
                 try:
                     os.kill(proc.pid, signal.SIGSTOP)
@@ -573,7 +692,11 @@ class SignalIngestManager:
 
     def resume(self) -> None:
         """继续回放：SIGCONT 解冻两条链路的子进程。"""
-        for proc, tag in ((self._proc, "quote-ingest"), (self._factor_proc, "qsg-signal-live")):
+        for proc, tag in (
+            (self._proc, "quote-ingest"),
+            (self._factor_proc, "qsg-signal-live"),
+            (self._score_proc, "score-worker"),
+        ):
             if proc is not None and proc.returncode is None:
                 try:
                     os.kill(proc.pid, signal.SIGCONT)

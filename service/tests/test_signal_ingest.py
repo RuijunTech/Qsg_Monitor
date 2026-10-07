@@ -232,6 +232,7 @@ async def test_start_degrades_independently(monkeypatch):
     mgr = SignalIngestManager()
     monkeypatch.setattr(sig_mod.SignalIngestManager, "_binary_ready", staticmethod(lambda: False))
     monkeypatch.setattr(sig_mod.SignalIngestManager, "_factor_binary_ready", staticmethod(lambda: True))
+    monkeypatch.setattr(sig_mod.SignalIngestManager, "_score_ready", staticmethod(lambda: False))
     monkeypatch.setattr(sig_mod.SignalIngestManager, "_reset_segment", staticmethod(lambda seg: None))
 
     spawned: list[str] = []
@@ -262,6 +263,121 @@ async def test_start_both_unavailable_no_poll(monkeypatch):
     mgr = SignalIngestManager()
     monkeypatch.setattr(sig_mod.SignalIngestManager, "_binary_ready", staticmethod(lambda: False))
     monkeypatch.setattr(sig_mod.SignalIngestManager, "_factor_binary_ready", staticmethod(lambda: False))
+    monkeypatch.setattr(sig_mod.SignalIngestManager, "_score_ready", staticmethod(lambda: False))
     await mgr.start("live", "20260909")
-    assert mgr._degraded and mgr._factor_degraded
+    assert mgr._degraded and mgr._factor_degraded and mgr._score_degraded
     assert mgr._poll_task is None and not mgr._active
+
+
+# ── 链路三：打分 worker（命令构造 / 就绪 / 独立降级 / 重启）─────────
+
+
+def test_build_score_cmd(monkeypatch):
+    _patch_factor_paths(monkeypatch)
+    monkeypatch.setattr(sig_mod, "QSG_SCORE_PYZ", "/x/limit_up.pyz")
+    monkeypatch.setattr(sig_mod, "QSG_SCORE_INTERVAL", 5.0)
+    monkeypatch.setattr(sig_mod, "QSG_SCORE_DB", "/x/imm.db")
+    monkeypatch.setattr(sig_mod, "QSG_SCORE_CURSOR_DB", "/x/cursor_score.db")
+    mgr = SignalIngestManager()
+    mgr._date = "20260909"
+    cmd = mgr._build_score_cmd()
+    assert cmd[0] == sig_mod.sys.executable
+    assert cmd[1:3] == ["-m", "app.score.worker"]
+    assert cmd[cmd.index("--segment") + 1] == "/dev/shm/qsg_factors"
+    assert cmd[cmd.index("--trade-date") + 1] == "20260909"
+    assert cmd[cmd.index("--db") + 1] == "/x/imm.db"
+    assert cmd[cmd.index("--pyz") + 1] == "/x/limit_up.pyz"
+    assert cmd[cmd.index("--interval") + 1] == "5.0"
+    assert cmd[cmd.index("--cursor-db") + 1] == "/x/cursor_score.db"
+
+
+def test_score_ready(tmp_path, monkeypatch):
+    pyz = tmp_path / "limit_up.pyz"
+    monkeypatch.setattr(sig_mod, "QSG_SCORE_ENABLED", True)
+    monkeypatch.setattr(sig_mod, "QSG_SCORE_PYZ", str(pyz))
+    assert not SignalIngestManager._score_ready(), "pyz 不存在应不就绪"
+    pyz.write_text("x")
+    assert SignalIngestManager._score_ready(), "真实 worker.py 与 pyz 都在 → 就绪"
+    monkeypatch.setattr(sig_mod, "QSG_SCORE_ENABLED", False)
+    assert not SignalIngestManager._score_ready(), "开关关闭应不就绪"
+
+
+@pytest.mark.asyncio
+async def test_start_score_skipped_independently(monkeypatch):
+    """链路二可用、链路三不可用 → 只置 score_degraded，不影响前两条。"""
+    mgr = SignalIngestManager()
+    monkeypatch.setattr(sig_mod.SignalIngestManager, "_binary_ready", staticmethod(lambda: True))
+    monkeypatch.setattr(sig_mod.SignalIngestManager, "_factor_binary_ready", staticmethod(lambda: True))
+    monkeypatch.setattr(sig_mod.SignalIngestManager, "_score_ready", staticmethod(lambda: False))
+    monkeypatch.setattr(sig_mod.SignalIngestManager, "_reset_segment", staticmethod(lambda seg: None))
+
+    called = {"factor": 0}
+
+    async def fake_spawn_factor(mode):
+        called["factor"] += 1
+
+    async def fake_spawn_score():
+        called["score"] = called.get("score", 0) + 1
+
+    async def fake_poll():
+        while mgr._active:
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(mgr, "_spawn_factor", fake_spawn_factor)
+    monkeypatch.setattr(mgr, "_spawn_score", fake_spawn_score)
+    monkeypatch.setattr(mgr, "_poll_loop", fake_poll)
+    # 链路一需要 create_subprocess_exec：用假 proc 顶掉
+    class FakeProc:
+        returncode = None
+        stderr = None
+        pid = 999999
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*a, **k):
+        return FakeProc()
+
+    monkeypatch.setattr(sig_mod.asyncio, "create_subprocess_exec", fake_exec)
+    mgr._reader = _FakeReader()
+    mgr._factor_reader = _FakeReader()
+
+    await mgr.start("live", "20260909")
+    assert called["factor"] == 1
+    assert "score" not in called
+    assert mgr._score_degraded
+    assert not mgr._degraded and not mgr._factor_degraded
+    await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_score_restart_backoff(monkeypatch):
+    mgr = SignalIngestManager()
+    mgr._score_proc = _FakeProc(returncode=1)
+    spawned = []
+
+    async def fake_spawn():
+        spawned.append(1)
+
+    monkeypatch.setattr(mgr, "_spawn_score", fake_spawn)
+    await mgr._maybe_restart_score()
+    assert spawned == [1]
+    assert len(mgr._score_restarts) == 1
+
+    # 未到重试时间 → 不再拉起
+    mgr._score_proc = _FakeProc(returncode=1)
+    await mgr._maybe_restart_score()
+    assert len(spawned) == 1
+
+    # 达上限 → 降级
+    mgr._score_restarts = [time.monotonic()] * sig_mod._FACTOR_RESTART_MAX
+    mgr._score_next_retry = 0.0
+    await mgr._maybe_restart_score()
+    assert "重启超限" in mgr._score_degraded
+    assert len(spawned) == 1

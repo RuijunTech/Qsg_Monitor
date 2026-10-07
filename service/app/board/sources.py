@@ -94,8 +94,9 @@ class BoardFacts:
     topics: list[str] = field(default_factory=list)
     reason: str | None = None
     news: str | None = None
-    # 策略计算任务产出（strategy_id → {score, seal_prob}；表归属由 groups 按 strategy_id 精确匹配）
-    strategy_scores: dict[str, dict[str, float | None]] = field(default_factory=dict)
+    # 打分产出（{score, seal_prob}）；按 (trade_date, ts_code) 匹配
+    # （写入侧 strategy_id 写空串，不再按 strategy_id 区分策略）
+    strategy_scores: dict[str, float | None] = field(default_factory=dict)
 
 
 # ── SQLite 读取 ───────────────────────────────────────────────────────────────
@@ -470,13 +471,17 @@ def _format_news(title: str, calendar_day: Any) -> str:
 # ── 策略计算任务产出（得分 / 封板概率） ───────────────────────────────────────
 
 
-def load_strategy_scores(trade_date: str) -> dict[tuple[str, str], dict[str, float | None]]:
-    """策略打分。产出方：策略计算任务经策略输出端点落库（strategy_score）。"""
+def load_strategy_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
+    """打分产出（score / seal_prob）。产出方：score worker 落库（strategy_score）。
+
+    键为 ``ts_code``（按 trade_date + ts_code 匹配）；写入侧 strategy_id 写空串，
+    不作为匹配键。
+    """
     rows = _select(
-        "strategy_score", "ts_code, strategy_id, score, seal_prob", "trade_date = ?", (trade_date,)
+        "strategy_score", "ts_code, score, seal_prob", "trade_date = ?", (trade_date,)
     )
     return {
-        (str(row["ts_code"]), str(row["strategy_id"])): {
+        str(row["ts_code"]): {
             "score": _number(row["score"]),
             "seal_prob": _number(row["seal_prob"]),
         }
@@ -598,5 +603,5 @@ def _build_facts(
         topics=load_topics(ts_code) or list(event.get("topics") or []),
         reason=event.get("reason"),
         news=event.get("news"),
-        strategy_scores={sid: dict(value) for (code, sid), value in scores.items() if code == ts_code},
+        strategy_scores=dict(scores.get(ts_code) or {}),
     )

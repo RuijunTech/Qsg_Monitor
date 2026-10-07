@@ -75,7 +75,8 @@ def build_tables(facts: list[BoardFacts]) -> list[StrategyTable]:
 
 def build_row(facts: BoardFacts, spec: StrategyTableSpec) -> dict[str, Any]:
     """把事实装配成一行 13 列（每列来源见 columns.py）。"""
-    score = facts.strategy_scores.get(spec.id, {})
+    # 打分按 (trade_date, ts_code) 匹配（不再按 strategy_id/表 id 区分）
+    score = facts.strategy_scores
     # 竞价表在盘中数据到达前用同源的竞价涨幅（09:25 竞价快照产出，非推算）
     pct_chg = facts.pct_chg if facts.pct_chg is not None else (facts.auction_pct if spec.time_source == "auction" else None)
     return {

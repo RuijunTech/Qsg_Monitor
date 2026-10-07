@@ -307,7 +307,7 @@ def build_rows(
     for row in rows:
         ts_code = str(row["ts_code"])
         event = events.get(ts_code, {})
-        score = scores.get((ts_code, strategy_id), {})
+        score = scores.get(ts_code, {})
         if own_auction:
             auction_pct = number(row["auction_pct"])
             auction_amount = number(row["auction_amount"])

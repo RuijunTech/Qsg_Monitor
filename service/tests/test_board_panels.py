@@ -105,7 +105,8 @@ def test_intraday_table_keeps_pct_null_when_intraday_missing():
 
 
 def test_score_and_seal_prob_come_only_from_strategy_output():
-    scored = _facts("000002", strategy_scores={"first_board_intraday": {"score": 88.0, "seal_prob": 76.5}})
+    # 打分按 (trade_date, ts_code) 匹配（strategy_id 不再作读键）
+    scored = _facts("000002", strategy_scores={"score": 88.0, "seal_prob": 76.5})
     unscored = _facts("000003")
     result = panels.build_from_facts([scored, unscored], "20260915")
     rows = {row["code"]: row for row in _tables(result)["first_board_intraday"]["rows"]}
