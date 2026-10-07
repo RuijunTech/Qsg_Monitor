@@ -183,6 +183,44 @@ def segment_uid(flink: str) -> str | None:
         return None
 
 
+# 打分区：board 页面能看到的行所存的 6 张 snapshot 表（并集 = 可见标的）
+BOARD_TABLES = (
+    "first_board_auction_snapshot",
+    "first_board_intraday_snapshot",
+    "consecutive_auction_snapshot",
+    "consecutive_intraday_snapshot",
+    "tipping_mode_snapshot",
+    "capacity_mode_snapshot",
+)
+
+
+def board_pool(db_path: str, trade_date: str) -> set[str]:
+    """当日 board 可见标的集合（6 张 snapshot 表 ts_code 并集）。
+
+    表不存在/未就绪时跳过（返回可能为空的集合）；只读，不耦合 service 内存。
+    """
+    out: set[str] = set()
+    try:
+        conn = sqlite3.connect(db_path, timeout=30)
+    except sqlite3.Error as exc:
+        logger.warning("board_pool: 打开 %s 失败 %s", db_path, exc)
+        return out
+    try:
+        for t in BOARD_TABLES:
+            try:
+                out.update(
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT ts_code FROM {t} WHERE trade_date = ?", (trade_date,)
+                    )
+                )
+            except sqlite3.OperationalError:
+                continue  # 表尚未建/已删
+    finally:
+        conn.close()
+    return out
+
+
 def process_cycle(
     latest: dict[tuple[str, str], dict],
     trade_date: str,
@@ -211,13 +249,9 @@ def run(
     interval: float,
     strategy_id: str = "",
     once: bool = False,
-    cursor_db: str | None = None,
 ) -> None:
-    # worker 独立游标库（不复用 service 的，避免互相推进）
-    if cursor_db:
-        os.environ["SHM_CURSOR_DB"] = cursor_db
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # service/ → import app.*
-    from app.persistence.shm_reader import ShmSignalReader  # noqa: PLC0415
+    from app.persistence.factor_table_reader import FactorTableReader  # noqa: PLC0415
 
     model, required_cols = load_model_and_required(pyz)
     predict_fn = make_predict_fn(model)
@@ -226,34 +260,32 @@ def run(
         segment, trade_date, db_path, interval, len(required_cols),
     )
 
-    reader = ShmSignalReader(segment)
-    latest: dict[tuple[str, str], dict] = {}
+    reader = FactorTableReader(segment)
     last_uid: str | None = None
     opened = False
     while True:
         uid = segment_uid(segment)
         if uid is None:
-            logger.info("段未就绪：%s", segment)
+            logger.info("因子表未就绪：%s", segment)
             time.sleep(interval)
             continue
         if uid != last_uid:
-            # 段被重建（宿主 live↔replay 切换/重启）：重置游标与内存表
             if opened:
                 reader.close()
-            reader.reset_cursor()
-            latest.clear()
             opened = reader.open()
             last_uid = uid
-            logger.info("段（重）打开 uid=%s ok=%s", uid, opened)
+            logger.info("因子表（重）打开 uid=%s ok=%s", uid, opened)
         try:
-            frames = reader.read_signals(200000)
-            if frames:
-                update_latest(latest, frames)
-                stats = process_cycle(latest, trade_date, required_cols, predict_fn, db_path, strategy_id)
-                # 即使可打分=0 也打日志（能看到「不完整」计数，避免误以为 worker 没工作）
+            table = reader.read_all()                       # {(signal, symbol): frame}
+            pool = board_pool(db_path, trade_date)          # 只打 board 可见的
+            latest = {k: v for k, v in table.items() if k[1] in pool} if pool else {}
+            stats = process_cycle(
+                latest, trade_date, required_cols, predict_fn, db_path, strategy_id
+            )
+            if table:
                 logger.info(
-                    "因子帧=%d latest=%d 可打分=%d 不完整=%d 写入=%d",
-                    len(frames), len(latest), stats["rows"], stats["incomplete"], stats["written"],
+                    "表内=%d 池=%d 可打分=%d 不完整=%d 写入=%d",
+                    len(table), len(pool), stats["rows"], stats["incomplete"], stats["written"],
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning("一轮失败：%s", exc)
@@ -270,7 +302,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pyz", default=os.getenv("QSG_SCORE_PYZ", "/home/liuhong/download/limit_up.pyz"))
     p.add_argument("--interval", type=float, default=float(os.getenv("QSG_SCORE_INTERVAL", "5")))
     p.add_argument("--strategy-id", default="", help="写入 strategy_score.strategy_id（默认空串）")
-    p.add_argument("--cursor-db", default=os.getenv("QSG_SCORE_CURSOR_DB"))
     p.add_argument("--once", action="store_true", help="只跑一轮后退出（测试/调试）")
     args = p.parse_args(argv)
 
@@ -281,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
     run(
         segment=args.segment, trade_date=args.trade_date, db_path=args.db,
         pyz=Path(args.pyz), interval=args.interval, strategy_id=args.strategy_id,
-        once=args.once, cursor_db=args.cursor_db,
+        once=args.once,
     )
     return 0
 

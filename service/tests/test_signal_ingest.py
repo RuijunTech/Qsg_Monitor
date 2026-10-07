@@ -277,7 +277,6 @@ def test_build_score_cmd(monkeypatch):
     monkeypatch.setattr(sig_mod, "QSG_SCORE_PYZ", "/x/limit_up.pyz")
     monkeypatch.setattr(sig_mod, "QSG_SCORE_INTERVAL", 5.0)
     monkeypatch.setattr(sig_mod, "QSG_SCORE_DB", "/x/imm.db")
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_CURSOR_DB", "/x/cursor_score.db")
     mgr = SignalIngestManager()
     mgr._date = "20260909"
     cmd = mgr._build_score_cmd()
@@ -288,7 +287,7 @@ def test_build_score_cmd(monkeypatch):
     assert cmd[cmd.index("--db") + 1] == "/x/imm.db"
     assert cmd[cmd.index("--pyz") + 1] == "/x/limit_up.pyz"
     assert cmd[cmd.index("--interval") + 1] == "5.0"
-    assert cmd[cmd.index("--cursor-db") + 1] == "/x/cursor_score.db"
+    assert "--cursor-db" not in cmd  # 覆盖式快照表：无游标
 
 
 def test_score_ready(tmp_path, monkeypatch):

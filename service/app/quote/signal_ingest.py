@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 from ..market.factor_store import update_factors
 from ..market.signal_update import apply_signals
+from ..persistence.factor_table_reader import FactorTableReader
 from ..persistence.persist_signals import persist_signals
 from ..persistence.shm_reader import ShmSignalReader
 
@@ -100,10 +101,6 @@ QSG_SCORE_INTERVAL = float(os.getenv("QSG_SCORE_INTERVAL", "5"))
 QSG_SCORE_DB = os.getenv(
     "QSG_SCORE_DB", os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
 )
-# worker 自己的游标库（不与 service 共用，避免两个读者互相推进游标）
-QSG_SCORE_CURSOR_DB = os.getenv(
-    "QSG_SCORE_CURSOR_DB", os.path.join(os.path.dirname(QSG_SCORE_DB) or ".", "shm_cursor_score.db")
-)
 # service 根目录（跑 worker 的 cwd，保证 `-m app.score.worker` 可导入）
 _SERVICE_DIR = str(Path(__file__).resolve().parents[2])
 
@@ -141,7 +138,7 @@ class SignalIngestManager:
         self._factor_proc: asyncio.subprocess.Process | None = None
         self._poll_task: asyncio.Task | None = None
         self._reader = ShmSignalReader(QUOTE_INGEST_SEGMENT)
-        self._factor_reader = ShmSignalReader(QSG_FACTOR_SEGMENT)
+        self._factor_reader = FactorTableReader(QSG_FACTOR_SEGMENT)
         self._score_proc: asyncio.subprocess.Process | None = None
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
         self._factor_signals = [s.strip() for s in QSG_SIGNAL_LIVE_SIGNALS.split(",") if s.strip()]
@@ -282,8 +279,6 @@ class SignalIngestManager:
             "--pyz", QSG_SCORE_PYZ,
             "--interval", str(QSG_SCORE_INTERVAL),
         ]
-        if QSG_SCORE_CURSOR_DB:
-            cmd += ["--cursor-db", QSG_SCORE_CURSOR_DB]
         return cmd
 
     # ── 游标 / 段清理 ──────────────────────────────────────────
@@ -368,7 +363,6 @@ class SignalIngestManager:
         # 链路二：qsg-signal-live（自己 spawn market-ingest）
         if self._factor_binary_ready():
             self._reset_segment(QSG_FACTOR_SEGMENT)
-            self._factor_reader.reset_cursor()
             await self._spawn_factor(mode)
             started = True
         else:
@@ -489,10 +483,11 @@ class SignalIngestManager:
 
     async def _poll_factors(self) -> None:
         try:
-            signals = await asyncio.to_thread(self._factor_reader.read_signals, 5000)
-            if signals:
+            table = await asyncio.to_thread(self._factor_reader.read_all)
+            if table:
+                signals = list(table.values())
                 n = await asyncio.to_thread(update_factors, signals)
-                # 样例（最多 3 条）便于在服务日志确认因子落地（完整值见 [qsg-signal-live] 日志）
+                # 样例（最多 3 条）便于在服务日志确认因子落地
                 samples = []
                 for sig in signals[:3]:
                     vals = {k: v for k, v in sig.get("values", [])}
@@ -500,8 +495,8 @@ class SignalIngestManager:
                         f"{sig.get('name')}/{sig.get('symbol')} value={vals.get('value')}"
                     )
                 logger.info(
-                    "signal ingest: 因子更新 %d 条（本批 %d），示例：%s",
-                    n, len(signals), "; ".join(samples),
+                    "signal ingest: 因子快照 %d 条（去重键 %d），示例：%s",
+                    len(signals), len(table), "; ".join(samples),
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 读因子失败 %s", exc)
@@ -517,9 +512,9 @@ class SignalIngestManager:
 
     async def _drain_factors_once(self) -> None:
         try:
-            signals = await asyncio.to_thread(self._factor_reader.read_signals, 5000)
-            if signals:
-                await asyncio.to_thread(update_factors, signals)
+            table = await asyncio.to_thread(self._factor_reader.read_all)
+            if table:
+                await asyncio.to_thread(update_factors, list(table.values()))
         except Exception:  # noqa: BLE001
             pass
 
@@ -583,10 +578,9 @@ class SignalIngestManager:
             "signal ingest: qsg-signal-live 退出（rc=%s），%.0fs 后重启（窗口内第 %d 次）",
             self._factor_proc.returncode, backoff, len(self._factor_restarts),
         )
-        # 宿主重启 = 段重建 + 全天重放：关旧 mmap、清段、重置游标、重新拉起
+        # 宿主重启 = 因子表重建 + 全天重放：关旧 mmap、清段、重新拉起
         self._factor_reader.close()
         self._reset_segment(QSG_FACTOR_SEGMENT)
-        self._factor_reader.reset_cursor()
         await self._spawn_factor(self._mode)
         await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
 

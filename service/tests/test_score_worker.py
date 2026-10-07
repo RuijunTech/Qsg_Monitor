@@ -105,3 +105,18 @@ def test_segment_uid_missing_and_present(tmp_path):
     assert w.segment_uid(str(f)) is None
     f.write_text("/qsg_1_2\n")
     assert w.segment_uid(str(f)) == "/qsg_1_2"
+
+
+def test_board_pool_union_and_missing_tables(tmp_path):
+    import sqlite3
+    db = tmp_path / "imm.db"
+    c = sqlite3.connect(db)
+    for t in w.BOARD_TABLES:
+        c.execute(f"CREATE TABLE {t} (trade_date TEXT, ts_code TEXT)")
+    c.execute("INSERT INTO first_board_intraday_snapshot VALUES ('20260910','000001.SZ')")
+    c.execute("INSERT INTO capacity_mode_snapshot VALUES ('20260910','600000.SH')")
+    c.execute("INSERT INTO first_board_intraday_snapshot VALUES ('20260909','999999.SZ')")  # 其它日期
+    c.commit(); c.close()
+    assert w.board_pool(str(db), "20260910") == {"000001.SZ", "600000.SH"}
+    # 表不存在 / 库不存在 → 返回空集合，不抛
+    assert w.board_pool(str(tmp_path / "missing.db"), "20260910") == set()
