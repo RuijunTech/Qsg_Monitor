@@ -483,7 +483,9 @@ class SignalIngestManager:
 
     async def _poll_factors(self) -> None:
         try:
-            table = await asyncio.to_thread(self._factor_reader.read_all)
+            # 增量：只读自上一拍以来 ver 变化的槽（read_all 的全量语义留给
+            # score worker 做截面排名，不可替代）。首次调用仍为全量。
+            table = await asyncio.to_thread(self._factor_reader.read_changed)
             if table:
                 signals = list(table.values())
                 n = await asyncio.to_thread(update_factors, signals)
@@ -512,7 +514,8 @@ class SignalIngestManager:
 
     async def _drain_factors_once(self) -> None:
         try:
-            table = await asyncio.to_thread(self._factor_reader.read_all)
+            # 收尾同样用增量：未变化的槽已在 _latest 里，无需重读全表。
+            table = await asyncio.to_thread(self._factor_reader.read_changed)
             if table:
                 await asyncio.to_thread(update_factors, list(table.values()))
         except Exception:  # noqa: BLE001
