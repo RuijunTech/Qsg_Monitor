@@ -165,7 +165,7 @@ def _rebuild_sector_engine(today: str) -> None:
 
         token = load_token()
         client = TushareClient(token)
-        window_days = int(os.getenv("SECTOR_WINDOW", "10"))
+        window_days = int(os.getenv("SECTOR_WINDOW", "3"))
         trade_dates = client.get_trade_dates("20260101", today, n=5)
         if not trade_dates:
             logger.warning("context: 题材重建无交易日 today=%s", today)

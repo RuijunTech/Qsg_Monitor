@@ -6,7 +6,7 @@ Usage::
     from app.sector.tushare_client import TushareClient
 
     with TushareClient(token) as client:
-        tw = TopicWindow.build(client, today="20260910", window_days=10)
+        tw = TopicWindow.build(client, today="20260910", window_days=3)
         members = tw.get_members("000025.KP")
         topics  = tw.get_topics_for_stock("000001.SZ")
 """
@@ -18,6 +18,13 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .tushare_client import TushareClient
+
+
+#: kpl_concept_cons 单次请求上限（Tushare 硬限制 3000，传更大的 limit 也无效）
+KPL_PAGE_SIZE = 3000
+
+#: 翻页安全上限（防上游异常一直返回满页导致死循环）
+KPL_MAX_PAGES = 200
 
 
 @dataclass
@@ -41,7 +48,7 @@ class TopicWindow:
         cls,
         client: "TushareClient",
         today: str,
-        window_days: int = 10,
+        window_days: int = 3,
     ) -> "TopicWindow":
         """拉取近 window_days 个交易日的题材数据，去重后构建窗口。
 
@@ -49,6 +56,7 @@ class TopicWindow:
         「窗口内最近一个**真的有数据**的交易日」为准：当日 ``kpl_concept_cons``
         要 18:30 后才发布（节假日/非交易日同理无数据），直接用 ``today`` 会让
         全部题材 active=False，题材列与题材指数随之全空。
+        单日按 ``limit/offset`` 翻页取全（见 `_fetch_kpl_day`）；
         成分股跨日取并集，题材元数据以最近一次出现为准。
         """
         tw = cls()
@@ -59,11 +67,7 @@ class TopicWindow:
         active_date: str | None = None
 
         for date in dates:  # 降序：最新日期优先
-            rows: list[dict] = client.fetch(
-                "kpl_concept_cons",
-                {"trade_date": date},
-                "ts_code,name,con_code,hot_num,desc",
-            )
+            rows = _fetch_kpl_day(client, date)
             if active_date is None and rows:
                 active_date = date  # 首个非空交易日即活跃判定日
             _process_rows(tw.topics, rows, date, active_date or today, today_topics)
@@ -92,6 +96,25 @@ class TopicWindow:
 # ------------------------------------------------------------------
 # 私有辅助函数（保持每个函数 <50 行）
 # ------------------------------------------------------------------
+
+
+def _fetch_kpl_day(client: "TushareClient", date: str) -> list[dict]:
+    """分页拉取单个交易日的全部 ``kpl_concept_cons`` 行。
+
+    单次请求上限 :data:`KPL_PAGE_SIZE` 行；用 ``limit/offset`` 逐页取全，
+    否则每天只能拿到前 3000 行（约 56/250 个概念），后续概念被静默丢弃。
+    """
+    rows: list[dict] = []
+    for page in range(KPL_MAX_PAGES):
+        chunk: list[dict] = client.fetch(
+            "kpl_concept_cons",
+            {"trade_date": date, "limit": KPL_PAGE_SIZE, "offset": page * KPL_PAGE_SIZE},
+            "ts_code,name,con_code,hot_num,desc",
+        )
+        rows.extend(chunk)
+        if len(chunk) < KPL_PAGE_SIZE:
+            break
+    return rows
 
 
 def _process_rows(

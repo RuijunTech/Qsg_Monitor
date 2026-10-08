@@ -66,7 +66,7 @@ def build_sector_engine():
     """
     盘前初始化 SectorEngine。
     所需：TUSHARE_TOKEN 或 ~/.tushare_token
-    可选：SECTOR_TODAY（今日日期 YYYYMMDD）, SECTOR_WINDOW（窗口天数，默认10）
+    可选：SECTOR_TODAY（今日日期 YYYYMMDD）, SECTOR_WINDOW（窗口天数，默认3）
     失败时返回 None，服务仍可启动，/sector/* 接口返回 503。
     """
     try:
@@ -77,7 +77,7 @@ def build_sector_engine():
 
         token  = load_token()
         client = TushareClient(token)
-        window_days = int(os.getenv("SECTOR_WINDOW", "10"))
+        window_days = int(os.getenv("SECTOR_WINDOW", "3"))
         today = os.getenv("SECTOR_TODAY", "")
         if not today:
             # 用「今天」（Asia/Shanghai）而非 trade_cal 的最后交易日：

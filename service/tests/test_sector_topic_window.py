@@ -1,7 +1,7 @@
 """Tests for TopicWindow — 近10天题材滑动窗口。"""
 import pytest
 from unittest.mock import MagicMock
-from app.sector.topic_window import TopicWindow
+from app.sector.topic_window import KPL_PAGE_SIZE, TopicWindow
 
 MOCK_TRADE_DATES = [
     "20260910", "20260909", "20260908", "20260907", "20260904",
@@ -94,6 +94,25 @@ def test_all_dates_empty_keeps_everything_inactive():
     tw = TopicWindow.build(client, today="20261008", window_days=2)
     assert tw.topics == {}
     assert tw.active_topics() == []
+
+
+def test_paging_fetches_all_rows():
+    """单日满一页时按 limit/offset 翻页取全（否则每天只拿到前 3000 行）。"""
+    client = MagicMock()
+    client.get_trade_dates.return_value = ["20260910"]
+    page1 = _make_kpl_rows("20260910", [
+        ("000001.KP", "A", f"{i:06d}.SZ", 1, "d") for i in range(KPL_PAGE_SIZE)
+    ])
+    page2 = _make_kpl_rows("20260910", [
+        ("000002.KP", "B", f"{i:06d}.SZ", 1, "d") for i in range(5)
+    ])
+    client.fetch.side_effect = [page1, page2]
+
+    tw = TopicWindow.build(client, today="20260910", window_days=1)
+    assert set(tw.topics) == {"000001.KP", "000002.KP"}
+    assert len(client.fetch.call_args_list) == 2
+    assert client.fetch.call_args_list[0].args[1]["offset"] == 0
+    assert client.fetch.call_args_list[1].args[1]["offset"] == KPL_PAGE_SIZE
 
 
 def test_stock_topics_inverted_index():
