@@ -14,3 +14,8 @@ export const pctColor = (value: number | null | undefined) =>
 
 export const fmt = (value: number | null | undefined, suffix = '') =>
   value == null || Number.isNaN(value) ? '-' : `${value.toFixed(2)}${suffix}`;
+
+// 封板概率（seal_prob）后端是 [0,1] 的概率值（如 0.5589 表示 55.89%），
+// 展示时需 ×100，不能和其它已是百分数的字段（pct_chg / auction_pct）一样直接拼 '%'。
+export const fmtProb = (value: number | null | undefined) =>
+  value == null || Number.isNaN(value) ? '-' : `${(value * 100).toFixed(2)}%`;

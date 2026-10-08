@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import type { BoardRow, BoardTableData } from '@/lib/boardTypes';
-import { fmt, pctColor } from './theme';
+import { fmt, fmtProb, pctColor } from './theme';
 
 export type ContentField = 'reason' | 'news';
 
@@ -58,7 +58,7 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
               <td className="px-2 py-2 font-mono">{amount(row.amount)}</td>
               <td className="px-2 py-2 font-mono">{amount(row.float_mv)}</td>
               <td className="px-2 py-2 font-mono">{fmt(row.score)}</td>
-              <td className="px-2 py-2 font-mono">{fmt(row.seal_prob, '%')}</td>
+              <td className="px-2 py-2 font-mono">{fmtProb(row.seal_prob)}</td>
               <td className="max-w-[130px] truncate px-2 py-2 text-slate-600" title={row.topics?.join(' / ') || ''}>{row.topics?.join(' / ') || '-'}</td>
               <td className="max-w-[230px] truncate px-2 py-2 text-slate-600" title={content || ''}>{content || '-'}</td>
             </tr>;
