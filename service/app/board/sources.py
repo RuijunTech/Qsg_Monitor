@@ -538,7 +538,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
     scores = load_strategy_scores(trade_date)
 
     watch: set[str] = set(prev_limit) | set(auction) | set(status)
-    watch |= {ts for ts, _ in scores}
+    watch |= set(scores)  # load_strategy_scores 返回 {ts_code: {...}}（值为 dict，不是二元组）
     for ts, snap in snapshot.items():
         upper = _number(snap.get("upper_limit")) or 0.0
         price = _number(snap.get("price")) or 0.0
@@ -563,7 +563,7 @@ def _build_facts(
     day_prices: dict[str, dict[str, float | None]],
     snapshot: dict[str, dict[str, Any]],
     float_mv: dict[str, float],
-    scores: dict[tuple[str, str], dict[str, float | None]],
+    scores: dict[str, dict[str, float | None]],
     events: dict[str, dict[str, Any]],
 ) -> BoardFacts:
     """合并单只标的的各来源字段（降级链见 §3）。"""

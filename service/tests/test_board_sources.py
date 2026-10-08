@@ -418,3 +418,30 @@ def test_load_float_shares_ignores_non_positive(monkeypatch):
 
     monkeypatch.setattr(sector_state, "sector_engine", _Engine(), raising=False)
     assert sources.load_float_shares() == {"A.SZ": pytest.approx(1e6)}
+
+
+def test_collect_accepts_strategy_score_rows(monkeypatch, tmp_path):
+    """回归：strategy_score 有当日行时 collect() 不得崩。
+
+    此前 ``collect()`` 里写的是 ``{ts for ts, _ in scores}``，而 ``load_strategy_scores``
+    返回 ``{ts_code: {...}}``——迭代出来是字符串 key，解包成二元组直接 ValueError。
+    该 bug 只在「当日有分」时触发（09:38 分之前 strategy_score 为空，所以一直没暴露），
+    导致 ``GET /board/panels`` 500；SSE 路径不经过 ``collect()`` 故不受影响。
+    """
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES (?, '000001.SZ', '', 88.0, 76.5, '2026-10-08T10:00:00')",
+        (sources.today(),),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(sources, "load_market_snapshot", lambda: {})
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {})
+
+    facts = sources.collect(sources.today())          # 不得抛异常
+    row = next(item for item in facts if item.ts_code == "000001.SZ")   # 有分也应进关注集合
+    assert row.strategy_scores == {"score": 88.0, "seal_prob": 76.5}
