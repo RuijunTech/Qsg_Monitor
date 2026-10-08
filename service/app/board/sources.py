@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -439,53 +440,110 @@ def load_topics(ts_code: str) -> list[str]:
     return [name for _, name in scored[:3]]
 
 
-def load_event_contexts(ts_codes: Iterable[str]) -> dict[str, dict[str, Any]]:
-    """事件上下文（异动原因 / 新闻 / 概念降级源）。产出方：外部事件库 events.db。
+# ── 事件库：整表读一次 + 进程内 TTL 缓存 ────────────────────────────────────────
+# 为什么要缓存：``EVENTS_DB`` 在 NFS 上（``/nas``，hard 挂载）。按 code 列表查会退化成
+# 「每个代码一次随机索引探测」，每次探测经 NFS 约 20ms——实测 ``IN(100)`` 3.6s、
+# ``IN(1000)`` 27s，且重复调用同样慢（不是冷缓存）。而看板每拍要为一拍的全部标的
+# 查 6 次（6 张表），推流节拍因此从设计的 0.5s 掉到 4~6s（app 进程 CPU 67%、
+# iowait 12%）。改为「整表顺序读一次（实测 ~10s）+ 进程内缓存」后，每次调用只剩
+# 内存查表。
+#
+# 缓存键含 ``(路径, mtime_ns, size)``：库被更新/替换时自动失效。TTL 只作为「最长
+# 陈旧时间」的兜底（事件库按日/小时更新）。读整表是阻塞的——调用方在
+# ``asyncio.to_thread``（看板广播）或线程池（同步端点）里，不会阻塞事件循环。
+EVENTS_CACHE_TTL = float(os.getenv("BOARD_EVENTS_CACHE_TTL", "600"))
 
-    返回 ``{ts_code: {"topics": [...], "reason": str|None, "news": str|None}}``。
+_events_cache: tuple[tuple[str, int, int], float, dict[str, list[dict[str, Any]]]] | None = None
+
+
+def _events_db_key() -> tuple[str, int, int] | None:
+    """事件库身份（路径 + mtime_ns + 大小）；不存在/不可访问返回 None。"""
+    try:
+        st = EVENTS_DB.stat()
+    except OSError:
+        return None
+    return (str(EVENTS_DB), st.st_mtime_ns, st.st_size)
+
+
+def _load_events_by_code() -> dict[str, list[dict[str, Any]]]:
+    """整表读事件库 → ``{code: [行, ...]}``（组内按 calendar_day 降序）。
+
+    过滤条件与旧查询一致：``main_id = primary_main_id OR main_id IS NULL``（只取主事件，
+    排除从事件）。列缺失时按实际存在的列取（旧实现同款容错）。失败时返回上次缓存
+    （没有则空），避免库不可用时每次调用都去撞 NFS。
     """
-    codes = [code for code in dict.fromkeys(ts_codes) if code]
-    if not codes or not EVENTS_DB.exists():
+    global _events_cache
+    now = time.monotonic()
+    key = _events_db_key()
+    if _events_cache is not None:
+        cached_key, expires_at, data = _events_cache
+        if key is not None and cached_key == key and now < expires_at:
+            return data
+    if key is None:  # 库不存在：缓存空结果，别每次调用都 stat+连库
+        _events_cache = (("", 0, 0), now + EVENTS_CACHE_TTL, {})
         return {}
-    placeholders = ",".join("?" for _ in codes)
+
     try:
         conn = sqlite3.connect(EVENTS_DB)
         conn.row_factory = sqlite3.Row
         try:
             columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(event_stocks)")}
             if "code" not in columns:
+                _events_cache = (key, now + EVENTS_CACHE_TTL, {})
                 return {}
             picked = [c for c in ("code", "topic_name", "calendar_day", "layer", "reason", "title") if c in columns]
             rows = conn.execute(
-                f"SELECT {', '.join(picked)} FROM event_stocks WHERE code IN ({placeholders}) "
-                "AND (main_id = primary_main_id OR main_id IS NULL) "
-                "ORDER BY calendar_day DESC",
-                tuple(codes),
+                f"SELECT {', '.join(picked)} FROM event_stocks "
+                "WHERE main_id = primary_main_id OR main_id IS NULL"
             ).fetchall()
         finally:
             conn.close()
     except (sqlite3.Error, OSError) as exc:
         logger.warning("board: 读取 events.db 失败: %s", exc)
-        return {}
+        return _events_cache[2] if _events_cache else {}
 
-    contexts: dict[str, dict[str, Any]] = {}
+    by_code: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         data = dict(row)
         ts_code = str(data.get("code") or "")
-        if not ts_code:
+        if ts_code:
+            by_code.setdefault(ts_code, []).append(data)
+    for items in by_code.values():
+        items.sort(key=lambda d: str(d.get("calendar_day") or ""), reverse=True)
+    _events_cache = (key, now + EVENTS_CACHE_TTL, by_code)
+    return by_code
+
+
+def load_event_contexts(ts_codes: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """事件上下文（异动原因 / 新闻 / 概念降级源）。产出方：外部事件库 events.db。
+
+    返回 ``{ts_code: {"topics": [...], "reason": str|None, "news": str|None}}``；
+    只有事件库里存在行的代码才出现（哪怕三个字段都是空）。数据取自进程内缓存，
+    见 `_load_events_by_code`。
+    """
+    codes = [code for code in dict.fromkeys(ts_codes) if code]
+    if not codes:
+        return {}
+    by_code = _load_events_by_code()
+
+    contexts: dict[str, dict[str, Any]] = {}
+    for ts_code in codes:
+        code_rows = by_code.get(ts_code)
+        if not code_rows:
             continue
         context = contexts.setdefault(ts_code, {"topics": [], "reason": None, "news": None})
-        if context["reason"] and context["news"] and len(context["topics"]) >= 3:
-            continue  # 该标的字段已取满（按 calendar_day 降序，先到即最新）
-        layer = str(data.get("layer") or "").strip()
-        if layer and layer not in context["topics"] and len(context["topics"]) < 3:
-            context["topics"].append(layer)
-        if context["reason"] is None and data.get("reason"):
-            context["reason"] = str(data["reason"]).strip() or None
-        if context["news"] is None:
-            title = data.get("title") or data.get("topic_name")
-            if title:
-                context["news"] = _format_news(str(title), data.get("calendar_day"))
+        for data in code_rows:  # 按 calendar_day 降序，先到即最新
+            if context["reason"] and context["news"] and len(context["topics"]) >= 3:
+                break  # 该标的字段已取满
+            layer = str(data.get("layer") or "").strip()
+            if layer and layer not in context["topics"] and len(context["topics"]) < 3:
+                context["topics"].append(layer)
+            if context["reason"] is None and data.get("reason"):
+                context["reason"] = str(data["reason"]).strip() or None
+            if context["news"] is None:
+                title = data.get("title") or data.get("topic_name")
+                if title:
+                    context["news"] = _format_news(str(title), data.get("calendar_day"))
     return contexts
 
 

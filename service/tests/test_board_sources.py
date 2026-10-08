@@ -445,3 +445,116 @@ def test_collect_accepts_strategy_score_rows(monkeypatch, tmp_path):
     facts = sources.collect(sources.today())          # 不得抛异常
     row = next(item for item in facts if item.ts_code == "000001.SZ")   # 有分也应进关注集合
     assert row.strategy_scores == {"score": 88.0, "seal_prob": 76.5}
+
+
+# ── 事件库：整表读 + 进程内 TTL 缓存（EVENTS_DB 在 NFS 上，按 code 探测 ≈20ms/码）──
+
+_EVENT_DDL = (
+    "CREATE TABLE event_stocks (code TEXT, topic_name TEXT, calendar_day TEXT, layer TEXT,"
+    " reason TEXT, title TEXT, main_id TEXT, primary_main_id TEXT)"
+)
+
+
+def _events_db(path, rows) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute(_EVENT_DDL)
+    conn.executemany("INSERT INTO event_stocks VALUES (?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+
+
+def _counting_sqlite(monkeypatch):
+    """包装 sources.sqlite3 以统计 connect 次数（验证缓存命中）。"""
+
+    class _Proxy:
+        def __init__(self, real):
+            self._real = real
+            self.connects = 0
+
+        def connect(self, *args, **kwargs):
+            self.connects += 1
+            return self._real.connect(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    proxy = _Proxy(sqlite3)
+    monkeypatch.setattr(sources, "sqlite3", proxy)
+    return proxy
+
+
+def test_events_table_is_read_once_within_ttl(monkeypatch, tmp_path):
+    """一拍内多次调用只读库一次（看板每拍要为 6 张表各查一次事件库）。"""
+    db = tmp_path / "events.db"
+    _events_db(db, [("000001.SZ", "题材A", "2026-09-15", "半导体", "行业利好", "订单事件", "m1", "m1")])
+    monkeypatch.setattr(sources, "EVENTS_DB", db)
+    proxy = _counting_sqlite(monkeypatch)
+
+    first = sources.load_event_contexts(["000001.SZ"])
+    second = sources.load_event_contexts(["000001.SZ", "000002.SZ"])
+    assert proxy.connects == 1                       # 第 2 次命中缓存
+    assert first["000001.SZ"]["reason"] == "行业利好"
+    assert "000002.SZ" not in second
+
+    monkeypatch.setattr(sources, "EVENTS_CACHE_TTL", 0.0)   # TTL 归零 → 每次重读
+    monkeypatch.setattr(sources, "_events_cache", None)     # 清掉上面那次（其到期时间按 600s 写好了）
+    sources.load_event_contexts(["000001.SZ"])
+    sources.load_event_contexts(["000001.SZ"])
+    assert proxy.connects == 3
+
+
+def test_events_cache_refreshes_when_db_changes(monkeypatch, tmp_path):
+    """库被更新（mtime/size 变）→ 缓存自动失效，不必等 TTL。"""
+    db = tmp_path / "events.db"
+    _events_db(db, [("000001.SZ", "题材A", "2026-09-15", "半导体", "行业利好", "订单事件", "m1", "m1")])
+    monkeypatch.setattr(sources, "EVENTS_DB", db)
+    assert sources.load_event_contexts(["000002.SZ"]) == {}
+
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO event_stocks VALUES ('000002.SZ','题材B','2026-09-16','算力','公告','公告标题','m2','m2')"
+    )
+    conn.commit()
+    conn.close()
+
+    assert sources.load_event_contexts(["000002.SZ"])["000002.SZ"]["topics"] == ["算力"]
+
+
+def test_events_keeps_codes_with_empty_fields(monkeypatch, tmp_path):
+    """有行但三字段全空 → 仍要出现在返回值里（与旧实现一致，避免语义漂移）。"""
+    db = tmp_path / "events.db"
+    _events_db(db, [("000001.SZ", None, "2026-09-15", None, None, None, "m1", "m1")])
+    monkeypatch.setattr(sources, "EVENTS_DB", db)
+    assert sources.load_event_contexts(["000001.SZ"])["000001.SZ"] == {
+        "topics": [], "reason": None, "news": None
+    }
+
+
+def test_events_prefers_newest_by_calendar_day(monkeypatch, tmp_path):
+    """按 calendar_day 降序：reason/news 取最新，topics 取最近 3 个且去重。"""
+    db = tmp_path / "events.db"
+    _events_db(db, [
+        ("000001.SZ", "旧题材", "2026-09-01", "旧层", "旧原因", "旧标题", "m1", "m1"),
+        ("000001.SZ", "新题材", "2026-09-15", "新层", "新原因", "新标题", "m1", "m1"),
+        ("000001.SZ", "题材C", "2026-09-10", "层C", None, None, "m1", "m1"),
+        ("000001.SZ", "题材D", "2026-09-09", "层D", None, None, "m1", "m1"),
+        ("000001.SZ", "题材E", "2026-09-08", "层E", None, None, "m1", "m1"),
+    ])
+    monkeypatch.setattr(sources, "EVENTS_DB", db)
+    ctx = sources.load_event_contexts(["000001.SZ"])["000001.SZ"]
+    assert ctx["reason"] == "新原因"
+    assert ctx["news"].startswith("新标题")
+    assert ctx["topics"] == ["新层", "层C", "层D"]
+
+
+def test_events_sub_rows_are_ignored(monkeypatch, tmp_path):
+    """``main_id != primary_main_id`` 的从事件不参与（只取主事件）。"""
+    db = tmp_path / "events.db"
+    _events_db(db, [
+        ("000001.SZ", "从题材", "2026-09-15", "从层", "从原因", "从标题", "m-sub", "m-main"),
+        ("000001.SZ", "主题材", "2026-09-14", "主层", "主原因", "主标题", "m-main", "m-main"),
+    ])
+    monkeypatch.setattr(sources, "EVENTS_DB", db)
+    ctx = sources.load_event_contexts(["000001.SZ"])["000001.SZ"]
+    assert ctx["reason"] == "主原因"
+    assert ctx["topics"] == ["主层"]
