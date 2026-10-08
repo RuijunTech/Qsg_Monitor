@@ -21,7 +21,11 @@ else
     UVICORN="uvicorn"
 fi
 
-$UVICORN app.main:app --host 0.0.0.0 --port "${PORT:-7001}" --reload \
+# --reload-dir app：只监视 app/ 下的 .py。默认监视整个 service/（含 tests/、
+# .venv/）——改测试/装依赖也会触发 reload，而每次 reload 都会连带重启因子链路
+# （qsg-signal-live + market-ingest），代价是「全天重放」≈100 分钟（今天实测：盘中
+# 改 4 次代码 → 4 次重放，得分滞后 3~4 小时）。
+$UVICORN app.main:app --host 0.0.0.0 --port "${PORT:-7001}" --reload --reload-dir app \
     >> "$LOG_DIR/backend-dev.log" 2>&1 &
 BACKEND_PID=$!
 echo "  后端 PID=$BACKEND_PID  http://localhost:${PORT:-7001}"
