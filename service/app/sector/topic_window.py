@@ -45,8 +45,10 @@ class TopicWindow:
     ) -> "TopicWindow":
         """拉取近 window_days 个交易日的题材数据，去重后构建窗口。
 
-        ``get_trade_dates`` 返回降序列表，fetch 按该顺序调用，
-        today（列表第一项）的数据用于设置 active 标志。
+        ``get_trade_dates`` 返回降序列表，fetch 按该顺序调用。active 以
+        「窗口内最近一个**真的有数据**的交易日」为准：当日 ``kpl_concept_cons``
+        要 18:30 后才发布（节假日/非交易日同理无数据），直接用 ``today`` 会让
+        全部题材 active=False，题材列与题材指数随之全空。
         成分股跨日取并集，题材元数据以最近一次出现为准。
         """
         tw = cls()
@@ -54,6 +56,7 @@ class TopicWindow:
             start="20260101", end=today, n=window_days
         )
         today_topics: set[str] = set()
+        active_date: str | None = None
 
         for date in dates:  # 降序：最新日期优先
             rows: list[dict] = client.fetch(
@@ -61,7 +64,9 @@ class TopicWindow:
                 {"trade_date": date},
                 "ts_code,name,con_code,hot_num,desc",
             )
-            _process_rows(tw.topics, rows, date, today, today_topics)
+            if active_date is None and rows:
+                active_date = date  # 首个非空交易日即活跃判定日
+            _process_rows(tw.topics, rows, date, active_date or today, today_topics)
 
         tw.stock_topics = _build_inverted_index(tw.topics)
         return tw
@@ -80,7 +85,7 @@ class TopicWindow:
         return self.stock_topics.get(con_code, [])
 
     def active_topics(self) -> list[str]:
-        """返回当日活跃题材的 ts_code 列表（已排序）。"""
+        """返回活跃题材的 ts_code 列表（已排序；活跃日见 ``build()``）。"""
         return sorted(ts for ts, m in self.topics.items() if m["active"])
 
 
@@ -93,10 +98,10 @@ def _process_rows(
     topics: dict[str, dict],
     rows: list[dict],
     date: str,
-    today: str,
+    active_date: str,
     today_topics: set[str],
 ) -> None:
-    """将单日 rows 合并进 topics，并记录 today_topics。"""
+    """将单日 rows 合并进 topics，并记录 active_date 当天的题材。"""
     for r in rows:
         ts = r["ts_code"]
         con = r["con_code"]
@@ -118,11 +123,11 @@ def _process_rows(
                 "desc":    r.get("desc") or "",
             }
 
-        if date == today:
+        if date == active_date:
             today_topics.add(ts)
 
-    # 标记活跃状态（每次处理今日数据后刷新）
-    if date == today:
+    # 标记活跃状态（处理活跃日数据时刷新）
+    if date == active_date:
         for ts in today_topics:
             if ts in topics:
                 topics[ts]["active"] = True

@@ -64,6 +64,38 @@ def test_active_flag():
     assert tw.topics["000999.KP"]["active"] is False
 
 
+def test_active_falls_back_to_latest_date_with_data():
+    """today 无数据（盘中 kpl 未发布）时，active 回退到窗口内最近一个有数据的交易日。"""
+    client = MagicMock()
+    client.get_trade_dates.return_value = ["20261008", "20260930", "20260929"]
+
+    today_empty: list[dict] = []  # 20261008（当日，18:30 后才发布）
+    day_prev = _make_kpl_rows("20260930", [
+        ("000111.KP", "化债概念", "002547.SZ", 525, "d"),
+    ])
+    day_before = _make_kpl_rows("20260929", [
+        ("000111.KP", "化债概念", "002547.SZ", 500, "d"),
+        ("000999.KP", "旧题材", "000002.SZ", 300, "d"),
+    ])
+    client.fetch.side_effect = [today_empty, day_prev, day_before]
+
+    tw = TopicWindow.build(client, today="20261008", window_days=3)
+    assert tw.topics["000111.KP"]["active"] is True   # 回退到 20260930
+    assert tw.topics["000999.KP"]["active"] is False  # 仅更早日期出现
+    assert tw.active_topics() == ["000111.KP"]
+
+
+def test_all_dates_empty_keeps_everything_inactive():
+    """窗口内全部交易日都无数据时，不留任何 active（不编造）。"""
+    client = MagicMock()
+    client.get_trade_dates.return_value = ["20261008", "20260930"]
+    client.fetch.return_value = []
+
+    tw = TopicWindow.build(client, today="20261008", window_days=2)
+    assert tw.topics == {}
+    assert tw.active_topics() == []
+
+
 def test_stock_topics_inverted_index():
     """股票→题材的倒排索引正确。"""
     client = MagicMock()
