@@ -20,6 +20,7 @@ import logging
 import os
 
 from . import sources
+from . import state as board_state
 from ._snapshot_common import metrics_from_tables
 from .capacity_mode import build_panels as build_capacity_mode_panels
 from .consecutive_auction import build_panels as build_consecutive_auction_panels
@@ -83,6 +84,7 @@ class BoardBroadcaster:
         self._latest: str | None = None  # 最近一帧（序列化 JSON）
         self._latest_hash: str | None = None
         self._task: asyncio.Task | None = None
+        self._last_gen = -1  # 上次构建时的看板代次（不变=数据未变，跳过构建）
 
     def subscribe(self) -> asyncio.Queue[str]:
         """注册一个订阅队列；有最近帧时立即入队补发（新连接不用等下一拍）。"""
@@ -122,9 +124,15 @@ class BoardBroadcaster:
             # 避免首个用户连接后干等。
             if not self._subscribers and self._latest is not None:
                 continue
+            # 看板数据未变（写入侧无 bump）→ 跳过构建，省掉 6 张表的 SQLite 读。
+            # latest is None（刚启动）时无条件构建一次，预热 SQLite 冷缓存。
+            gen = board_state.generation()
+            if gen == self._last_gen and self._latest is not None:
+                continue
             try:
-                # 6 个 builder 是同步 SQLite 读，放线程池避免阻塞事件循环（0.5s 一拍）
+                # 6 个 builder 是同步 SQLite 读，放线程池避免阻塞事件循环
                 payload = await asyncio.to_thread(build_panels)
+                self._last_gen = gen
             except Exception:  # noqa: BLE001
                 logger.warning("board broadcast: 本拍构建失败，跳过", exc_info=True)
                 continue

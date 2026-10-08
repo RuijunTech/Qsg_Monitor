@@ -51,6 +51,21 @@ def read_snapshots() -> dict[str, dict[str, Any]]:
         reader.close()
 
 
+def market_tick_count() -> int:
+    """行情快照累计 tick 数（“有没有新行情推送”的廉价信号）。
+
+    只读 shm Meta（单次 struct.unpack），随每条 tick 单调 +1；没有新行情时不变。
+    段不可用返回 -1（调用方应据此**不跳过**）。每次 open/close，规避段重建后 mmap 失效。
+    """
+    reader = MarketSnapshotReader(SNAPSHOT_SEGMENT)
+    if not reader.open():
+        return -1
+    try:
+        return reader.tick_count()
+    finally:
+        reader.close()
+
+
 def write_auction_snapshot(
     table: str,
     trade_date: str,
