@@ -210,6 +210,39 @@ def load_float_mv() -> dict[str, float]:
     return result
 
 
+def load_float_shares() -> dict[str, float]:
+    """流通股本（股）。来源同 `load_float_mv`：Tushare `daily_basic.float_share`（万股）。"""
+    from ..sector import state as sector_state
+
+    engine = sector_state.sector_engine
+    data = getattr(getattr(engine, "hist_cache", None), "data", None)
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, float] = {}
+    for ts_code, hist in data.items():
+        share = _number(getattr(hist, "float_share", None))
+        if share and share > 0:
+            result[ts_code] = share * WAN_YUAN
+    return result
+
+
+def intraday_float_mv(
+    base_mv: float | None, shares: float | None, price: float | None
+) -> float | None:
+    """当日流通市值（元）= 流通股本 × 最新价。
+
+    `daily_basic` 是 EOD 数据，当日盘中拿不到（Tushare 要收盘后才发布），不现算就会
+    拿上一交易日的市值充数；实测偏差 = −涨幅/(1+涨幅)（涨停股偏低 9.09%、20cm
+    偏低 16.67%）。
+
+    `base_mv` = 基准日（最近一个已发布日）的 circ_mv，作为**无股本/无现价时的回落值**。
+    回落而不是留空：留空会让 capacity_mode 的 `>= 50亿` 筛选把标的整表剔除。
+    """
+    if shares and shares > 0 and price and price > 0:
+        return shares * price
+    return base_mv
+
+
 def load_prev_amount() -> dict[str, float]:
     """昨交易日成交额（元）。来源：HistCache.data[*].prev_amount（万元，按 limit_date 精确取）。"""
     from ..sector import state as sector_state

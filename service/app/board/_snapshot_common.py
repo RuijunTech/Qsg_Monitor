@@ -297,6 +297,9 @@ def build_rows(
         return []
     names = sources.load_names(trade_date)
     float_mv = sources.load_float_mv()
+    float_shares = sources.load_float_shares()
+    # 当日口径：daily_basic 盘中未发布 → 用「流通股本 × 最新价」现算；历史日期保持当日 circ_mv
+    intraday_mv = trade_date == sources.today()
     scores = sources.load_strategy_scores(trade_date)
     # 竞价类表不关 auction_limit；其余表才读它
     auction = {} if own_auction else sources.load_auction(trade_date)
@@ -332,7 +335,13 @@ def build_rows(
                 "score": score.get("score"),
                 "seal_prob": score.get("seal_prob"),
                 "amount": number(row["amount"]),
-                "float_mv": float_mv.get(ts_code),
+                "float_mv": (
+                    sources.intraday_float_mv(
+                        float_mv.get(ts_code), float_shares.get(ts_code), number(row["price"])
+                    )
+                    if intraday_mv
+                    else float_mv.get(ts_code)
+                ),
                 "price": number(row["price"]),
                 "auction_pct": auction_pct,
                 "auction_amount": auction_amount,

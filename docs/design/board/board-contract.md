@@ -49,7 +49,7 @@
 | 7 | 得分 | `score` | **策略计算任务**（`strategy-runtime` 的 `StrategyCode`） | 策略输出端点 → `immutable.db.strategy_score.score` | 每次策略计算任务运行 | `null`（**不编造**） | **按表**：按 `strategy_id = 表 id` 精确匹配，6 张表取 6 个不同策略的打分 |
 | 8 | 封板概率 | `seal_prob` | **策略计算任务**（输入含聚合层封板状态信号） | `immutable.db.strategy_score.seal_prob` | 同上 | `null`（**不编造**） | **按表**：同 `score` 行（同一 `strategy_id`） |
 | 9 | 金额 | `amount` | 行情 tick `acc_turover`（累计成交额） | 聚合层 `MarketSnapshotStore` 快照槽 `amount` → `snapshot_reader` | 每 tick（仅当日有快照） | `null`（历史日期无快照） | 6 表相同 |
-| 10 | 流值 | `float_mv` | Tushare `daily_basic.circ_mv`（本地日频库，单位万元） | `HistCache.data[*].float_mv`（万元）→ 边界换算为元 | 盘前加载（回放按回放日重建） | `null` | 6 表相同 |
+| 10 | 流值 | `float_mv` | Tushare `daily_basic`（HTTP API，盘前拉取；`circ_mv` 万元 / `float_share` 万股） | **当日**：`HistCache.data[*].float_share` × 最新价（`circ_mv` 盘中未发布）；无股本/无现价回落基准日 `circ_mv`；**历史日期**：当日 `circ_mv`（均换算为元） | 盘前加载（回放按回放日重建） | 无股本且无 `circ_mv` → `null` | 6 表相同 |
 | 11 | 最新价 | `price` | 聚合层（shm 快照实时值 / `seal-signal` 事件时点值） | shm 快照 `price`（仅当日、每 tick）；无快照或无可用价时回落 `immutable.db.stock_status.price` | 每 tick（快照）/ 状态机 emit（事件时点值） | 非正价格按缺失处理 → `null` | 6 表相同 |
 | 12 | 竞价涨幅 | `auction_pct` | 09:25 竞价快照 | `immutable.db.auction_limit.pct_chg` =（09:25 撮合价 − 昨收）/ 昨收 | 09:25 落库一次 | `null` | 6 表相同 |
 | 13 | 竞价金额 | `auction_amount` | 09:25 竞价快照（tick `acc_turover` @09:25） | `immutable.db.auction_limit.amount`（元） | 09:25 落库一次 | `null` | 6 表相同 |

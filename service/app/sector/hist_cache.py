@@ -31,6 +31,7 @@ class StockHist:
     lu_days: int = 0                 # 昨日连板天数
     limit_type: str = ""             # 'U' / 'D' / 'Z' / ''
     prev_amount: float = 0.0         # 昨交易日成交额（万元），按 limit_date 精确取
+    float_share: float = 0.0         # 流通股本（万股），取最近有效值（供当日市值现算）
 
     # 派生快捷字段（__post_init__ 计算）
     pct_chg_1d: float = field(default=0.0, init=False)
@@ -125,7 +126,7 @@ def _fetch_basic(
         rows = client.fetch(
             "daily_basic",
             {"trade_date": date},
-            "ts_code,trade_date,turnover_rate_f,circ_mv",
+            "ts_code,trade_date,turnover_rate_f,circ_mv,float_share",
         )
         result[date] = {r["ts_code"]: r for r in rows}
     return result
@@ -161,7 +162,7 @@ def _assemble(
     prev_day = daily_by_date.get(limit_date, {})  # limit_date = 昨交易日（由调用方保证）
     result: dict[str, StockHist] = {}
     for ts in all_codes:
-        pct_list, amt_list, turn_list, float_mv = _collect_series(
+        pct_list, amt_list, turn_list, float_mv, float_share = _collect_series(
             ts, dates, daily_by_date, basic_by_date
         )
         lim = limit_map.get(ts, {})
@@ -169,6 +170,7 @@ def _assemble(
         result[ts] = StockHist(
             ts_code=ts,
             float_mv=float_mv,
+            float_share=float_share,
             pct_chg=pct_list,
             amount=amt_list,
             turnover_rate_f=turn_list,
@@ -184,16 +186,17 @@ def _collect_series(
     dates: list[str],
     daily_by_date: dict[str, dict[str, dict]],
     basic_by_date: dict[str, dict[str, dict]],
-) -> tuple[list[float], list[float], list[float], float]:
+) -> tuple[list[float], list[float], list[float], float, float]:
     """按 dates 顺序提取单只股票的时间序列，缺失日填 0。
 
     Returns:
-        (pct_list, amt_list, turn_list, float_mv)
+        (pct_list, amt_list, turn_list, float_mv, float_share)
     """
     pct_list: list[float] = []
     amt_list: list[float] = []
     turn_list: list[float] = []
     float_mv = 0.0
+    float_share = 0.0
 
     for date in dates:
         dr = daily_by_date.get(date, {}).get(ts)
@@ -203,8 +206,10 @@ def _collect_series(
         turn_list.append(float(br["turnover_rate_f"]) if br else 0.0)
         if br and float_mv == 0.0:
             float_mv = float(br.get("circ_mv") or 0.0)
+        if br and float_share == 0.0:
+            float_share = float(br.get("float_share") or 0.0)
 
-    return pct_list, amt_list, turn_list, float_mv
+    return pct_list, amt_list, turn_list, float_mv, float_share
 
 
 def _safe_avg(values: list[float]) -> float:

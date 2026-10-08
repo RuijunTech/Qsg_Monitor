@@ -2,6 +2,8 @@
 
 import sqlite3
 
+import pytest
+
 from app.board import sources
 from app.market import state as market_state
 from app.persistence.schema import init_immutable_db
@@ -360,3 +362,59 @@ def test_panels_trade_date_ignores_future_dates(monkeypatch, tmp_path):
 def test_panels_trade_date_without_db_is_today(monkeypatch, tmp_path):
     monkeypatch.setenv("IMMUTABLE_DB", str(tmp_path / "missing.db"))
     assert sources.panels_trade_date() == sources.today()
+
+
+# ── 流值：当日用「流通股本 × 最新价」现算 ─────────────────────────────────────
+
+
+def test_intraday_float_mv_uses_shares_times_price():
+    """当日口径 = 流通股本 × 最新价；股本/现价缺失时回落基准日 circ_mv（不留空）。"""
+    shares = 1940568.4991 * 1e4                      # 000001.SZ：194.06 亿股
+    assert sources.intraday_float_mv(1.0, shares, 11.57) == pytest.approx(shares * 11.57)
+    assert sources.intraday_float_mv(2.24e11, shares, 11.57) != 2.24e11   # 现算覆盖基准日值
+    # 无现价（停牌/无快照）→ 回落基准日
+    assert sources.intraday_float_mv(2.24e11, shares, None) == 2.24e11
+    assert sources.intraday_float_mv(2.24e11, shares, 0.0) == 2.24e11     # 非正价按缺失
+    # 无股本 → 回落基准日
+    assert sources.intraday_float_mv(2.24e11, None, 11.57) == 2.24e11
+    assert sources.intraday_float_mv(2.24e11, 0.0, 11.57) == 2.24e11
+    # 都没有 → None（缺失不编造）
+    assert sources.intraday_float_mv(None, None, 11.57) is None
+
+
+def test_load_float_shares_from_hist_cache(monkeypatch):
+    """流通股本（万股）× 1e4 → 股；与 load_float_mv 同源（HistCache）。"""
+    from app.sector import state as sector_state
+    from app.sector.hist_cache import StockHist
+
+    hist = StockHist(
+        ts_code="000001.SZ", float_mv=22452377.545, pct_chg=[0.0], amount=[0.0],
+        turnover_rate_f=[0.0], float_share=1940568.4991,
+    )
+
+    class _Engine:
+        hist_cache = type("_HC", (), {"data": {"000001.SZ": hist}})()
+
+    monkeypatch.setattr(sector_state, "sector_engine", _Engine(), raising=False)
+    assert sources.load_float_mv()["000001.SZ"] == pytest.approx(224523775450.0)
+    assert sources.load_float_shares()["000001.SZ"] == pytest.approx(19405684991.0)
+
+    monkeypatch.setattr(sector_state, "sector_engine", None, raising=False)
+    assert sources.load_float_shares() == {}          # 无引擎 → 空（不报错）
+
+
+def test_load_float_shares_ignores_non_positive(monkeypatch):
+    """股本 0/缺失不放进字典（与 load_float_mv 的 `> 0` 规则一致）。"""
+    from app.sector import state as sector_state
+    from app.sector.hist_cache import StockHist
+
+    def _hist(ts, share):
+        return StockHist(ts_code=ts, float_mv=1.0, pct_chg=[0.0], amount=[0.0],
+                         turnover_rate_f=[0.0], float_share=share)
+
+    class _Engine:
+        hist_cache = type("_HC", (), {"data": {
+            "A.SZ": _hist("A.SZ", 100.0), "B.SZ": _hist("B.SZ", 0.0)}})()
+
+    monkeypatch.setattr(sector_state, "sector_engine", _Engine(), raising=False)
+    assert sources.load_float_shares() == {"A.SZ": pytest.approx(1e6)}
