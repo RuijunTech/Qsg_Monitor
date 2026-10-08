@@ -176,7 +176,7 @@ def _assemble(
             turnover_rate_f=turn_list,
             lu_days=int(lim.get("limit_times") or 0),
             limit_type=str(lim.get("limit") or ""),
-            prev_amount=float(prev_row["amount"]) if prev_row else 0.0,
+            prev_amount=float((prev_row or {}).get("amount") or 0.0),
         )
     return result
 
@@ -201,9 +201,9 @@ def _collect_series(
     for date in dates:
         dr = daily_by_date.get(date, {}).get(ts)
         br = basic_by_date.get(date, {}).get(ts)
-        pct_list.append(float(dr["pct_chg"]) if dr else 0.0)
-        amt_list.append(float(dr["amount"]) if dr else 0.0)
-        turn_list.append(float(br["turnover_rate_f"]) if br else 0.0)
+        pct_list.append(float(dr["pct_chg"] or 0.0) if dr else 0.0)
+        amt_list.append(float(dr["amount"] or 0.0) if dr else 0.0)
+        turn_list.append(float(br["turnover_rate_f"] or 0.0) if br else 0.0)
         if br and float_mv == 0.0:
             float_mv = float(br.get("circ_mv") or 0.0)
         if br and float_share == 0.0:

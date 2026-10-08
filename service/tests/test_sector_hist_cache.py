@@ -152,3 +152,25 @@ def test_amount_avg_5d():
     h = cache.get("000001.SZ")
     assert h is not None
     assert h.amount_avg_5d == pytest.approx(sum(amounts) / 5)
+
+
+# ── test_null_fields_are_treated_as_zero ──────────────────────────────────────
+
+def test_null_fields_are_treated_as_zero():
+    """daily/basic 字段为 null 时按 0 处理，不抛 float(None)。"""
+    client = MagicMock()
+    dates = ["20260910", "20260909"]
+    client.fetch.side_effect = [
+        [_make_daily("000001.SZ", "20260910", None, None)],
+        [_make_daily("000001.SZ", "20260909", None, None)],  # limit_date：prev_amount 也缺失
+        [_make_basic("000001.SZ", "20260910", None, None)],
+        [_make_basic("000001.SZ", "20260909", 1.0, 10000.0)],
+        [],
+    ]
+    cache = HistCache.build(client, trade_dates=dates, limit_date="20260909")
+    h = cache.get("000001.SZ")
+    assert h is not None
+    assert h.pct_chg == [0.0, 0.0]
+    assert h.amount == [0.0, 0.0]
+    assert h.turnover_rate_f == [0.0, 1.0]
+    assert h.prev_amount == 0.0
