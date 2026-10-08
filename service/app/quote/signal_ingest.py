@@ -144,6 +144,7 @@ class SignalIngestManager:
         self._factor_signals = [s.strip() for s in QSG_SIGNAL_LIVE_SIGNALS.split(",") if s.strip()]
         self._mode = "live"  # 当前模式（供前端查询）
         self._date = ""      # 当前交易日（落 SQLite 用）
+        self._last_board_tick = -1  # 上次看板快照写入时的 tick_count（不变=无新行情）
         self._speed = 0.0    # 回放倍速（0=极速；仅链路一支持）
         self._paused = False  # 暂停状态（SIGSTOP/SIGCONT）
         self._degraded = ""   # 非空 = 链路一降级原因（如二进制缺失）
@@ -522,7 +523,10 @@ class SignalIngestManager:
             pass
 
     async def _update_board_snapshots(self) -> None:
-        """策略表快照：读一次 shm 行情快照，更新各快照表（复用同一 0.5s 心跳）。"""
+        """策略表快照：读一次 shm 行情快照，更新各快照表（复用同一 0.5s 心跳）。
+
+        无新行情（tick_count 不变）→ 直接返回：不读快照、不写 5 张表。
+        """
         try:
             from ..board import (
                 capacity_mode,
@@ -531,7 +535,14 @@ class SignalIngestManager:
                 first_board_auction,
                 first_board_intraday,
             )
-            from ..board._snapshot_common import read_snapshots
+            from ..board import state as board_state
+            from ..board._snapshot_common import market_tick_count, read_snapshots
+
+            tick = await asyncio.to_thread(market_tick_count)
+            if tick >= 0 and tick == self._last_board_tick:
+                return  # 无新行情：省掉读 shm + 5 张表 UPSERT
+            if tick >= 0:
+                self._last_board_tick = tick
 
             snapshots = await asyncio.to_thread(read_snapshots)
             if snapshots:
@@ -543,6 +554,7 @@ class SignalIngestManager:
                     capacity_mode.update_snapshot,
                 ):
                     await asyncio.to_thread(updater, self._date, snapshots)
+                board_state.bump()  # 通知广播：看板数据已变
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 策略表快照更新失败 %s", exc)
 
