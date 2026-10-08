@@ -8,9 +8,11 @@
 - 每 `--interval` 秒一轮：增量读段 → 维护 latest`{(signal, symbol) → frame}` →
   选出 65 个建模数值列齐全的行（即已涨停且竞价/委托因子也有值的股票）→ 预测 →
   UPSERT（strategy_id 写空串，按 `(trade_date, ts_code, '')` 主键幂等）。
+- **全量预测、池内落库**：`next_open_to_limit_rank` 是「每日截面排名分」，必须在**全部**
+  可打分标的上算，才能得到真正的截面排名；算完再按 board 可见池过滤要写库的行。
 - 检测段被重建（flink unique_id 变化）→ 关旧 mmap、重置游标、清空 latest。
 
-输出映射：`score ← next_open_to_limit_gain`、`seal_prob ← prob_limit_close`。
+输出映射：`score ← next_open_to_limit_rank`、`seal_prob ← prob_limit_close`。
 """
 
 from __future__ import annotations
@@ -69,7 +71,12 @@ def load_model_and_required(pyz: Path) -> tuple[Any, list[str]]:
 
 
 def make_predict_fn(model: Any) -> Callable[[list[dict]], list[tuple[str, float, float]]]:
-    """把模型包成 `rows(list[dict]) → [(symbol, score, seal_prob)]`（内部用 pandas）。"""
+    """把模型包成 `rows(list[dict]) → [(symbol, score, seal_prob)]`（内部用 pandas）。
+
+    `score` 取 `next_open_to_limit_rank`（每日截面排名分 [0,100]）：它是
+    `next_open_to_limit_gain` 的单调变换，但把高度集中的涨幅分摊成日内等间隔刻度，
+    更适合看板展示；两者日内排序完全一致。
+    """
     import pandas as pd  # noqa: PLC0415  （来自 pyz 缓存）
 
     def _predict(rows: list[dict]) -> list[tuple[str, float, float]]:
@@ -78,7 +85,7 @@ def make_predict_fn(model: Any) -> Callable[[list[dict]], list[tuple[str, float,
         if len(out) != len(df):
             logger.warning("预测行数与输入不符：in=%d out=%d（模型 skip 了缺失行）", len(df), len(out))
         return [
-            (str(r["symbol"]), float(r["next_open_to_limit_gain"]), float(r["prob_limit_close"]))
+            (str(r["symbol"]), float(r["next_open_to_limit_rank"]), float(r["prob_limit_close"]))
             for _, r in out.iterrows()
         ]
 
@@ -255,12 +262,23 @@ def process_cycle(
     predict_fn: Callable[[list[dict]], list[tuple[str, float, float]]],
     db_path: str,
     strategy_id: str = "",
+    pool: Iterable[str] | None = None,
 ) -> dict[str, int]:
-    """一轮：组行 → 预测 → 落库；返回统计（便于日志/测试）。"""
+    """一轮：组行 → 预测 → 落库；返回统计（便于日志/测试）。
+
+    `pool` 非空时：预测仍在**全量**行上做（截面排名需要），落库前只保留 pool 内的标的。
+    `pool=None` 表示不过滤（全量落库）。
+    """
     rows, incomplete = build_rows(latest, trade_date, required_cols)
     if not rows:
         return {"rows": 0, "incomplete": incomplete, "written": 0}
+    if pool is not None:
+        pool = set(pool)
+        if not pool:  # 池为空（board 表未就绪）→ 无需预测/落库
+            return {"rows": 0, "incomplete": incomplete, "written": 0}
     preds = predict_fn(rows)
+    if pool is not None:
+        preds = [p for p in preds if p[0] in pool]
     written = upsert_scores(db_path, trade_date, strategy_id, preds)
     return {"rows": len(rows), "incomplete": incomplete, "written": written}
 
@@ -304,10 +322,10 @@ def run(
             logger.info("因子表（重）打开 uid=%s ok=%s", uid, opened)
         try:
             table = reader.read_all()                       # {(signal, symbol): frame}
-            pool = board_pool(db_path, trade_date)          # 只打 board 可见的
-            latest = {k: v for k, v in table.items() if k[1] in pool} if pool else {}
+            pool = board_pool(db_path, trade_date)          # 落库范围：只写 board 可见的
+            # 预测用全量 table（截面排名需要），落库再按 pool 过滤
             stats = process_cycle(
-                latest, trade_date, required_cols, predict_fn, db_path, strategy_id
+                table, trade_date, required_cols, predict_fn, db_path, strategy_id, pool=pool
             )
             if table:
                 logger.info(

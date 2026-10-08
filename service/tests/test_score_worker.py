@@ -100,6 +100,48 @@ def test_process_cycle_no_rows(tmp_path):
     assert stats == {"rows": 0, "incomplete": 0, "written": 0}
 
 
+def test_process_cycle_ranks_full_market_then_filters_pool(tmp_path):
+    """score 取「每日截面排名分」：模型须在全量行上排名，落库只保留 board 可见池。"""
+    db = _db(tmp_path)
+    latest = {
+        ("limit_up_amount", "600000.SH"): _frame("limit_up_amount", "600000.SH", [("value", 10.0)]),
+        ("limit_up_cancel", "600000.SH"): _frame(
+            "limit_up_cancel", "600000.SH", [("value", 3.0), ("cancel_count", 7)]),
+        ("limit_up_amount", "000001.SZ"): _frame("limit_up_amount", "000001.SZ", [("value", 5.0)]),
+        ("limit_up_cancel", "000001.SZ"): _frame(
+            "limit_up_cancel", "000001.SZ", [("value", 3.0), ("cancel_count", 7)]),
+    }
+    seen = {}
+
+    def fake_predict(rows):
+        seen["symbols"] = [r["symbol"] for r in rows]
+        return [(r["symbol"], float(i), 0.5) for i, r in enumerate(rows)]
+
+    stats = w.process_cycle(latest, "20260909", REQ, fake_predict, db, "", pool={"000001.SZ"})
+    assert len(seen["symbols"]) == 2        # 全量预测（截面排名用）
+    assert stats == {"rows": 2, "incomplete": 0, "written": 1}
+    c = sqlite3.connect(db)
+    assert c.execute("select ts_code from strategy_score").fetchall() == [("000001.SZ",)]
+    c.close()
+
+
+def test_make_predict_fn_maps_score_to_rank():
+    """score ← next_open_to_limit_rank，seal_prob ← prob_limit_close；gain 不参与得分。"""
+    import pandas as pd
+
+    class FakeModel:
+        def predict(self, df, skip_invalid=False):
+            return pd.DataFrame({
+                "symbol": df["symbol"],
+                "prob_limit_close": [0.8] * len(df),
+                "next_open_to_limit_gain": [99.0] * len(df),
+                "next_open_to_limit_rank": [50.0] * len(df),
+            })
+
+    out = w.make_predict_fn(FakeModel())([{"symbol": "600000.SH"}])
+    assert out == [("600000.SH", 50.0, 0.8)]
+
+
 def test_segment_uid_missing_and_present(tmp_path):
     f = tmp_path / "flink"
     assert w.segment_uid(str(f)) is None
