@@ -19,6 +19,7 @@ import json
 import logging
 import mmap
 import struct
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -39,6 +40,11 @@ class FactorTableReader:
         self._mm: Optional[mmap.mmap] = None
         self._slot_count = 0
         self._slot_size = 0
+        # 增量读取缓存：slot_index -> 上次**成功解码**的偶数 ver。
+        # 段重建（宿主重启）会让 ver 归零，因此 open()/close() 必须清空，
+        # 否则新表里 ver 恰好相同的槽会被误判为「未变」而漏读。
+        self._seen_ver: dict[int, int] = {}
+        self._lock = threading.Lock()
 
     def open(self) -> bool:
         """打开并校验表头；失败返回 False（不抛异常）。"""
@@ -55,6 +61,7 @@ class FactorTableReader:
                 self._mm = None
                 return False
             self._slot_count, self._slot_size = slot_count, slot_size
+            self._seen_ver.clear()  # 新段/重开：ver 可能归零，缓存失效
             return True
         except (FileNotFoundError, OSError, ValueError, struct.error) as exc:
             logger.debug("factor table: 打开失败 %s (%s)", self.segment_name, exc)
@@ -65,6 +72,7 @@ class FactorTableReader:
         if self._mm is not None:
             self._mm.close()
             self._mm = None
+        self._seen_ver.clear()
 
     def read_all(self) -> dict[tuple[str, str], dict[str, Any]]:
         """扫全表，返回 `{(signal, symbol): SignalData dict}`。"""
@@ -95,6 +103,54 @@ class FactorTableReader:
                 continue
             name, symbol = text.split("\0", 1)
             out[(name, symbol)] = frame
+        return out
+
+    def read_changed(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """增量版 ``read_all``：只返回自上次调用以来 ``ver`` 变化的槽。
+
+        语义等价性：宿主按 ``(signal, symbol)`` **原地覆盖**，槽的 ``ver`` 只在该槽被写
+        时 +2 递增，因此「ver 变化的槽」==「自上次调用后被写过的信号」。这与
+        ``factor_store.update_factors`` 的「后到覆盖、幂等」语义一一对应；首次调用
+        （缓存为空，含 open() 之后）等价于全量 ``read_all``。
+
+        注意：
+        - **不能**用它替代 score worker 的 ``read_all``（截面排名需要全量）。
+        - 只缓存「读完复查 ver 未变且 JSON 解码成功」的槽；写入中（奇 ver）/坏帧
+          不缓存 → 下一拍重试，与全量实现的重试行为一致。
+        - 本实例带可变状态，调用方需单消费者；跨线程调用由 ``_lock`` 串行化。
+        """
+        mm = self._mm
+        if mm is None:
+            return {}
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        with self._lock:
+            seen = self._seen_ver
+            for i in range(self._slot_count):
+                b = HEADER_SIZE + i * self._slot_size
+                v1 = struct.unpack_from("<Q", mm, b)[0]
+                if v1 == 0 or v1 % 2 == 1:
+                    continue  # 空槽 / 写入中
+                if seen.get(i) == v1:
+                    continue  # 该槽自上次以来未变，跳过解码
+                key_len = mm[b + 8]
+                payload_len = struct.unpack_from("<I", mm, b + 9)[0]
+                if key_len == 0 or payload_len == 0:
+                    continue
+                key = mm[b + KEY_OFF : b + KEY_OFF + key_len]
+                payload = mm[b + PAYLOAD_OFF : b + PAYLOAD_OFF + payload_len]
+                # seqlock 复查：读期间 ver 变了 → 丢弃本槽（下拍重来）
+                if struct.unpack_from("<Q", mm, b)[0] != v1:
+                    continue
+                try:
+                    frame = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue  # 坏帧不缓存，下拍重试
+                text = key.decode("utf-8", "replace")
+                if "\0" not in text:
+                    continue
+                name, symbol = text.split("\0", 1)
+                out[(name, symbol)] = frame
+                seen[i] = v1  # 仅成功解码后记录
         return out
 
     def read_signals(self) -> list[dict[str, Any]]:
