@@ -307,6 +307,8 @@ def run(
 
     reader = FactorTableReader(segment)
     last_uid: str | None = None
+    last_sig: int | None = None
+    last_pool: set[str] | None = None
     opened = False
     while True:
         uid = segment_uid(segment)
@@ -319,14 +321,26 @@ def run(
                 reader.close()
             opened = reader.open()
             last_uid = uid
+            last_sig = None  # 段已变，指纹失效，强制重读
             logger.info("因子表（重）打开 uid=%s ok=%s", uid, opened)
         try:
-            table = reader.read_all()                       # {(signal, symbol): frame}
+            # 因子表自上一轮以来无任何写入、且 board 池未变 → 打分结果不变，
+            # 跳过全量读+预测。signature() 只扫槽 ver（不解码 payload）；
+            # board_pool() 是廉价查询（本循环原本每轮就调）。
+            sig = reader.signature()
             pool = board_pool(db_path, trade_date)          # 落库范围：只写 board 可见的
+            if sig >= 0 and sig == last_sig and pool == last_pool:
+                if once:
+                    return
+                time.sleep(interval)
+                continue
+            table = reader.read_all()                       # {(signal, symbol): frame}
             # 预测用全量 table（截面排名需要），落库再按 pool 过滤
             stats = process_cycle(
                 table, trade_date, required_cols, predict_fn, db_path, strategy_id, pool=pool
             )
+            last_sig = sig  # 记录读前指纹：读期间的写入会让下轮指纹不同，自动重算
+            last_pool = pool
             if table:
                 logger.info(
                     "表内=%d 池=%d 可打分=%d 不完整=%d 写入=%d",

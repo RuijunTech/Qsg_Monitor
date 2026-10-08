@@ -153,6 +153,22 @@ class FactorTableReader:
                 seen[i] = v1  # 仅成功解码后记录
         return out
 
+    def signature(self) -> int:
+        """所有槽 ``ver`` 之和（只读 u64，不解码 payload）。
+
+        ``ver`` 每写一次只增（+2），因此**和不变 ⇔ 没有任何槽被写过**。
+        供调用方在无新数据时跳过整轮全量 ``read_all``。段未打开返回 -1。
+        """
+        mm = self._mm
+        if mm is None:
+            return -1
+        total = 0
+        slot_size = self._slot_size
+        with self._lock:
+            for i in range(self._slot_count):
+                total += struct.unpack_from("<Q", mm, HEADER_SIZE + i * slot_size)[0]
+        return total
+
     def read_signals(self) -> list[dict[str, Any]]:
         """返回全部最新 SignalData（list，供 `factor_store.update_factors`）。"""
         return list(self.read_all().values())
