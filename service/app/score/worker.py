@@ -111,6 +111,33 @@ def _field(frame: dict, field: str) -> float | None:
     return None
 
 
+# ── 「0 = 未算出」占位开关（占位实现，待语义确认后填充）─────────────────────────
+# 背景（已实测，见 tests/test_score_worker.py::test_zero_is_a_valid_value）：
+#   `0` 是**合法**因子值——`build_rows` 只把 None / 字段缺失 / 信号缺失 / 不可转 float
+#   判为「不完整」，`0` 与负数一律放行；模型侧 `missing_feature_mask` 也只认 NaN
+#   （`isna()`）。因此若某个因子上游没算出来时用 `0` 占位（而不是不输出），模型会把它
+#   当真实信号吃进去，得分**静默失真**、不会报缺失。
+#
+# 现状：默认空集合 → 行为与既有完全一致（0 仍按真实值处理）。
+# TODO(占位): 与因子作者确认后，把「用 0 表示没算出来」的列填进这里（或经 env
+#   QSG_PLACEHOLDER_ZERO_FIELDS 传入，逗号分隔、写全列名，如
+#   `limit_up_cancel.sell_cancel_count`）。届时这些列的 0 视同缺失 → 判为不完整、不打分。
+PLACEHOLDER_ZERO_FIELDS: frozenset[str] = frozenset(
+    f.strip()
+    for f in os.getenv("QSG_PLACEHOLDER_ZERO_FIELDS", "").split(",")
+    if f.strip()
+)
+
+
+def is_placeholder(column: str, value: float | None) -> bool:
+    """该列的 `value` 是否应视为「占位/未算出」而非真实值。
+
+    占位实现：目前只认 `PLACEHOLDER_ZERO_FIELDS` 里列出的列、且值恰为 0 的情形；集合
+    为空时**恒为 False**（不影响既有行为）。待语义确认后在此补充规则。
+    """
+    return value == 0.0 and column in PLACEHOLDER_ZERO_FIELDS
+
+
 def build_rows(
     latest: dict[tuple[str, str], dict], trade_date: str, required_cols: Iterable[str]
 ) -> tuple[list[dict], int]:
@@ -132,7 +159,7 @@ def build_rows(
         for col, name, field in parsed:
             frame = signals.get(name)
             value = _field(frame, field) if frame else None
-            if value is None:
+            if value is None or is_placeholder(col, value):
                 ok = False
                 break
             row[col] = value

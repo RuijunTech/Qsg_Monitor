@@ -120,3 +120,50 @@ def test_board_pool_union_and_missing_tables(tmp_path):
     assert w.board_pool(str(db), "20260910") == {"000001.SZ", "600000.SH"}
     # 表不存在 / 库不存在 → 返回空集合，不抛
     assert w.board_pool(str(tmp_path / "missing.db"), "20260910") == set()
+
+
+# ── 「0 是合法值」与「0 占位」开关 ────────────────────────────────────────────
+def test_zero_is_a_valid_value():
+    """实测：`0`（以及负数）不是缺失值，会被当成真实因子值参与打分。
+
+    只把 None / 字段缺失 / 信号缺失 / 不可转 float 判为不完整。
+    """
+    latest = {
+        ("limit_up_amount", "600000.SH"): _frame("limit_up_amount", "600000.SH", [("value", 0.0)]),
+        ("limit_up_cancel", "600000.SH"): _frame(
+            "limit_up_cancel", "600000.SH", [("value", -1.0), ("cancel_count", 0)]),
+    }
+    rows, incomplete = w.build_rows(latest, "20260909", REQ)
+    assert incomplete == 0
+    assert len(rows) == 1
+    assert rows[0]["limit_up_amount.value"] == 0.0
+    assert rows[0]["limit_up_cancel.value"] == -1.0
+    assert rows[0]["limit_up_cancel.cancel_count"] == 0.0
+
+
+def test_placeholder_zero_off_by_default():
+    """占位开关默认关闭：`PLACEHOLDER_ZERO_FIELDS` 为空 → 0 仍按真实值处理。"""
+    assert w.PLACEHOLDER_ZERO_FIELDS == frozenset()
+    assert w.is_placeholder("limit_up_cancel.value", 0.0) is False
+    assert w.is_placeholder("limit_up_cancel.value", 1.0) is False
+    assert w.is_placeholder("limit_up_cancel.value", None) is False
+
+
+def test_placeholder_zero_field_marks_incomplete(monkeypatch):
+    """开关打开：列进 `PLACEHOLDER_ZERO_FIELDS` 的列，值为 0 视同缺失 → 该 symbol 不打分。"""
+    monkeypatch.setattr(w, "PLACEHOLDER_ZERO_FIELDS", frozenset({"limit_up_cancel.value"}))
+    assert w.is_placeholder("limit_up_cancel.value", 0.0) is True
+    assert w.is_placeholder("limit_up_cancel.value", 0.5) is False        # 非 0 不受影响
+    assert w.is_placeholder("limit_up_amount.value", 0.0) is False        # 未列出的列不受影响
+
+    def mk(amount, cancel_value):
+        return {
+            ("limit_up_amount", "600000.SH"): _frame(
+                "limit_up_amount", "600000.SH", [("value", amount)]),
+            ("limit_up_cancel", "600000.SH"): _frame(
+                "limit_up_cancel", "600000.SH", [("value", cancel_value), ("cancel_count", 7)]),
+        }
+
+    assert w.build_rows(mk(10.0, 0.0), "20260909", REQ) == ([], 1)       # 0 → 占位 → 不完整
+    rows, incomplete = w.build_rows(mk(10.0, 0.1), "20260909", REQ)       # 非 0 → 照常打分
+    assert (len(rows), incomplete) == (1, 0)
