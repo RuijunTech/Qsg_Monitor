@@ -27,8 +27,9 @@ def _ns(hour: int, minute: int, second: int = 0) -> int:
     return (hour * 3600 + minute * 60 + second) * 1_000_000_000
 
 
-def _snap(ns: int, price: float, pre_close: float, amount: float, bid_p1: float, upper_limit: float) -> dict:
-    return {
+def _snap(ns: int, price: float, pre_close: float, amount: float, bid_p1: float, upper_limit: float,
+          bid_v1: float | None = None) -> dict:
+    snap = {
         "tick_time_ns": ns,
         "price": price,
         "pre_close": pre_close,
@@ -36,6 +37,9 @@ def _snap(ns: int, price: float, pre_close: float, amount: float, bid_p1: float,
         "bid_p1": bid_p1,
         "upper_limit": upper_limit,
     }
+    if bid_v1 is not None:
+        snap["bid_v1"] = bid_v1
+    return snap
 
 
 def _read(path: str, trade_date: str) -> dict[str, dict]:
@@ -109,7 +113,7 @@ def test_update_snapshot_uses_auction_price_before_match(monkeypatch, tmp_path):
     assert row["pct_chg"] is None       # #6 实时：当前价缺失
     assert row["auction_pct"] == 10.07  # #12 竞价：用竞价价
     assert row["price"] == 5.9          # #11 最新价：竞价窗口内对齐 bid_p1
-    assert row["auction_amount"] == 0.0
+    assert row["auction_amount"] is None  # 未提供 bid_v1 → 缺失写 NULL（契约 §2.1，不得 0.0 兜底）
 
     # 09:25 撮合后：price/amount 就位，实时涨幅补齐，竞价列定格为撮合口径
     first_board_auction.update_snapshot(
@@ -121,6 +125,47 @@ def test_update_snapshot_uses_auction_price_before_match(monkeypatch, tmp_path):
     assert row["auction_pct"] == 10.07
     assert row["auction_amount"] == 1.2e7
     assert row["amount"] == 1.2e7
+
+
+def test_update_snapshot_uses_virtual_amount_before_match(monkeypatch, tmp_path):
+    """09:15–09:25 未撮合：金额/竞价金额 = 虚拟撮合金额 bid_p1 × bid_v1；09:25 后改真实累计成交额。"""
+    path = _db(monkeypatch, tmp_path)
+    # 09:20：累计成交额=0，但虚拟撮合价 × 虚拟匹配量 有效
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0,
+                            bid_p1=5.9, upper_limit=5.9, bid_v1=2_000_000)},
+    )
+    row = _read(path, "20260915")["600488.SH"]
+    assert row["amount"] == 5.9 * 2_000_000
+    assert row["auction_amount"] == 5.9 * 2_000_000
+
+    # 09:25 撮合后：改用真实累计成交额（amount）
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=1.2e7,
+                            bid_p1=5.9, upper_limit=5.9, bid_v1=1_800_000)},
+    )
+    row = _read(path, "20260915")["600488.SH"]
+    assert row["amount"] == 1.2e7
+    assert row["auction_amount"] == 1.2e7
+
+
+def test_update_snapshot_removes_when_bid_falls_below_limit(monkeypatch, tmp_path):
+    """09:15–09:25 观察期：虚拟撮合价跌出涨停价 → 立即移出（行数随行情增删）。"""
+    path = _db(monkeypatch, tmp_path)
+    # 09:16 触涨停 → 入池
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
+    )
+    assert "600488.SH" in _read(path, "20260915")
+    # 09:18 跌回涨停价下方（bid_p1=5.8 < 5.9）→ 移出实时观察列表
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 18), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.8, upper_limit=5.9)},
+    )
+    assert _read(path, "20260915") == {}
 
 
 def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_path):
@@ -187,19 +232,19 @@ def test_update_snapshot_confirm_uses_match_price_when_bid_below_limit(monkeypat
 
 
 def test_update_snapshot_no_new_rows_after_settle(monkeypatch, tmp_path):
-    """09:25:30 撮合结算后名单冻结：即使撮合价达标也不再新增行，只更新已知行的字段。"""
+    """09:30 撮合结算后名单冻结：即使撮合价达标也不再新增行，只更新已知行的字段。"""
     path = _db(monkeypatch, tmp_path)
     first_board_auction.update_snapshot(
         "20260915",
         {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=1.0e7, bid_p1=5.9, upper_limit=5.9)},
     )
     assert set(_read(path, "20260915")) == {"600488.SH"}
-    # 09:26（结算窗口后）：新票 600999 撮合价达标也不得入表；已知行只更新实时列
+    # 09:31（结算窗口后）：新票 600999 撮合价达标也不得入表；已知行只更新实时列
     first_board_auction.update_snapshot(
         "20260915",
         {
-            "600488.SH": _snap(_ns(9, 26), price=6.0, pre_close=5.36, amount=2.0e7, bid_p1=6.0, upper_limit=5.9),
-            "600999.SH": _snap(_ns(9, 26), price=5.9, pre_close=5.36, amount=1.0e7, bid_p1=5.9, upper_limit=5.9),
+            "600488.SH": _snap(_ns(9, 31), price=6.0, pre_close=5.36, amount=2.0e7, bid_p1=6.0, upper_limit=5.9),
+            "600999.SH": _snap(_ns(9, 31), price=5.9, pre_close=5.36, amount=1.0e7, bid_p1=5.9, upper_limit=5.9),
         },
     )
     rows = _read(path, "20260915")

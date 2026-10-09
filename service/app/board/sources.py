@@ -37,19 +37,72 @@ def immutable_db_path() -> str:
     return os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
 
 
+# 看板页面展示的 6 张快照表（回放切换时清空，避免 live/上次回放残留）
+BOARD_SNAPSHOT_TABLES: tuple[str, ...] = (
+    "first_board_auction_snapshot",
+    "first_board_intraday_snapshot",
+    "consecutive_auction_snapshot",
+    "consecutive_intraday_snapshot",
+    "capacity_mode_snapshot",
+    "tipping_mode_snapshot",
+)
+
+
+def reset_board_snapshots(trade_date: str) -> int:
+    """清空指定交易日的 6 张看板快照表，返回删除行数。
+
+    用于**回放切换**：后端初始 live 阶段（从 MDBX 续传游标、全速）会先写入一批盘中行，
+    切回放时若不清理，页面会残留 live 时点的旧数据（如"回放还在 09:02、表里却有 10:54 行"）。
+    """
+    if not trade_date:
+        return 0
+    path = immutable_db_path()
+    if not Path(path).exists():
+        return 0
+    deleted = 0
+    try:
+        conn = sqlite3.connect(path, timeout=30)
+        try:
+            for table in BOARD_SNAPSHOT_TABLES:
+                try:
+                    cur = conn.execute(f"DELETE FROM {table} WHERE trade_date = ?", (trade_date,))
+                    deleted += cur.rowcount or 0
+                except sqlite3.OperationalError:
+                    continue  # 表尚未建
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.warning("board: 清空 %s 快照表失败: %s", trade_date, exc)
+        return 0
+    if deleted:
+        logger.info("board: 清空 %s 看板快照 %d 行（回放切换）", trade_date, deleted)
+    return deleted
+
+
 # ── 缺省交易日 ────────────────────────────────────────────────────────────────
 
 
 def panels_trade_date() -> str:
-    """看板缺省交易日 = 日历今日（Asia/Shanghai）。
+    """看板缺省交易日：**回放取回放日，实盘取日历今日**（Asia/Shanghai）。
 
-    只显示当日数据：盘前、非交易日或当日行情链路尚未产出时，各表一律为空，
+    实盘只显示当日数据：盘前、非交易日或当日行情链路尚未产出时，各表一律为空，
     **不回落上一交易日**——回落会把昨日行情当成今日展示（行情日期、读数全是昨天的）。
-    要看历史日期必须显式传 ``?date=YYYYMMDD``。
+    要看某个历史日期必须显式传 ``?date=YYYYMMDD``。
 
-    2026-09-30 产品决定，取代原 ``latest_trade_date()``（取 ``daily_limit`` /
+    回放：与写入端 ``signal_ingest`` 的 ``_date``（快照表按该日期落库）对齐，
+    否则 SSE 永远读“今天”的表 → 回放日的数据看不到。
+
+    2026-09-30 产品决定（实盘口径），取代原 ``latest_trade_date()``（取 ``daily_limit`` /
     ``auction_limit`` / ``stock_status`` 三表 ``MAX(trade_date) <= 今日``）。
     """
+    # 回放：跟随回放日（与 `main.py::_current_trade_date()` / 快照写入端一致）。
+    # 惰性 import 避免 board 与 state 的导入环。
+    from .. import state as app_state
+
+    sig = getattr(app_state, "signal_ingest", None)
+    if sig is not None and getattr(sig, "mode", "") == "replay" and getattr(sig, "date", ""):
+        return sig.date
     return today()
 
 

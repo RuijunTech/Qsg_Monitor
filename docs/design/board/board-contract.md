@@ -317,7 +317,7 @@ CREATE TABLE IF NOT EXISTS first_board_auction_snapshot (
 ```
 shm 行情快照 (/dev/shm/qsg_aggregation_snapshot, MarketSnapshotReader)   ← 五张 shm 表
    │  0.5s 轮询一次、读一份快照（quote/signal_ingest.py::_poll_loop）
-   ├──▶ first_board_auction_snapshot 表（首板竞价01：09:25:30 撮合结算后名单冻结 / 只更实时列）
+   ├──▶ first_board_auction_snapshot 表（首板竞价01：09:30 撮合结算后名单冻结 / 只更实时列）
    ├──▶ first_board_intraday_snapshot 表（首板盘中03：实时视图）
    ├──▶ consecutive_auction_snapshot 表（连板竞价05：同竞价01，池判据=昨日涨停）
    ├──▶ consecutive_intraday_snapshot 表（连板盘中06：同盘中03，池判据=昨日涨停）
@@ -344,8 +344,8 @@ CREATE TABLE IF NOT EXISTS first_board_auction_snapshot (
     pct_chg        REAL,   -- #6  涨幅     实时
     amount         REAL,   -- #9  金额     实时
     price          REAL,   -- #11 最新价   实时
-    auction_pct    REAL,   -- #12 竞价涨幅 冻结(09:25:30)
-    auction_amount REAL,   -- #13 竞价金额 冻结(09:25:30)
+    auction_pct    REAL,   -- #12 竞价涨幅 冻结(09:30)
+    auction_amount REAL,   -- #13 竞价金额 冻结(09:30)
     PRIMARY KEY (trade_date, ts_code)
 );
 CREATE TABLE IF NOT EXISTS first_board_intraday_snapshot (
@@ -366,8 +366,8 @@ CREATE TABLE IF NOT EXISTS consecutive_auction_snapshot (
     pct_chg        REAL,   -- #6  涨幅     实时
     amount         REAL,   -- #9  金额     实时
     price          REAL,   -- #11 最新价   实时
-    auction_pct    REAL,   -- #12 竞价涨幅 冻结(09:25:30)
-    auction_amount REAL,   -- #13 竞价金额 冻结(09:25:30)
+    auction_pct    REAL,   -- #12 竞价涨幅 冻结(09:30)
+    auction_amount REAL,   -- #13 竞价金额 冻结(09:30)
     PRIMARY KEY (trade_date, ts_code)
 );
 CREATE TABLE IF NOT EXISTS consecutive_intraday_snapshot (
@@ -410,9 +410,9 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 | 规则 | 说明 |
 |---|---|
 | 入池判据 | 昨日未涨停（`daily_limit.limit_times == 0`）∧ **09:25 竞价价 ≥ 涨停价**；**只在写入端判定，判定输入不入表** |
-| `09:15–09:25` | **实时观察列表**（行数可变）：虚拟撮合价 `bid_p1 >= upper_limit` 即入池，全 6 列 UPSERT（含冻结列） |
-| `09:25–09:25:30` | **撮合结算**：以**撮合价** `price`（缺失回落 `bid_p1`）判定：仍 ≥ 涨停价 → UPSERT；否则**删除**该临时代（闪现一下涨停价就撤单的票不入终表）。30s 覆盖撮合数据零星晚到的 tick |
-| `tick_time >= 09:25:30` | **名单冻结（行数固定）**：只 `UPDATE` 已入表行的实时列 `time/pct_chg/amount/price`；**不新增行、不动冻结列**（确认后即使炸板也不回退） |
+| `09:15–09:25` | **实时观察列表**（行数随行情增删）：虚拟撮合价 `bid_p1 >= upper_limit` 即入池，跌出涨停价即**删除**；全 6 列 UPSERT（含冻结列） |
+| `09:25–09:30` | **撮合结算**：以**撮合价** `price`（缺失回落 `bid_p1`）判定：仍 ≥ 涨停价 → UPSERT；否则**删除**该临时代（闪现一下涨停价就撤单的票不入终表）。窗口开到 09:30（连续竞价开始） |
+| `tick_time >= 09:30` | **名单冻结（行数固定）**：只 `UPDATE` 已入表行的实时列 `time/pct_chg/amount/price`；**不新增行、不动冻结列**（确认后即使炸板也不回退） |
 | 缺失语义 | `price <= 0` → `pct_chg/auction_pct` 为 `NULL`（不编造 `-100%`） |
 | 历史 | 只读表 |
 
@@ -468,8 +468,8 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 | 9 | 金额 | `amount` | 表 `amount` = shm `amount(170)` | 实时（**当前 `0.0`，见 §6.6**） |
 | 10 | 流值 | `float_mv` | `daily_basic.circ_mv` | 非 tick |
 | 11 | 最新价 | `price` | 表 `price`：**首板组两张表**按 `/market` 口径对齐（见 §6.12）；其余表 = shm `price(16)` 原始 `last_price` | 实时 |
-| 12 | 竞价涨幅 | `auction_pct` | 竞价类表：表自己的列（`<09:25:30` 实时行情冻结）；其余表：`auction_limit.pct_chg`（§6.12） | 竞价类=冻结 / 其余=09:25 快照 |
-| 13 | 竞价金额 | `auction_amount` | 竞价类表：表自己的列（`<09:25:30` 实时行情冻结）；其余表：`auction_limit.amount`（§6.12） | 竞价类=冻结 / 其余=09:25 快照 |
+| 12 | 竞价涨幅 | `auction_pct` | 竞价类表：表自己的列（`<09:30` 实时行情冻结）；其余表：`auction_limit.pct_chg`（§6.12） | 竞价类=冻结 / 其余=09:25 快照 |
+| 13 | 竞价金额 | `auction_amount` | 竞价类表：表自己的列（`<09:30` 实时行情冻结）；其余表：`auction_limit.amount`（§6.12） | 竞价类=冻结 / 其余=09:25 快照 |
 
 非 tick 字段在读取时从各自权威来源拼，不进本表。
 （`columns.py` 仍描述旧 `/board/panels` 口径；新端点的逐列映射以本节为准。）
@@ -491,7 +491,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
   `OFF_ACC_VOLUME(178)`（本地已构建二进制，未 commit）；本侧读取本就按 170/178，故 #9/#13 在
   09:25 撮合后即有值（撮合前 `amount` 真值为 0）。
 - **P1（硬前提）**：`service` 与 `quote-ingest` 必须同一用户运行，否则 shm 读不到、新表恒空。
-- 竞价表须在 `<09:25:30` 窗口内运行、盘中表须在盘中运行，否则当天补不回来。
+- 竞价表须在 `<09:30` 窗口内运行、盘中表须在盘中运行，否则当天补不回来。
 
 ### 6.7 首板盘中03（`first_board_intraday`）取值
 
@@ -500,8 +500,8 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 ### 6.8 连板竞价05（`consecutive_auction`）
 
-与「首板竞价01」**完全对称**：同一套 13 列取值与写入窗口（`09:25:30` 后名单冻结、冻结列不再变，
-`>=09:25:30` 只更已入表行的实时列），**唯一差别是入池判据 `limit_times >= 1`（昨日涨停/打板）**。
+与「首板竞价01」**完全对称**：同一套 13 列取值与写入窗口（`09:30` 后名单冻结、冻结列不再变，
+`>=09:30` 只更已入表行的实时列），**唯一差别是入池判据 `limit_times >= 1`（昨日涨停/打板）**。
 本期不增连板专属列（一进二/二进三等）。表 `consecutive_auction_snapshot`，写入端
 `write_auction_snapshot(..., lambda times: times >= 1)`（见 `_snapshot_common.py`）。
 
@@ -520,7 +520,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 **`#12 竞价涨幅` / `#13 竞价金额` 来源按表区分**（不是兑底）：
 - **竞价类**（`first_board_auction` / `consecutive_auction`，`own_auction=True`）：用**表自己的列**
-  （写入端在 `<09:25:30` 从**实时行情/shmm** 冻结），**不关 `auction_limit`**；
+  （写入端在 `<09:30` 从**实时行情/shmm** 冻结），**不关 `auction_limit`**；
 - **其余 4 张**（盘中×2 / 翘板 / 容量）：取**全市场 09:25 竞价快照 `auction_limit`**（`pct_chg` / `amount`）。
 
 ### 6.10 翘板模式04（`tipping_mode`）

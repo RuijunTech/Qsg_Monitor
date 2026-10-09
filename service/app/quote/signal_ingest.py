@@ -338,6 +338,13 @@ class SignalIngestManager:
         self._factor_restarts = []
         self._factor_next_retry = 0.0
 
+        # 回放切换：清空当日 6 张看板快照表——后端初始 live 阶段（续传游标、全速）会先写入
+        # 一批盘中行，不清理会让回放页面残留 live 时点的旧数据。
+        if mode == "replay":
+            from ..board.sources import reset_board_snapshots
+
+            await asyncio.to_thread(reset_board_snapshots, self._date)
+
         started = False
 
         # 链路一：quote-ingest

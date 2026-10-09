@@ -264,6 +264,11 @@ class QuoteControl:
             self._reset_cache()
             # 回放：按所选交易日加载对应上下文（前一交易日连板集合 + 题材成分）。
             if mode == "replay":
+                # 重置竞价内存/落库门闩并清当日 auction_limit（旧 live 源此时已停止）：
+                # 避免初始 live 阶段的空 flush 把日期记入 _flushed_dates，导致回放落库被跳过。
+                from ..market.auction import reset_auction_state
+
+                await asyncio.to_thread(reset_auction_state, date)
                 await self._load_replay_context(date)
             self._source = source
             self._task = asyncio.create_task(self._run(source))
@@ -333,6 +338,11 @@ class QuoteControl:
                 # 否则 _current_trade_date() 会回落“日历今天”，把历史回放数据写到今天。
                 replay_date = os.getenv("QUOTE_REPLAY_DATE", "").strip() or self._date_from_path(csv_env)
                 if replay_date:
+                    from ..board.sources import reset_board_snapshots
+                    from ..market.auction import reset_auction_state
+
+                    await asyncio.to_thread(reset_board_snapshots, replay_date)
+                    await asyncio.to_thread(reset_auction_state, replay_date)
                     await self._load_replay_context(replay_date)
                 else:
                     logger.warning(
