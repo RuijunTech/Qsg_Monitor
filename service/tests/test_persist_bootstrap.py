@@ -107,11 +107,11 @@ def test_persist_auction_snapshot_is_readable_by_board(monkeypatch, tmp_path):
 def test_persist_strategy_scores_is_readable_by_board(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     records = [
-        {"ts_code": "000001.SZ", "strategy_id": "first_board_auction", "score": 91.0, "seal_prob": 80.0},
+        {"ts_code": "000001.SZ", "strategy_id": "limit_up_v1", "score": 91.0, "seal_prob": 80.0},
     ]
     assert persist_strategy_scores(records, "20260915", path) == 1
 
-    # 读侧按 (trade_date, ts_code) 取（strategy_id 不参与匹配）
+    # 读侧按 (trade_date, ts_code, limit_up_v1) 匹配
     scores = sources.load_strategy_scores("20260915")
     assert scores["000001.SZ"] == {"score": 91.0, "seal_prob": 80.0}
 

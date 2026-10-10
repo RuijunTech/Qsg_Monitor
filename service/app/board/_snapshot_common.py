@@ -311,7 +311,9 @@ def existing_codes(conn: sqlite3.Connection, table: str, trade_date: str) -> set
 
 
 def build_rows(
-    table: str, strategy_id: str, trade_date: str, own_auction: bool = False
+    table: str,
+    trade_date: str,
+    own_auction: bool = False,
 ) -> list[dict[str, Any]]:
     """读快照表 → 13 列行（tick 派生列取自表；非 tick 列从权威来源拼）。
 

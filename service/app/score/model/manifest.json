@@ -1,0 +1,280 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-10-08T02:24:39.504894+00:00",
+  "task": "limit_up",
+  "description": "涨停封板 / 次日涨幅预测：5 折 XGBoost 集成，分类输出封板概率、回归输出映射到 0-100 的次日涨幅分，另附一列每日截面排名分（对涨幅分的单调变换）。",
+  "input": {
+    "type": "feature_matrix",
+    "description": "77 个工程特征（列顺序必须与 feature_names 完全一致）。发布件已内置预处理：可直接传入原始因子表（factors_*.csv schema），内部会构造 12 个交叉特征；若只传特征矩阵，列顺序必须与 feature_names 一致。",
+    "n_features": 77,
+    "feature_names": [
+      "auction_metrics_0920.value",
+      "auction_metrics_0920.matched_amount",
+      "auction_metrics_0920.unmatched_amount",
+      "limit_up_amount.value",
+      "limit_up_amount.amount",
+      "limit_up_cancel.value",
+      "limit_up_cancel.cancel_count",
+      "limit_up_cancel.big_cancel_count",
+      "limit_up_cancel.cancel_amount",
+      "limit_up_cancel.big_cancel_amount",
+      "limit_up_cancel.sell_cancel_count",
+      "limit_up_cancel.sell_big_cancel_amount",
+      "limit_up_cancel.max_1min_cancel_amount",
+      "limit_up_jump.value",
+      "limit_up_jump.tick_jump_sum",
+      "limit_up_jump.huge_jump_sum",
+      "limit_up_jump.tick_jump_ewa_10s",
+      "limit_up_jump.huge_jump_ewa_10s",
+      "limit_up_jump.tick_jump_ewa_30s",
+      "limit_up_jump.huge_jump_ewa_30s",
+      "limit_up_jump.tick_jump_ewa_60s",
+      "limit_up_jump.huge_jump_ewa_60s",
+      "limit_up_momentum.value",
+      "limit_up_momentum.ret_3s",
+      "limit_up_momentum.turnover_share_3s",
+      "limit_up_momentum.ret_10s",
+      "limit_up_momentum.turnover_share_10s",
+      "limit_up_momentum.ret_30s",
+      "limit_up_momentum.turnover_share_30s",
+      "limit_up_momentum.ret_600s",
+      "limit_up_momentum.turnover_share_600s",
+      "limit_up_strength.value",
+      "limit_up_strength.order_imbalance",
+      "limit_up_strength.active_imbalance",
+      "limit_up_strength.price_deviation",
+      "limit_up_strength.max_buy_order_num_3s",
+      "limit_up_strength.max_buy_order_amount_3s",
+      "limit_up_strength.max_sell_order_num_3s",
+      "limit_up_strength.max_sell_order_amount_3s",
+      "limit_up_strength.max_order_num_ratio_3s",
+      "limit_up_strength.max_order_amount_ratio_3s",
+      "limit_up_strength.max_buy_order_num_10s",
+      "limit_up_strength.max_buy_order_amount_10s",
+      "limit_up_strength.max_sell_order_num_10s",
+      "limit_up_strength.max_sell_order_amount_10s",
+      "limit_up_strength.max_order_num_ratio_10s",
+      "limit_up_strength.max_order_amount_ratio_10s",
+      "limit_up_strength.max_buy_order_num_30s",
+      "limit_up_strength.max_buy_order_amount_30s",
+      "limit_up_strength.max_sell_order_num_30s",
+      "limit_up_strength.max_sell_order_amount_30s",
+      "limit_up_strength.max_order_num_ratio_30s",
+      "limit_up_strength.max_order_amount_ratio_30s",
+      "limit_up_strength.max_buy_order_num_60s",
+      "limit_up_strength.max_buy_order_amount_60s",
+      "limit_up_strength.max_sell_order_num_60s",
+      "limit_up_strength.max_sell_order_amount_60s",
+      "limit_up_strength.max_order_num_ratio_60s",
+      "limit_up_strength.max_order_amount_ratio_60s",
+      "limit_up_time.value",
+      "limit_up_time.limit_up_time",
+      "limit_up_time.seconds_from_open",
+      "tw_active_order_flow_decay10m.value",
+      "tw_active_order_flow_decay10m.tw_buy",
+      "tw_active_order_flow_decay10m.tw_sell",
+      "x_cancel_to_turnover",
+      "x_big_cancel_share",
+      "x_sell_big_cancel_share",
+      "x_cancel_concentration",
+      "x_auction_matched_share",
+      "x_auction_net_imb",
+      "x_tw_buy_share",
+      "x_tw_net_share",
+      "x_order_active_resonance",
+      "x_imbalance_spread",
+      "x_turnover_to_auction",
+      "x_auction_value_x_imb"
+    ],
+    "dtype": "float64",
+    "missing": "不支持 NaN；训练时已剔除任一特征缺失的样本。"
+  },
+  "output": {
+    "type": "table",
+    "aggregation": "5 折模型对同一输入的预测取算术平均。",
+    "columns": {
+      "prob_limit_close": "封板概率，5 折分类模型预测概率的均值，取值 [0,1]。",
+      "next_open_to_limit_gain": "次日涨幅分，由回归预测 ratio 经 min-max 映射到 [0,100]，越高表示次日开盘相对当日涨停价溢价越强。",
+      "next_open_to_limit_rank": "每日截面排名分，[0,100]：同一交易日内对该 ratio 升序取平均秩，映射为 (rank-0.5)/n*100，使分数在日内等间隔铺开。是对 next_open_to_limit_gain 的单调变换（日内 Spearman 恒为 1.0），不提供新的排序信息；无 date 输入时退化为全量排名。"
+    },
+    "mapping": {
+      "source": "next_open_to_limit_ratio",
+      "formula": "gain_pct=(ratio-1)*100; gain=clip((gain_pct-lo)/(hi-lo)*100, 0, 100)",
+      "lo": -26.5455,
+      "hi": 30.93300000000001,
+      "note": "lo/hi 为训练集 (next_open_to_limit_ratio-1)*100 的最小/最大值。"
+    }
+  },
+  "models": {
+    "classifier": {
+      "objective": "binary:logistic",
+      "label": "is_limit_close",
+      "positive_class": "1 = 收盘封板",
+      "files": [
+        "clf_fold1.json",
+        "clf_fold2.json",
+        "clf_fold3.json",
+        "clf_fold4.json",
+        "clf_fold5.json"
+      ]
+    },
+    "regressor": {
+      "objective": "reg:squarederror",
+      "label": "next_open_to_limit_ratio",
+      "files": [
+        "reg_fold1.json",
+        "reg_fold2.json",
+        "reg_fold3.json",
+        "reg_fold4.json",
+        "reg_fold5.json"
+      ]
+    }
+  },
+  "training": {
+    "cv": "按交易日顺序 TimeSeriesSplit，同日样本不跨折；早停验证集取训练折尾部 10%%",
+    "n_splits": 5,
+    "seed": 42,
+    "threshold": 0.5,
+    "xgb_params": {
+      "max_depth": 6,
+      "learning_rate": 0.05,
+      "n_estimators": 2000,
+      "early_stopping_rounds": 50,
+      "tree_method": "hist",
+      "random_state": 42
+    }
+  },
+  "recommended_threshold": {
+    "target_coverage": 0.6,
+    "threshold": 0.7356283283233642,
+    "coverage": 0.5949931135056307,
+    "precision": 0.7990196078431373,
+    "n_selected": 7344,
+    "n_oof": 12343
+  },
+  "folds": [
+    {
+      "fold": 1,
+      "n_train": 2293,
+      "n_test": 2214,
+      "train_dates": [
+        20251009,
+        20251114
+      ],
+      "test_dates": [
+        20251117,
+        20251223
+      ],
+      "clf_model_file": "clf_fold1.json",
+      "reg_model_file": "reg_fold1.json",
+      "best_iteration": {
+        "clf": 0,
+        "reg": 42
+      }
+    },
+    {
+      "fold": 2,
+      "n_train": 4507,
+      "n_test": 2900,
+      "train_dates": [
+        20251009,
+        20251223
+      ],
+      "test_dates": [
+        20251224,
+        20260202
+      ],
+      "clf_model_file": "clf_fold2.json",
+      "reg_model_file": "reg_fold2.json",
+      "best_iteration": {
+        "clf": 213,
+        "reg": 110
+      }
+    },
+    {
+      "fold": 3,
+      "n_train": 7407,
+      "n_test": 2172,
+      "train_dates": [
+        20251009,
+        20260202
+      ],
+      "test_dates": [
+        20260203,
+        20260319
+      ],
+      "clf_model_file": "clf_fold3.json",
+      "reg_model_file": "reg_fold3.json",
+      "best_iteration": {
+        "clf": 92,
+        "reg": 86
+      }
+    },
+    {
+      "fold": 4,
+      "n_train": 9579,
+      "n_test": 2140,
+      "train_dates": [
+        20251009,
+        20260319
+      ],
+      "test_dates": [
+        20260320,
+        20260428
+      ],
+      "clf_model_file": "clf_fold4.json",
+      "reg_model_file": "reg_fold4.json",
+      "best_iteration": {
+        "clf": 64,
+        "reg": 88
+      }
+    },
+    {
+      "fold": 5,
+      "n_train": 11719,
+      "n_test": 2917,
+      "train_dates": [
+        20251009,
+        20260428
+      ],
+      "test_dates": [
+        20260429,
+        20260609
+      ],
+      "clf_model_file": "clf_fold5.json",
+      "reg_model_file": "reg_fold5.json",
+      "best_iteration": {
+        "clf": 67,
+        "reg": 95
+      }
+    }
+  ],
+  "cv_metrics": {
+    "classification": {
+      "n_oof": 12343,
+      "accuracy": 0.7589726970752654,
+      "f1_macro": 0.4483524037893485,
+      "precision": 0.7657213316892725,
+      "recall": 0.9867584745762712,
+      "auc_roc": 0.58336545114055,
+      "majority_class_rate": 0.764805962893948,
+      "threshold": 0.5
+    },
+    "regression": {
+      "n_oof": 12343,
+      "rmse": 0.05625167466307509,
+      "mae": 0.040726279855379376,
+      "pearson_corr": 0.36477148618907385,
+      "direction_accuracy": 0.5700396986145994
+    }
+  },
+  "preprocess": {
+    "n_features": 77,
+    "n_base_features": 65,
+    "n_cross_features": 12,
+    "rows_kept": 14636,
+    "n_trade_days": 162,
+    "date_min": 20251009,
+    "date_max": 20260609
+  }
+}

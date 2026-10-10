@@ -14,7 +14,7 @@ from ._snapshot_common import build_rows as _build_rows
 from ._snapshot_common import envelope, read_snapshots, write_intraday_snapshot
 
 TABLE = "first_board_intraday_snapshot"
-STRATEGY_ID = "first_board_intraday"
+TABLE_ID = "first_board_intraday"
 
 
 def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None = None) -> int:
@@ -27,8 +27,8 @@ def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None
 
 
 def build_rows(trade_date: str) -> list[dict[str, Any]]:
-    return _build_rows(TABLE, STRATEGY_ID, trade_date)
+    return _build_rows(TABLE, trade_date)
 
 
 def build_panels(trade_date: str) -> dict[str, Any]:
-    return envelope(trade_date, {STRATEGY_ID: build_rows(trade_date)})
+    return envelope(trade_date, {TABLE_ID: build_rows(trade_date)})

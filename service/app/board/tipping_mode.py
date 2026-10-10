@@ -21,7 +21,7 @@ from ..quote.codes import to_ts_code
 logger = logging.getLogger(__name__)
 
 TABLE = "tipping_mode_snapshot"
-STRATEGY_ID = "tipping_mode"
+TABLE_ID = "tipping_mode"
 # 价格比较容差（价格最小变动 0.01，f32→f64 转换可能有尾差）
 _EPS = 1e-6
 
@@ -92,8 +92,8 @@ def update_tick(trade_date: str, tick: Any) -> None:
 
 
 def build_rows(trade_date: str) -> list[dict[str, Any]]:
-    return _build_rows(TABLE, STRATEGY_ID, trade_date)
+    return _build_rows(TABLE, trade_date)
 
 
 def build_panels(trade_date: str) -> dict[str, Any]:
-    return envelope(trade_date, {STRATEGY_ID: build_rows(trade_date)})
+    return envelope(trade_date, {TABLE_ID: build_rows(trade_date)})

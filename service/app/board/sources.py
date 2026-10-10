@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
+from ..score.types import STRATEGY_ID_LIMIT_UP_V1
+
 logger = logging.getLogger(__name__)
 
 EVENTS_DB = Path(os.getenv("EVENTS_DB", "/nas/event-stocks-cj/events.db"))
@@ -148,8 +150,7 @@ class BoardFacts:
     topics: list[str] = field(default_factory=list)
     reason: str | None = None
     news: str | None = None
-    # 打分产出（{score, seal_prob}）；按 (trade_date, ts_code) 匹配
-    # （写入侧 strategy_id 写空串，不再按 strategy_id 区分策略）
+    # 打分产出（{score, seal_prob}）；按 trade_date + ts_code + limit_up_v1 匹配
     strategy_scores: dict[str, float | None] = field(default_factory=dict)
 
 
@@ -616,13 +617,15 @@ def _format_news(title: str, calendar_day: Any) -> str:
 
 
 def load_strategy_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
-    """打分产出（score / seal_prob）。产出方：score worker 落库（strategy_score）。
+    """Read score and seal probability from the current limit_up_v1 strategy.
 
-    键为 ``ts_code``（按 trade_date + ts_code 匹配）；写入侧 strategy_id 写空串，
-    不作为匹配键。
+    Historical rows with an empty strategy_id are intentionally not read.
     """
     rows = _select(
-        "strategy_score", "ts_code, score, seal_prob", "trade_date = ?", (trade_date,)
+        "strategy_score",
+        "ts_code, score, seal_prob",
+        "trade_date = ? AND strategy_id = ?",
+        (trade_date, STRATEGY_ID_LIMIT_UP_V1),
     )
     return {
         str(row["ts_code"]): {
