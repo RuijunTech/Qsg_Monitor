@@ -3,10 +3,11 @@
 **链路一（既有）**：`quote-ingest`（qsg-aggregation）——MDBX tick → kline/seal 信号
 → `/dev/shm/qsg_aggregation`；本管理器轮询读回更新内存快照并落 SQLite。
 
-**链路二（本方案）**：`qsg-signal-live`（hlib）——它自己 spawn `market-ingest`
-（qsg-aggregation，MDBX tick+order → 定长协议流）→ 归并/timer → 驱动 8 个因子
-`.so` → 每 `QSG_FACTOR_FLUSH_MS` 写 `/dev/shm/qsg_factors`；本管理器轮询读回进
-`factor_store`（`(name, symbol)` 最新值表）。
+**链路二（单进程合并后）**：`qsg-signal-live`（qsg-aggregation，包名 factor-live）
+——单进程内 MDBX tick+order 直读 → 归并/timer → 驱动 8 个因子 `.so` → 每
+`QSG_FACTOR_FLUSH_MS` 写 `/dev/shm/qsg_factors`；本管理器轮询读回进
+`factor_store`（`(name, symbol)` 最新值表）。见 qsg-aggregation
+`docs/plan_factor_chain_single_process.md`。
 
 两条链路**彼此独立降级**：任一二进制缺失/启动失败只置该链路的 degraded，不影响另一条。
 支持 live（实时跟随）与 replay（回放后退出）两种模式。
@@ -49,14 +50,13 @@ QUOTE_INGEST_CURSOR_DIR = os.getenv(
 # 信号轮询间隔（秒）
 POLL_INTERVAL = float(os.getenv("QUOTE_INGEST_POLL", "0.5"))
 
-# ── 链路二：qsg-signal-live + market-ingest（本方案）────────────────────────
+# ── 链路二：qsg-signal-live（单进程因子链路，见 qsg-aggregation
+#    docs/plan_factor_chain_single_process.md）───────────────────────────────
+# 交付物二进制名沿用 qsg-signal-live，但改由 qsg-aggregation 构建（包名 factor-live）：
+# MDBX 直读 + 归并/timer/因子引擎同进程，无子进程、无管道。
 QSG_SIGNAL_LIVE_BIN = os.getenv(
     "QSG_SIGNAL_LIVE_BIN",
-    "/home/huajun/ai_projects/hlib_rs/target/release/qsg-signal-live",
-)
-QSG_MARKET_INGEST_BIN = os.getenv(
-    "QSG_MARKET_INGEST_BIN",
-    "/home/huajun/ai_projects/qsg-aggregation/target/release/market-ingest",
+    "/home/huajun/ai_projects/qsg-aggregation/target/release/qsg-signal-live",
 )
 # 8 个因子信号 .so（逗号分隔；默认按 hlib 构建目录拼）
 _FACTOR_SIGNAL_NAMES = (
@@ -78,17 +78,17 @@ QSG_SIGNAL_LIVE_SIGNALS = os.getenv(
 )
 QSG_FACTOR_SEGMENT = os.getenv("QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
 QSG_FACTOR_FLUSH_MS = int(os.getenv("QSG_FACTOR_FLUSH_MS", "2000"))
-# 宿主 RLIMIT_AS 软限（防宿主 OOM 波及同机 quote_server）。注意 market-ingest 会
-# mmap MDBX 整库（虚拟地址空间可达数十 GB），因此只压软限、不压硬限——
-# qsg-signal-live 在 spawn 子进程前会临时把软限抬到硬限，spawn 后收回。
-QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES = int(
-    os.getenv("QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES", str(4 * 1024**3))
+# 因子宿主内存围栏：单进程合并后不再用 RLIMIT_AS（与 MDBX mmap 的数十 GB
+# 虚拟地址空间冲突），改由进程内 RSS 看门狗承担（宿主 --watchdog-anon-mb）。
+# 看门狗阈值（MB，透传宿主；0=关闭）。
+QSG_SIGNAL_LIVE_WATCHDOG_MB = int(
+    os.getenv("QSG_SIGNAL_LIVE_WATCHDOG_MB", "4096")
 )
 # 盘后/联调：不做墙钟收盘收尾（否则当日 15:05 之后宿主一启动就退出→被反复重启）
 QSG_SIGNAL_LIVE_NO_CLOSE_CHECK = os.getenv(
     "QSG_SIGNAL_LIVE_NO_CLOSE_CHECK", ""
 ).strip().lower() in ("1", "true", "yes", "on")
-# 调试/联调灰度：只跑指定 6 位代码（逗号分隔；透传宿主 → market-ingest）
+# 调试/联调灰度：只跑指定 6 位代码（逗号分隔；透传宿主）
 QSG_SIGNAL_LIVE_SYMBOLS = os.getenv("QSG_SIGNAL_LIVE_SYMBOLS", "").strip()
 
 # ── 链路三：打分 worker（因子段 → limit_up 模型 → strategy_score）────────────
@@ -108,26 +108,6 @@ _SERVICE_DIR = str(Path(__file__).resolve().parents[2])
 _FACTOR_RESTART_BACKOFF = (10.0, 30.0, 120.0)
 _FACTOR_RESTART_WINDOW = 3600.0
 _FACTOR_RESTART_MAX = 5
-
-
-def _make_as_limit_preexec(limit_bytes: int):
-    """返回只压低 RLIMIT_AS **软限**的 preexec（硬限保持不变）。
-
-    硬限不降 → qsg-signal-live 才能临时抬软限去 spawn market-ingest（后者要 mmap
-    MDBX 整库）；而宿主自身的堆仍被软限约束，分配失败即崩溃 → 由本管理器的
-    自动重启兜住（重启 = 全天重放自愈）。
-    """
-
-    def _apply() -> None:  # pragma: no cover - 子进程 fork 后执行
-        try:
-            import resource  # noqa: PLC0415
-
-            _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-            resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, hard))
-        except Exception:  # noqa: BLE001
-            pass
-
-    return _apply
 
 
 class SignalIngestManager:
@@ -221,8 +201,6 @@ class SignalIngestManager:
         return (
             os.path.isfile(QSG_SIGNAL_LIVE_BIN)
             and os.access(QSG_SIGNAL_LIVE_BIN, os.X_OK)
-            and os.path.isfile(QSG_MARKET_INGEST_BIN)
-            and os.access(QSG_MARKET_INGEST_BIN, os.X_OK)
             and bool(QSG_SIGNAL_LIVE_SIGNALS.strip())
         )
 
@@ -251,14 +229,14 @@ class SignalIngestManager:
         return cmd
 
     def _build_factor_cmd(self, mode: str) -> list[str]:
-        """构建 qsg-signal-live 启动命令（它自己 spawn market-ingest）。"""
+        """构建 qsg-signal-live（单进程因子链路）启动命令。"""
         cmd = [
             QSG_SIGNAL_LIVE_BIN,
             "--db-root", MDBX_ROOT,
             "--date", self._date,
-            "--market-ingest", QSG_MARKET_INGEST_BIN,
             "--segment", QSG_FACTOR_SEGMENT,
             "--flush-interval-ms", str(QSG_FACTOR_FLUSH_MS),
+            "--watchdog-anon-mb", str(QSG_SIGNAL_LIVE_WATCHDOG_MB),
         ]
         for so in self._factor_signals:
             cmd += ["--signal", so]
@@ -376,7 +354,7 @@ class SignalIngestManager:
         else:
             self._factor_degraded = (
                 f"qsg-signal-live 不可用: {QSG_SIGNAL_LIVE_BIN} / "
-                f"market-ingest: {QSG_MARKET_INGEST_BIN}"
+                f"信号: {QSG_SIGNAL_LIVE_SIGNALS}"
             )
             logger.warning(
                 "signal ingest: %s，因子链路降级", self._factor_degraded
@@ -399,21 +377,21 @@ class SignalIngestManager:
             self._poll_task = asyncio.create_task(self._poll_loop())
 
     async def _spawn_factor(self, mode: str) -> None:
-        """拉起 qsg-signal-live（带 RLIMIT_AS 软限 + 独立会话，便于整组回收）。"""
+        """拉起 qsg-signal-live（单进程因子链路；独立会话，便于整组回收）。
+
+        内存围栏由宿主进程内 RSS 看门狗承担（--watchdog-anon-mb），
+        不再用 preexec 压 RLIMIT_AS（与 MDBX mmap 冲突，见设计文档 §6）。
+        """
         cmd = self._build_factor_cmd(mode)
-        limit = QSG_SIGNAL_LIVE_MEM_LIMIT_BYTES
-        kwargs: dict = {}
-        if limit > 0:
-            kwargs["preexec_fn"] = _make_as_limit_preexec(limit)
         logger.info(
-            "signal ingest: 启动 qsg-signal-live mode=%s limit_as=%s cmd=%s", mode, limit, cmd
+            "signal ingest: 启动 qsg-signal-live mode=%s watchdog_mb=%s cmd=%s",
+            mode, QSG_SIGNAL_LIVE_WATCHDOG_MB, cmd,
         )
         self._factor_proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,  # 宿主与其子进程 market-ingest 同组，便于整组回收
-            **kwargs,
+            start_new_session=True,  # 独立会话，退出时整组回收
         )
         asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live"))
 

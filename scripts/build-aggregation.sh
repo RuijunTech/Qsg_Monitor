@@ -79,25 +79,19 @@ cd "$BUILD_DIR/qsg-aggregation"
 CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release
 
 echo ""
-echo "✓ 产物（与 service/.env.dev 的 QUOTE_INGEST_BIN/SIGNALS 对应）："
+echo "✓ 产物（与 service/.env.dev 的 QUOTE_INGEST_BIN/QSG_SIGNAL_LIVE_BIN/SIGNALS 对应）："
 ls -lh "$TARGET_DIR/release/quote-ingest" \
        "$TARGET_DIR/release/market-ingest" \
+       "$TARGET_DIR/release/qsg-signal-live" \
        "$TARGET_DIR/release/libkline_signal.so" \
        "$TARGET_DIR/release/libseal_signal.so"
 
-# ── 5. 因子宿主二进制（hlib_rs 构建产物）────────────────────────
-# qsg-signal-live 是 hlib_rs 的交付物，本脚本不编它的依赖树（hlib 的 vendor/
-# 未随源码拉取）。若本机已有构建产物则拷到同一目录，保证两二进制成对部署。
-HOST_SRC="${QSG_SIGNAL_LIVE_SRC:-$HOME/qbuild/hlib_rs/target/release/qsg-signal-live}"
-if [[ -x "$HOST_SRC" ]]; then
-    cp -f "$HOST_SRC" "$TARGET_DIR/release/qsg-signal-live"
-    echo "✓ 已拷贝宿主：$TARGET_DIR/release/qsg-signal-live"
-else
-    echo "  ⚠ 未找到宿主二进制：$HOST_SRC"
-    echo "  因子链路需先构建 hlib_rs 的 qsg-signal-live 并拷贝到 $TARGET_DIR/release/（或设 QSG_SIGNAL_LIVE_SRC）"
-    echo "  构建：cd <hlib_rs> && cargo build --release -p qsg-signal-live"
-fi
-echo ""
+# ── 5. 因子宿主 ──────────────────────────────
+# 单进程合并后 qsg-signal-live 由本 workspace 的 factor-live crate 构建
+# （交付物二进制名沿用 qsg-signal-live；见 docs/plan_factor_chain_single_process.md），
+# 已随上面 `cargo build --release` 产出。
+# 因子 .so（lib{n}_signal.so）仍由 hlib_rs 构建，见 .env.dev 的 QSG_SIGNAL_LIVE_SIGNALS。
+
 echo "重启后端即可自动拉起两条链路："
-echo "  链路一 quote-ingest（封板/K线）· 链路二 qsg-signal-live→market-ingest（因子）"
+echo "  链路一 quote-ingest（封板/K线）· 链路二 qsg-signal-live（单进程因子）"
 echo "  kill \$(cat $REPO_ROOT/logs/backend.pid)  # 再按 scripts/start-dev.sh 方式启动"

@@ -73,11 +73,11 @@ def test_start_does_not_reset_when_resume(monkeypatch, cursor_dir):
 # ── 新增：因子链路命令构造 / 就绪检查 ──────────────────────────
 
 
-def _patch_factor_paths(monkeypatch, host="/x/qsg-signal-live", mid="/x/market-ingest"):
+def _patch_factor_paths(monkeypatch, host="/x/qsg-signal-live"):
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_BIN", host)
-    monkeypatch.setattr(sig_mod, "QSG_MARKET_INGEST_BIN", mid)
     monkeypatch.setattr(sig_mod, "QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
     monkeypatch.setattr(sig_mod, "QSG_FACTOR_FLUSH_MS", 2000)
+    monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_WATCHDOG_MB", 4096)
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_SYMBOLS", "")
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_NO_CLOSE_CHECK", False)
 
@@ -90,7 +90,9 @@ def test_build_factor_cmd_live(monkeypatch):
     cmd = mgr._build_factor_cmd("live")
     assert cmd[0] == "/x/qsg-signal-live"
     assert ["--db-root", sig_mod.MDBX_ROOT] == cmd[1:3]
-    assert "--market-ingest" in cmd and "/x/market-ingest" in cmd
+    # 单进程合并：不再有 --market-ingest；新增看门狗阈值
+    assert "--market-ingest" not in cmd
+    assert cmd[cmd.index("--watchdog-anon-mb") + 1] == "4096"
     assert cmd[cmd.index("--segment") + 1] == "/dev/shm/qsg_factors"
     assert cmd[cmd.index("--flush-interval-ms") + 1] == "2000"
     assert cmd.count("--signal") == 2
@@ -112,18 +114,12 @@ def test_build_factor_cmd_replay_and_symbols(monkeypatch):
 
 def test_factor_binary_ready(tmp_path, monkeypatch):
     host = tmp_path / "qsg-signal-live"
-    mid = tmp_path / "market-ingest"
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_BIN", str(host))
-    monkeypatch.setattr(sig_mod, "QSG_MARKET_INGEST_BIN", str(mid))
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_SIGNALS", "/x/a.so")
     assert not SignalIngestManager._factor_binary_ready()
 
     host.write_text("#!/bin/sh\n")
     host.chmod(0o755)
-    assert not SignalIngestManager._factor_binary_ready(), "还缺 market-ingest"
-
-    mid.write_text("#!/bin/sh\n")
-    mid.chmod(0o755)
     assert SignalIngestManager._factor_binary_ready()
 
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_SIGNALS", "")
