@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Any, Optional
+from typing import Any
 
 # 因子链路承载的信号名（与 qsg-signal-live 加载的 8 个 .so 对应）
 FACTOR_SIGNALS = frozenset(
@@ -42,6 +42,7 @@ FACTOR_SIGNALS = frozenset(
 _lock = threading.Lock()
 # (signal_name, symbol) → 最新 SignalData dict
 _latest: dict[tuple[str, str], dict[str, Any]] = {}
+_generation = 0
 
 
 def update_factors(signals: list[dict[str, Any]]) -> int:
@@ -50,6 +51,8 @@ def update_factors(signals: list[dict[str, Any]]) -> int:
     同 ``(name, symbol)`` 后到覆盖先到（这 8 个信号都是 1 次/天/symbol，
     覆盖语义天然幂等；宿主重启重放时也靠它去重）。
     """
+    global _generation
+
     n = 0
     with _lock:
         for sig in signals:
@@ -59,16 +62,18 @@ def update_factors(signals: list[dict[str, Any]]) -> int:
                 continue
             _latest[(name, symbol)] = sig
             n += 1
+        if n:
+            _generation += 1
     return n
 
 
-def get_factor(name: str, symbol: str) -> Optional[dict[str, Any]]:
+def get_factor(name: str, symbol: str) -> dict[str, Any] | None:
     """取单个 ``(signal, symbol)`` 的最新 SignalData；无则 None。"""
     with _lock:
         return _latest.get((name, symbol))
 
 
-def get_value(name: str, symbol: str, field: str) -> Optional[float]:
+def get_value(name: str, symbol: str, field: str) -> float | None:
     """取单个 ``(signal, symbol)`` 某字段的最新值；无则 None。
 
     ``field`` 是 ``values`` 里的字段名（如 ``"value"`` / ``"order_imbalance"``）。
@@ -85,7 +90,9 @@ def get_value(name: str, symbol: str, field: str) -> Optional[float]:
     return None
 
 
-def factors_for(name: Optional[str] = None, symbol: Optional[str] = None) -> list[dict[str, Any]]:
+def factors_for(
+    name: str | None = None, symbol: str | None = None
+) -> list[dict[str, Any]]:
     """按信号名/代码过滤当前全部最新因子值（两者皆 None = 全量）。"""
     with _lock:
         items = list(_latest.items())
@@ -99,7 +106,16 @@ def factors_for(name: Optional[str] = None, symbol: Optional[str] = None) -> lis
     return out
 
 
+def factors_snapshot() -> tuple[list[dict[str, Any]], int]:
+    """Atomically return all latest frames and their store generation."""
+    with _lock:
+        return list(_latest.values()), _generation
+
+
 def clear() -> None:
     """清空（交易日切换 / 测试用）。"""
+    global _generation
+
     with _lock:
         _latest.clear()
+        _generation += 1

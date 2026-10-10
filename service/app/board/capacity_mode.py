@@ -31,7 +31,7 @@ from ._snapshot_common import (
 logger = logging.getLogger(__name__)
 
 TABLE = "capacity_mode_snapshot"
-STRATEGY_ID = "capacity_mode"
+TABLE_ID = "capacity_mode"
 # 阈值（可用环境变量覆盖）
 FLOAT_MV_MIN = float(os.getenv("BOARD_CAPACITY_FLOAT_MV", "5e9"))  # 流通市值 50 亿元
 PREV_AMOUNT_MIN = float(os.getenv("BOARD_CAPACITY_AMOUNT", "5e8"))  # 昨日成交额 5 亿元
@@ -88,8 +88,8 @@ def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None
 
 
 def build_rows(trade_date: str) -> list[dict[str, Any]]:
-    return _build_rows(TABLE, STRATEGY_ID, trade_date)
+    return _build_rows(TABLE, trade_date)
 
 
 def build_panels(trade_date: str) -> dict[str, Any]:
-    return envelope(trade_date, {STRATEGY_ID: build_rows(trade_date)})
+    return envelope(trade_date, {TABLE_ID: build_rows(trade_date)})

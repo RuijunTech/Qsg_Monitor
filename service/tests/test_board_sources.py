@@ -107,13 +107,22 @@ def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
     conn = sqlite3.connect(path)
     conn.execute(
         "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES ('20260915', '000001.SZ', 'first_board_intraday', 88.0, 76.5, '2026-09-15T10:00:00')"
+        "VALUES ('20260915', '000001.SZ', 'limit_up_v1', 88.0, 76.5, '2026-09-15T10:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES ('20260915', '000001.SZ', '', 1.0, 2.0, '2026-09-15T10:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES ('20260915', '000001.SZ', 'first_board_intraday', 3.0, 4.0, '2026-09-15T10:00:00')"
     )
     conn.commit()
     conn.close()
 
-    scores = sources.load_strategy_scores("20260915")
-    assert scores["000001.SZ"] == {"score": 88.0, "seal_prob": 76.5}
+    assert sources.load_strategy_scores("20260915") == {
+        "000001.SZ": {"score": 88.0, "seal_prob": 76.5}
+    }
 
 
 # ── 事件库 ────────────────────────────────────────────────────────────────────
@@ -451,7 +460,7 @@ def test_collect_accepts_strategy_score_rows(monkeypatch, tmp_path):
     conn = sqlite3.connect(path)
     conn.execute(
         "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES (?, '000001.SZ', '', 88.0, 76.5, '2026-10-08T10:00:00')",
+        "VALUES (?, '000001.SZ', 'limit_up_v1', 88.0, 76.5, '2026-10-08T10:00:00')",
         (sources.today(),),
     )
     conn.commit()

@@ -8,25 +8,29 @@
 `.so` → 每 `QSG_FACTOR_FLUSH_MS` 写 `/dev/shm/qsg_factors`；本管理器轮询读回进
 `factor_store`（`(name, symbol)` 最新值表）。
 
-两条链路**彼此独立降级**：任一二进制缺失/启动失败只置该链路的 degraded，不影响另一条。
-支持 live（实时跟随）与 replay（回放后退出）两种模式。
+**链路三（进程内打分）**：`factor_store` 最新因子 → 本地解压的 `limit_up` 模型
+→ `strategy_score`。不再启动独立打分进程，也不再使用历史 zipapp 发布件。
+
+前两条子进程链路彼此独立降级；打分只依赖第二条的 `factor_store` 与本地模型，
+也可独立降级。支持 live（实时跟随）与 replay（回放后退出）两种模式。
 """
 
 import asyncio
 import logging
 import os
 import signal
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from ..market.factor_store import update_factors
+from ..market.factor_store import clear as clear_factors
+from ..market.factor_store import factors_snapshot, update_factors
 from ..market.signal_update import apply_signals
 from ..persistence.factor_table_reader import FactorTableReader
 from ..persistence.persist_signals import persist_signals
 from ..persistence.shm_reader import ShmSignalReader
+from ..score.engine import ScoreEngine, build_default_score_engine
 
 logger = logging.getLogger(__name__)
 
@@ -91,18 +95,19 @@ QSG_SIGNAL_LIVE_NO_CLOSE_CHECK = os.getenv(
 # 调试/联调灰度：只跑指定 6 位代码（逗号分隔；透传宿主 → market-ingest）
 QSG_SIGNAL_LIVE_SYMBOLS = os.getenv("QSG_SIGNAL_LIVE_SYMBOLS", "").strip()
 
-# ── 链路三：打分 worker（因子段 → limit_up 模型 → strategy_score）────────────
-# 独立进程：读因子段（自己的游标）+ 用 pyz 缓存里的 pandas/xgboost 预测，落 strategy_score
+# ── 链路三：进程内打分（factor_store → limit_up 模型 → strategy_score）────────
 QSG_SCORE_ENABLED = os.getenv("QSG_SCORE_ENABLED", "1").strip().lower() in (
     "1", "true", "yes", "on",
 )
-QSG_SCORE_PYZ = os.getenv("QSG_SCORE_PYZ", "/home/liuhong/download/limit_up.pyz")
+_SCORE_PACKAGE_DIR = Path(__file__).resolve().parents[1] / "score"
+QSG_SCORE_MODEL_DIR = os.getenv(
+    "QSG_SCORE_MODEL_DIR",
+    str(_SCORE_PACKAGE_DIR / "model"),
+)
 QSG_SCORE_INTERVAL = float(os.getenv("QSG_SCORE_INTERVAL", "5"))
 QSG_SCORE_DB = os.getenv(
     "QSG_SCORE_DB", os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
 )
-# service 根目录（跑 worker 的 cwd，保证 `-m app.score.worker` 可导入）
-_SERVICE_DIR = str(Path(__file__).resolve().parents[2])
 
 # 宿主崩溃自动重启：退避序列（秒）/ 计数窗口 / 窗口内最大次数
 _FACTOR_RESTART_BACKOFF = (10.0, 30.0, 120.0)
@@ -139,7 +144,12 @@ class SignalIngestManager:
         self._poll_task: asyncio.Task | None = None
         self._reader = ShmSignalReader(QUOTE_INGEST_SEGMENT)
         self._factor_reader = FactorTableReader(QSG_FACTOR_SEGMENT)
-        self._score_proc: asyncio.subprocess.Process | None = None
+        self._score_engine: ScoreEngine | None = None
+        self._model_load_task: asyncio.Task | None = None
+        self._score_model_ready = False
+        self._score_model_error = ""
+        self._score_failed_count = 0
+        self._score_last_success_at: float | None = None
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
         self._factor_signals = [s.strip() for s in QSG_SIGNAL_LIVE_SIGNALS.split(",") if s.strip()]
         self._mode = "live"  # 当前模式（供前端查询）
@@ -151,9 +161,12 @@ class SignalIngestManager:
         self._factor_degraded = ""  # 非空 = 链路二降级原因
         self._active = False  # 是否已启动（轮询循环存活条件）
         self._factor_closed = False  # 宿主已正常收盘退出（非降级，不再重启）
-        self._score_degraded = ""    # 非空 = 链路三（打分 worker）降级/跳过原因
-        self._score_restarts: list[float] = []
-        self._score_next_retry = 0.0
+        self._score_degraded = ""    # 非空 = 进程内打分降级/跳过原因
+        self._score_last_run = 0.0
+        self._score_signature: int | None = None
+        self._score_pool: set[str] | None = None
+        self._factor_sync_ok = False
+        self._score_factor_generation: int | None = None
         self._factor_restarts: list[float] = []  # 宿主重启时间戳（monotonic）
         self._factor_next_retry = 0.0
 
@@ -201,8 +214,8 @@ class SignalIngestManager:
 
     @property
     def score_running(self) -> bool:
-        """链路三（打分 worker）是否在跑。"""
-        return self._score_proc is not None and self._score_proc.returncode is None
+        """链路三（进程内打分引擎）是否已启用。"""
+        return self._score_engine is not None
 
     @property
     def score_degraded(self) -> str:
@@ -228,9 +241,10 @@ class SignalIngestManager:
 
     @staticmethod
     def _score_ready() -> bool:
-        """链路三是否具备启动条件（开关 + pyz + worker 模块）。"""
-        worker = Path(_SERVICE_DIR) / "app" / "score" / "worker.py"
-        return QSG_SCORE_ENABLED and os.path.isfile(QSG_SCORE_PYZ) and worker.is_file()
+        """链路三是否具备静态启动条件。"""
+        manifest = Path(QSG_SCORE_MODEL_DIR) / "manifest.json"
+        predict = _SCORE_PACKAGE_DIR / "limit_up" / "predict.py"
+        return QSG_SCORE_ENABLED and manifest.is_file() and predict.is_file()
 
     @staticmethod
     def _today() -> str:
@@ -268,18 +282,6 @@ class SignalIngestManager:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
             cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
-        return cmd
-
-    def _build_score_cmd(self) -> list[str]:
-        """构建打分 worker 启动命令（独立进程，跑在 service 目录下）。"""
-        cmd = [
-            sys.executable, "-m", "app.score.worker",
-            "--segment", QSG_FACTOR_SEGMENT,
-            "--trade-date", self._date,
-            "--db", QSG_SCORE_DB,
-            "--pyz", QSG_SCORE_PYZ,
-            "--interval", str(QSG_SCORE_INTERVAL),
-        ]
         return cmd
 
     # ── 游标 / 段清理 ──────────────────────────────────────────
@@ -333,8 +335,17 @@ class SignalIngestManager:
         self._factor_degraded = ""
         self._factor_closed = False
         self._score_degraded = ""
-        self._score_restarts = []
-        self._score_next_retry = 0.0
+        self._score_engine = None
+        self._model_load_task = None
+        self._score_model_ready = False
+        self._score_model_error = ""
+        self._score_failed_count = 0
+        self._score_last_success_at = None
+        self._score_last_run = 0.0
+        self._score_signature = None
+        self._score_pool = None
+        self._factor_sync_ok = False
+        self._score_factor_generation = None
         self._factor_restarts = []
         self._factor_next_retry = 0.0
 
@@ -346,6 +357,10 @@ class SignalIngestManager:
             await asyncio.to_thread(reset_board_snapshots, self._date)
 
         started = False
+        # Always clear process-local factor state. If the factor host is
+        # unavailable, stale frames from the previous live/replay run must not
+        # feed ScoreEngine.
+        await asyncio.to_thread(clear_factors)
 
         # 链路一：quote-ingest
         if self._binary_ready():
@@ -382,15 +397,28 @@ class SignalIngestManager:
                 "signal ingest: %s，因子链路降级", self._factor_degraded
             )
 
-        # 链路三：打分 worker（只依赖链路二的因子段与 pyz；独立跳过）
+        # 链路三：进程内打分（只依赖 factor_store、本地模型包；独立跳过）。
+        # Real model loading happens in a worker thread so a dependency or model
+        # failure degrades only this link, not FastAPI startup.
         if self._score_ready():
-            await self._spawn_score()
+            self._score_engine = build_default_score_engine(
+                QSG_SCORE_MODEL_DIR or None,
+                QSG_SCORE_DB,
+            )
+            self._model_load_task = asyncio.create_task(self._load_score_model())
             started = True
+            logger.info(
+                "signal ingest: 进程内打分引擎已启用 trade_date=%s "
+                "model_dir=%s interval=%ss",
+                self._date,
+                QSG_SCORE_MODEL_DIR,
+                QSG_SCORE_INTERVAL,
+            )
         else:
             self._score_degraded = (
-                "打分 worker 已关闭（QSG_SCORE_ENABLED=0）"
+                "进程内打分已关闭（QSG_SCORE_ENABLED=0）"
                 if not QSG_SCORE_ENABLED
-                else f"打分 worker 不可用（pyz={QSG_SCORE_PYZ}）"
+                else f"进程内打分不可用（model_dir={QSG_SCORE_MODEL_DIR}）"
             )
             logger.info("signal ingest: %s，打分链路跳过", self._score_degraded)
 
@@ -417,21 +445,24 @@ class SignalIngestManager:
         )
         asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live"))
 
-    async def _spawn_score(self) -> None:
-        """拉起打分 worker（独立会话，便于整组回收）。"""
-        cmd = self._build_score_cmd()
-        logger.info(
-            "signal ingest: 启动打分 worker trade_date=%s interval=%ss cmd=%s",
-            self._date, QSG_SCORE_INTERVAL, cmd,
-        )
-        self._score_proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=_SERVICE_DIR,
-            start_new_session=True,
-        )
-        asyncio.create_task(self._drain_stderr(self._score_proc, "score-worker"))
+    async def _load_score_model(self) -> None:
+        """Background-load the model; failure degrades only link three."""
+        engine = self._score_engine
+        if engine is None:
+            return
+        try:
+            await asyncio.to_thread(engine.preload)
+            self._score_model_ready = True
+            self._score_model_error = ""
+            self._score_degraded = ""
+            self._score_last_success_at = time.monotonic()
+            logger.info("signal ingest: limit_up 模型预加载成功")
+        except Exception as exc:  # noqa: BLE001
+            self._score_model_ready = False
+            self._score_model_error = str(exc)
+            self._score_failed_count += 1
+            self._score_degraded = f"模型加载失败: {exc}"
+            logger.warning("signal ingest: %s", self._score_degraded)
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process, tag: str) -> None:
         """异步排空子进程 stderr（避免 pipe 满阻塞），转发到日志。"""
@@ -458,10 +489,10 @@ class SignalIngestManager:
 
             while self._active:
                 await self._maybe_restart_factor()
-                await self._maybe_restart_score()
                 await self._poll_quote_ingest()
                 await self._poll_factors()
                 await self._update_board_snapshots()
+                await self._run_score()
                 await asyncio.sleep(POLL_INTERVAL)
 
             # 退出前各读一次剩余
@@ -490,13 +521,14 @@ class SignalIngestManager:
             logger.warning("signal ingest: 读信号失败 %s", exc)
 
     async def _poll_factors(self) -> None:
+        self._factor_sync_ok = False
         try:
-            # 增量：只读自上一拍以来 ver 变化的槽（read_all 的全量语义留给
-            # score worker 做截面排名，不可替代）。首次调用仍为全量。
+            # Merge changed slots into factor_store. That store retains the
+            # complete latest-value universe needed for cross-sectional ranking.
             table = await asyncio.to_thread(self._factor_reader.read_changed)
             if table:
                 signals = list(table.values())
-                n = await asyncio.to_thread(update_factors, signals)
+                await asyncio.to_thread(update_factors, signals)
                 # 样例（最多 3 条）便于在服务日志确认因子落地
                 samples = []
                 for sig in signals[:3]:
@@ -508,8 +540,83 @@ class SignalIngestManager:
                     "signal ingest: 因子快照 %d 条（去重键 %d），示例：%s",
                     len(signals), len(table), "; ".join(samples),
                 )
+            self._factor_sync_ok = True
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 读因子失败 %s", exc)
+
+    async def _run_score(self) -> None:
+        """Run in-process scoring at the configured interval."""
+        engine = self._score_engine
+        if engine is None or not self._date:
+            return
+        if not self._factor_sync_ok:
+            return
+
+        now = time.monotonic()
+        if now - self._score_last_run < QSG_SCORE_INTERVAL:
+            return
+        self._score_last_run = now
+
+        try:
+            if not self._score_model_ready:
+                await asyncio.to_thread(engine.preload)
+                self._score_model_ready = True
+                self._score_model_error = ""
+                self._score_degraded = ""
+                self._score_last_success_at = time.monotonic()
+                return
+
+            signature = await asyncio.to_thread(self._factor_reader.signature)
+            if signature < 0:
+                return
+
+            pool = await asyncio.to_thread(
+                engine.repository.board_pool,
+                self._date,
+            )
+            frames, factor_generation = await asyncio.to_thread(factors_snapshot)
+            if (
+                not self._score_degraded
+                and signature == self._score_signature
+                and pool == self._score_pool
+                and factor_generation == self._score_factor_generation
+            ):
+                return
+
+            result = await asyncio.to_thread(
+                engine.run_cycle,
+                frames,
+                self._date,
+                pool=pool,
+            )
+            self._score_signature = signature
+            self._score_pool = pool
+            self._score_factor_generation = factor_generation
+            self._score_model_error = ""
+            self._score_degraded = ""
+            self._score_failed_count = 0
+            self._score_last_success_at = time.monotonic()
+
+            if result.rows or result.incomplete:
+                logger.info(
+                    "signal ingest: 进程内打分 表内=%d 可打分=%d 不完整=%d "
+                    "返回=%d 写入=%d 耗时=%.0fms",
+                    len(frames),
+                    result.rows,
+                    result.incomplete,
+                    len(result.predictions),
+                    result.written,
+                    result.elapsed_ms,
+                )
+        except Exception as exc:  # noqa: BLE001
+            self._score_failed_count += 1
+            self._score_model_error = str(exc)
+            self._score_degraded = f"进程内打分失败: {exc}"
+            logger.warning(
+                "signal ingest: %s（failed_count=%d）",
+                self._score_degraded,
+                self._score_failed_count,
+            )
 
     async def _drain_quote_ingest_once(self) -> None:
         try:
@@ -600,39 +707,16 @@ class SignalIngestManager:
             "signal ingest: qsg-signal-live 退出（rc=%s），%.0fs 后重启（窗口内第 %d 次）",
             self._factor_proc.returncode, backoff, len(self._factor_restarts),
         )
-        # 宿主重启 = 因子表重建 + 全天重放：关旧 mmap、清段、重新拉起
+        # 宿主重启 = 因子表重建 + 全天重放：关旧 mmap、清段、清内存副本、重新拉起
         self._factor_reader.close()
         self._reset_segment(QSG_FACTOR_SEGMENT)
+        await asyncio.to_thread(clear_factors)
+        self._score_signature = None
+        self._score_pool = None
+        self._factor_sync_ok = False
+        self._score_factor_generation = None
         await self._spawn_factor(self._mode)
         await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
-
-    # ── 打分 worker 崩溃自动重启（与宿主同退避策略）───────────────
-    async def _maybe_restart_score(self) -> None:
-        if self._score_proc is None or self._score_proc.returncode is None:
-            return
-        if self._score_degraded:
-            return
-        now = time.monotonic()
-        self._score_restarts = [
-            t for t in self._score_restarts if now - t < _FACTOR_RESTART_WINDOW
-        ]
-        if len(self._score_restarts) >= _FACTOR_RESTART_MAX:
-            self._score_degraded = (
-                f"打分 worker 重启超限（{_FACTOR_RESTART_MAX} 次/小时），等待人工处置"
-            )
-            logger.error("signal ingest: %s", self._score_degraded)
-            return
-        if now < self._score_next_retry:
-            return
-        idx = min(len(self._score_restarts), len(_FACTOR_RESTART_BACKOFF) - 1)
-        backoff = _FACTOR_RESTART_BACKOFF[idx]
-        self._score_restarts.append(now)
-        self._score_next_retry = now + backoff
-        logger.warning(
-            "signal ingest: 打分 worker 退出（rc=%s），%.0fs 后重启（窗口内第 %d 次）",
-            self._score_proc.returncode, backoff, len(self._score_restarts),
-        )
-        await self._spawn_score()
 
     # ── 停止 / 暂停 ────────────────────────────────────────────
     async def stop(self) -> None:
@@ -647,10 +731,25 @@ class SignalIngestManager:
             self._poll_task = None
         await self._terminate(self._proc)
         self._proc = None
+        if self._model_load_task is not None:
+            self._model_load_task.cancel()
+            try:
+                await self._model_load_task
+            except asyncio.CancelledError:
+                pass
+            self._model_load_task = None
         await self._terminate_group(self._factor_proc)
         self._factor_proc = None
-        await self._terminate_group(self._score_proc)
-        self._score_proc = None
+        self._score_engine = None
+        self._score_model_ready = False
+        self._score_model_error = ""
+        self._score_failed_count = 0
+        self._score_last_success_at = None
+        self._score_last_run = 0.0
+        self._score_signature = None
+        self._score_pool = None
+        self._factor_sync_ok = False
+        self._score_factor_generation = None
 
     @staticmethod
     async def _terminate(proc: asyncio.subprocess.Process | None) -> None:
@@ -696,7 +795,6 @@ class SignalIngestManager:
         for proc, tag in (
             (self._proc, "quote-ingest"),
             (self._factor_proc, "qsg-signal-live"),
-            (self._score_proc, "score-worker"),
         ):
             if proc is not None and proc.returncode is None:
                 try:
@@ -711,7 +809,6 @@ class SignalIngestManager:
         for proc, tag in (
             (self._proc, "quote-ingest"),
             (self._factor_proc, "qsg-signal-live"),
-            (self._score_proc, "score-worker"),
         ):
             if proc is not None and proc.returncode is None:
                 try:

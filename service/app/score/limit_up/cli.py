@@ -3,9 +3,7 @@
     python -m limit_up.cli --input factors_20251009_20260630.csv --output preds.csv
     python -m limit_up.cli --show-contract
 
-打包为 zipapp 后（dist/limit_up.pyz）：
-
-    python limit_up.pyz --input factors.csv --output preds.csv
+本仓库的运行形态是已解压包，直接使用上述模块入口；不再通过 zipapp 启动。
 """
 
 from __future__ import annotations

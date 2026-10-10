@@ -58,11 +58,17 @@ def test_contract_matches_frontend_board_row():
 
 
 def test_per_table_columns_are_explicitly_marked():
-    """time / pct_chg / score / seal_prob 取值随表变化，必须显式标注（契约第 3 节「按表差异」）。"""
+    """time / pct_chg vary by table; score and seal_prob share one strategy."""
     per_table = {column.field: column.per_table for column in columns.COLUMNS}
-    for field in ("time", "pct_chg", "score", "seal_prob"):
+    for field in ("time", "pct_chg"):
         assert per_table[field].startswith("按表"), f"{field} 未显式标注按表差异"
-    rest = [c for c in columns.COLUMNS if c.field not in {"time", "pct_chg", "score", "seal_prob"}]
+    assert per_table["score"].startswith("6 表共用")
+    assert per_table["seal_prob"].startswith("6 表共用")
+    rest = [
+        c
+        for c in columns.COLUMNS
+        if c.field not in {"time", "pct_chg", "score", "seal_prob"}
+    ]
     assert all(c.per_table == columns.SAME_FOR_ALL_TABLES for c in rest)
 
 
@@ -87,7 +93,7 @@ def test_contract_doc_section_two_names_match_labels():
 
 
 def test_contract_doc_per_table_markers_match_code():
-    """§2「按表差异」列：按表的列标「按表…」，其余必须标「6 表相同」。"""
+    """§2 cross-table markers match code."""
     rows = _contract_rows()
     if not rows:
         return
@@ -96,4 +102,4 @@ def test_contract_doc_per_table_markers_match_code():
         if column.per_table == columns.SAME_FOR_ALL_TABLES:
             assert marker == columns.SAME_FOR_ALL_TABLES, f"{column.field} 的按表差异标注应为「6 表相同」"
         else:
-            assert marker.startswith("按表"), f"{column.field} 必须显式标注按表差异"
+            assert marker.startswith(("按表", "6 表共用")), f"{column.field} 跨表标注不明确"

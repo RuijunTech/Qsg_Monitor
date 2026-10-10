@@ -19,6 +19,20 @@ def test_update_and_get_latest_overwrites():
     assert len(fs.factors_for()) == 1
 
 
+def test_snapshot_generation_advances_on_update_and_clear():
+    _, start = fs.factors_snapshot()
+
+    assert fs.update_factors([_sig("a", "X", [["value", 1.0]])]) == 1
+    frames, updated = fs.factors_snapshot()
+    assert len(frames) == 1
+    assert updated == start + 1
+
+    fs.clear()
+    frames, cleared = fs.factors_snapshot()
+    assert frames == []
+    assert cleared == updated + 1
+
+
 def test_update_skips_incomplete_rows():
     assert fs.update_factors([{"name": "", "symbol": "X"}, {"name": "a", "symbol": ""}]) == 0
     assert fs.factors_for() == []
@@ -57,6 +71,13 @@ def test_clear():
     fs.clear()
     assert fs.factors_for() == []
     assert fs.get_factor("a", "X") is None
+
+
+def test_invalid_update_does_not_advance_generation():
+    _, before = fs.factors_snapshot()
+
+    assert fs.update_factors([{"name": "", "symbol": "X"}]) == 0
+    assert fs.factors_snapshot()[1] == before
 
 
 def test_factor_signals_covers_eight():
