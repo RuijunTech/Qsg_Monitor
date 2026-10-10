@@ -8,6 +8,8 @@
 - 每 `--interval` 秒一轮：增量读段 → 维护 latest`{(signal, symbol) → frame}` →
   选出 65 个建模数值列齐全的行（即已涨停且竞价/委托因子也有值的股票）→ 预测 →
   UPSERT（strategy_id 写空串，按 `(trade_date, ts_code, '')` 主键幂等）。
+- 个别列可配「缺失默认值」（见 `DEFAULT_MISSING_FIELDS`）：信号当天一条都没产出时，
+  用默认值补齐再打分，避免一个信号卡住导致全市场无可打分、看板两列恒空。
 - **全量预测、池内落库**：`next_open_to_limit_rank` 是「每日截面排名分」，必须在**全部**
   可打分标的上算，才能得到真正的截面排名；算完再按 board 可见池过滤要写库的行。
 - 检测段被重建（flink unique_id 变化）→ 关旧 mmap、重置游标、清空 latest。
@@ -145,6 +147,53 @@ def is_placeholder(column: str, value: float | None) -> bool:
     return value == 0.0 and column in PLACEHOLDER_ZERO_FIELDS
 
 
+# ── 缺失列默认值（让打分链路在个别信号长期不产出/被挤掉时继续跑）─────────────────
+# 背景：
+#   1. `tw_active_order_flow_decay10m` 只在 09:31 的首个 timer 切片产出一笔，依赖行情
+#      水位线推进。若该信号当天一条都没有（水位线卡住 / 信号未加载），全市场都会因缺这
+#      3 列被判「不完整」→ 整个交易日无人可打分、`strategy_score` 为空、看板两列恒空。
+#   2. `auction_metrics_0920` 09:20 只写一次，是因子快照表里 ver 最小的一批；线性探测
+#      探测失败时「覆盖最旧槽」，会被高频重写的 `limit_up_*` 挤掉（实测约 10% 标的）。
+#      这类标的全天也凑不齐 65 列 → 永远不打分（如 301035.SZ）。
+# 约定：这里列出的列**缺失（None）时**用给定默认值补齐再参与打分；信号真的输出了值
+#   （含 0 / 负数）则原样使用，不做覆盖。
+# 默认覆盖「缺省即中性」的 tw 三列 + 竞价三列（均为 0）；
+# 可用 env `QSG_DEFAULT_MISSING_FIELDS`（`列名=值,列名=值`）整体覆盖，传空串=关闭。
+# 注意：竞价三列给 0 只是为了让被挤掉的标的能出分，属于**失真兜底**；
+#   根治应修 `hlib_rs/src/qsg-signal-live/src/factor_table.rs` 的挤槽策略（扩槽/分区）。
+_BUILTIN_DEFAULT_MISSING_FIELDS: dict[str, float] = {
+    "tw_active_order_flow_decay10m.value": 0.0,
+    "tw_active_order_flow_decay10m.tw_buy": 0.0,
+    "tw_active_order_flow_decay10m.tw_sell": 0.0,
+    "auction_metrics_0920.value": 0.0,
+    "auction_metrics_0920.matched_amount": 0.0,
+    "auction_metrics_0920.unmatched_amount": 0.0,
+}
+
+
+def parse_default_missing(raw: str | None) -> dict[str, float]:
+    """解析 `列名=值,列名=值`；空/None → `{}`；无法解析的片段忽略。"""
+    out: dict[str, float] = {}
+    for item in (raw or "").split(","):
+        name, sep, value = item.partition("=")
+        name = name.strip()
+        if not sep or not name:
+            continue
+        try:
+            out[name] = float(value)
+        except ValueError:
+            continue
+    return out
+
+
+_DEFAULT_MISSING_ENV = os.getenv("QSG_DEFAULT_MISSING_FIELDS")
+DEFAULT_MISSING_FIELDS: dict[str, float] = (
+    parse_default_missing(_DEFAULT_MISSING_ENV)
+    if _DEFAULT_MISSING_ENV is not None
+    else dict(_BUILTIN_DEFAULT_MISSING_FIELDS)
+)
+
+
 def build_rows(
     latest: dict[tuple[str, str], dict], trade_date: str, required_cols: Iterable[str]
 ) -> tuple[list[dict], int]:
@@ -166,6 +215,8 @@ def build_rows(
         for col, name, field in parsed:
             frame = signals.get(name)
             value = _field(frame, field) if frame else None
+            if value is None:
+                value = DEFAULT_MISSING_FIELDS.get(col)  # 信号未产出 → 用配置的默认值补齐
             if value is None or is_placeholder(col, value):
                 ok = False
                 break

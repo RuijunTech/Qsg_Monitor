@@ -364,6 +364,25 @@ def test_panels_trade_date_without_db_is_today(monkeypatch, tmp_path):
     assert sources.panels_trade_date() == sources.today()
 
 
+def test_panels_trade_date_follows_replay(monkeypatch):
+    """回放：缺省交易日 = 回放日（与写入端 signal_ingest.date 对齐）；实盘仍为日历今日。"""
+    from app import state as app_state
+
+    class _Replay:
+        mode = "replay"
+        date = "20261008"
+
+    monkeypatch.setattr(app_state, "signal_ingest", _Replay())
+    assert sources.panels_trade_date() == "20261008"
+
+    class _Live:
+        mode = "live"
+        date = "20261008"
+
+    monkeypatch.setattr(app_state, "signal_ingest", _Live())
+    assert sources.panels_trade_date() == sources.today()
+
+
 # ── 流值：当日用「流通股本 × 最新价」现算 ─────────────────────────────────────
 
 
@@ -558,3 +577,35 @@ def test_events_sub_rows_are_ignored(monkeypatch, tmp_path):
     ctx = sources.load_event_contexts(["000001.SZ"])["000001.SZ"]
     assert ctx["reason"] == "主原因"
     assert ctx["topics"] == ["主层"]
+
+
+def test_reset_board_snapshots_clears_only_given_date(monkeypatch, tmp_path):
+    """回放切换：清空指定交易日的 6 张快照表，保留其它日期。"""
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO first_board_auction_snapshot (trade_date, ts_code, time) VALUES ('20261009','000001.SZ','09:25:00')"
+    )
+    conn.execute(
+        "INSERT INTO first_board_intraday_snapshot (trade_date, ts_code, time) VALUES ('20261009','000002.SZ','10:54:00')"
+    )
+    conn.execute(
+        "INSERT INTO first_board_auction_snapshot (trade_date, ts_code, time) VALUES ('20261008','000003.SZ','09:25:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    assert sources.reset_board_snapshots("20261009") == 2
+    assert sources.reset_board_snapshots("") == 0
+
+    conn = sqlite3.connect(path)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM first_board_auction_snapshot WHERE trade_date='20261009'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM first_board_intraday_snapshot WHERE trade_date='20261009'"
+    ).fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM first_board_auction_snapshot WHERE trade_date='20261008'"
+    ).fetchone()[0] == 1
+    conn.close()

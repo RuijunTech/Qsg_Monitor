@@ -209,3 +209,90 @@ def test_placeholder_zero_field_marks_incomplete(monkeypatch):
     assert w.build_rows(mk(10.0, 0.0), "20260909", REQ) == ([], 1)       # 0 → 占位 → 不完整
     rows, incomplete = w.build_rows(mk(10.0, 0.1), "20260909", REQ)       # 非 0 → 照常打分
     assert (len(rows), incomplete) == (1, 0)
+
+
+# ── 缺失列默认值（tw / 竞价因子缺失也要能打分）──────────────────────────────
+TW_REQ = [
+    "limit_up_amount.value",
+    "tw_active_order_flow_decay10m.value",
+    "tw_active_order_flow_decay10m.tw_buy",
+    "tw_active_order_flow_decay10m.tw_sell",
+]
+AUCTION_REQ = [
+    "limit_up_amount.value",
+    "auction_metrics_0920.value",
+    "auction_metrics_0920.matched_amount",
+    "auction_metrics_0920.unmatched_amount",
+]
+
+
+def test_builtin_default_missing_covers_tw_columns():
+    """内置默认值必须覆盖 tw 三列（否则水位线卡住时全市场无人可打分）。"""
+    for col in TW_REQ[1:]:
+        assert w.DEFAULT_MISSING_FIELDS[col] == 0.0
+
+
+def test_builtin_default_missing_covers_auction_columns():
+    """内置默认值必须覆盖 auction_metrics_0920 三列（因子表挤槽会丢掉它们）。"""
+    for col in AUCTION_REQ[1:]:
+        assert w.DEFAULT_MISSING_FIELDS[col] == 0.0
+
+
+def test_auction_missing_still_scoreable():
+    """竞价因子被因子表挤掉 → 用默认 0 补齐，仍然可打分（301035.SZ 场景）。"""
+    latest = {
+        ("limit_up_amount", "301035.SZ"): _frame("limit_up_amount", "301035.SZ", [("value", 2005.9)]),
+        # 整条 auction_metrics_0920 缺失
+    }
+    rows, incomplete = w.build_rows(latest, "20260909", AUCTION_REQ)
+    assert incomplete == 0
+    assert len(rows) == 1
+    assert rows[0]["auction_metrics_0920.value"] == 0.0
+    assert rows[0]["auction_metrics_0920.matched_amount"] == 0.0
+    assert rows[0]["auction_metrics_0920.unmatched_amount"] == 0.0
+
+
+def test_default_missing_fills_absent_signal():
+    """整条 tw_active_order_flow_decay10m 信号缺失 → 用默认 0 补齐，仍判为可打分。"""
+    latest = {
+        ("limit_up_amount", "600000.SH"): _frame("limit_up_amount", "600000.SH", [("value", 10.0)]),
+    }
+    rows, incomplete = w.build_rows(latest, "20260909", TW_REQ)
+    assert incomplete == 0
+    assert len(rows) == 1
+    assert rows[0]["tw_active_order_flow_decay10m.value"] == 0.0
+    assert rows[0]["tw_active_order_flow_decay10m.tw_buy"] == 0.0
+    assert rows[0]["tw_active_order_flow_decay10m.tw_sell"] == 0.0
+
+
+def test_default_missing_real_value_wins():
+    """信号真的产出了值（含 0 / 负数）→ 原样使用，不被默认值覆盖。"""
+    latest = {
+        ("limit_up_amount", "600000.SH"): _frame("limit_up_amount", "600000.SH", [("value", 10.0)]),
+        ("tw_active_order_flow_decay10m", "600000.SH"): _frame(
+            "tw_active_order_flow_decay10m", "600000.SH",
+            [("value", -5.0), ("tw_buy", 8.0), ("tw_sell", 3.0)],
+        ),
+    }
+    rows, incomplete = w.build_rows(latest, "20260909", TW_REQ)
+    assert incomplete == 0
+    assert rows[0]["tw_active_order_flow_decay10m.value"] == -5.0
+    assert rows[0]["tw_active_order_flow_decay10m.tw_buy"] == 8.0
+    assert rows[0]["tw_active_order_flow_decay10m.tw_sell"] == 3.0
+
+
+def test_default_missing_only_listed_columns():
+    """未列进默认值的缺失列仍按不完整处理（默认值不是通用兜底）。"""
+    latest = {
+        ("tw_active_order_flow_decay10m", "600000.SH"): _frame(
+            "tw_active_order_flow_decay10m", "600000.SH", [("value", 1.0)]),
+    }
+    rows, incomplete = w.build_rows(latest, "20260909", ["limit_up_cancel.value", TW_REQ[1]])
+    assert rows == []
+    assert incomplete == 1
+
+
+def test_parse_default_missing():
+    assert w.parse_default_missing(None) == {}
+    assert w.parse_default_missing("") == {}
+    assert w.parse_default_missing("a.b=1.5, c.d = -2, bad, e.f=x") == {"a.b": 1.5, "c.d": -2.0}

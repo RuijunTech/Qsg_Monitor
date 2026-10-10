@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING
@@ -109,6 +111,34 @@ def flush_auction_snapshot(trade_date: str = "") -> int:
     count = persist_auction_snapshot(dict(market_state.auction_snapshot), date)
     _flushed_dates.add(date)
     return count
+
+
+def reset_auction_state(trade_date: str = "") -> None:
+    """模式切换到回放时重置竞价状态：内存快照 + 涨停集合 + 落库门闩，并清当日 auction_limit。
+
+    背景：后端启动先跑 live（从 MDBX 续传游标、全速），会以空快照 flush 一次，把当天
+    记入 ``_flushed_dates``；随后 replay 到 09:30 真正 flush 时被跳过，导致 auction_limit
+    恒空。切换回放时清掉门闩与内存，保证 replay 能正常落库。
+    """
+    market_state.auction_snapshot.clear()
+    market_state.auction_limit_up.clear()
+    if trade_date:
+        _flushed_dates.discard(trade_date)
+    else:
+        _flushed_dates.clear()
+    if not trade_date:
+        return
+    try:
+        conn = sqlite3.connect(
+            os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db"), timeout=30
+        )
+        try:
+            conn.execute("DELETE FROM auction_limit WHERE trade_date = ?", (trade_date,))
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.warning("auction: 清空 auction_limit(%s) 失败: %s", trade_date, exc)
 
 
 def get_auction_limit_list() -> list[dict]:
