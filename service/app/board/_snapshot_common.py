@@ -70,19 +70,19 @@ def write_auction_snapshot(
     eligible: Any,
     align_price: bool = False,
 ) -> int:
-    """竞价类快照表写入，按阶段推进：**09:25 撮合结算后名单冻结，之后只改字段不改行数**。
+    """竞价类快照表写入：**只增不删**——`[09:15, 09:30)` 内触到一次涨停即永久留表。
 
     ``eligible(limit_times) -> bool`` 是各表自己的"昨日"池判据（首板 `== 0` / 连板 `>= 1`）。
-    契约 §3：池 = **09:25 竞价价 ≥ 涨停价**。
+    统一判定窗口 `[09:15, 09:30)`，有效价：`<09:25` 用虚拟撮合价 `bid_p1`（无撮合价），
+    `[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）；取到一次 `>= 涨停价` 即入池。
+    入池后**不再删除**；未满足判据时继续更新实时列 `pct_chg/amount/price`（`time` 冻结在首次入池）。
 
-    - `09:15–09:25`（集合竞价观察）：**实时观察列表，行数随行情增删**——虚拟撮合价 `bid_p1 ≥ 涨停价`
-      即 UPSERT 入池，跌出涨停价即 DELETE 移出；此阶段 `金额/竞价金额` 都取**虚拟撮合金额**
-      `bid_p1 × bid_v1`（尚未撮合，累计成交额恒 0）；
-    - `09:25–09:30`（撮合结算）：按撮合价 `price` 做名单**最终确认**——成交在涨停价的
-      UPSERT（含冻结列 `auction_pct/auction_amount`），未成交在涨停价的临时行删除
-      （避免"闪现一下涨停价就撤单"的票污染全表，如 000509）；
-    - `>=09:30`（名单冻结）：**行数固定**——只更新已入表行的实时列 `time/pct_chg/amount/price`，
-      冻结列 `auction_pct/auction_amount` 不动。
+    - `09:15–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
+      累计成交额恒 0）；
+    - `09:25–09:30`：仍可新增（用撮合价判定）；对**所有已入表行**把冻结列
+      `auction_pct/auction_amount` 更新为**09:25 撮合价 / 真实累计成交额**（即使其
+      09:25 有效价低于涨停价也照写）；
+    - `>=09:30`：名单冻结——不再新增行，只更新已入表行的实时列，冻结列不动。
 
     ``align_price=True`` 时，``#11 最新价`` 按竞价价对齐（仅首板组两张表）；``#12 竞价涨幅``
     无论是否对齐都取竞价价：竞价窗口内 shm `last_price` 恒 0（没有连续成交），
@@ -106,85 +106,61 @@ def write_auction_snapshot(
             value = pct_chg(raw_price, pre_close)  # #6 涨幅：tick 当前价（竞价窗口为 0 → null，读时降级）
             aligned = market_aligned_price(snap, tick_ns)  # 竞价窗口内 bid_p1，其余 last_price
             price = aligned if align_price else raw_price  # #11 最新价
-            # 竞价价：09:25 撮合前 = 虚拟撮合价（bid_p1）；撮合后 = 撮合价（price，缺失回落 bid_p1）。
-            # #12 竞价涨幅用竞价价算（竞价窗口内 shm last_price=0，不能用它）。
-            auction_price = raw_price if (tick_ns >= AUCTION_MATCH_NS and (raw_price or 0) > 0) else aligned
-            auction_value = pct_chg(auction_price, pre_close)
-            # ── 阶段 1：09:15–09:25 集合竞价观察——实时列表：虚拟撮合价 `bid_p1 ≥ 涨停价` 即入池，
-            #    跌出涨停价即移出（行数随行情增删，不再"触过板就永久留表"） ──
+            bid_p = number(snap.get("bid_p1"))
+            bid_v = number(snap.get("bid_v1"))
+            # 有效价（统一口径）：09:25 撮合前无 price，用虚拟撮合价 bid_p1；
+            # 撮合后用撮合价（缺失回落 bid_p1）。
             if tick_ns < AUCTION_MATCH_NS:
-                if not eligible(int_(prev_limit.get(ts_code, {}).get("limit_times"))):
-                    continue
-                bid_p = number(snap.get("bid_p1"))
-                upper_limit = number(snap.get("upper_limit"))
-                if not (upper_limit and upper_limit > 0):
-                    continue  # 缺涨停价无法判定，不动已入表行
-                if not (bid_p and bid_p > 0 and bid_p >= upper_limit):
-                    if ts_code in existing:  # 跌出涨停价 → 移出实时观察列表
-                        conn.execute(
-                            f"DELETE FROM {table} WHERE trade_date=? AND ts_code=?", (trade_date, ts_code)
-                        )
-                        existing.discard(ts_code)
-                        written += 1
-                    continue
-                # 竞价窗口内尚未撮合，shm 累计成交额 `amount` 恒 0；此阶段「金额」与
-                # 「竞价金额」都取**虚拟撮合金额** = 虚拟撮合价 × 虚拟匹配量（bid_p1 × bid_v1）。
-                # `bid_v1` 缺失（None）→ 写 NULL（契约 §2.1：缺失必须是 null，不得用 0.0 兜底）；
-                # 0 是合法值（虚拟匹配量确为 0 股）→ 原样写 0.0。
-                # 09:25 撮合（tick_ns >= AUCTION_MATCH_NS）后恢复用真实累计成交额。
-                bid_v = number(snap.get("bid_v1"))
-                virtual_amount = bid_p * bid_v if bid_v is not None else None
-                conn.execute(
-                    f"INSERT INTO {table} "
-                    "(trade_date, ts_code, time, pct_chg, amount, price, auction_pct, auction_amount) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
-                    "time=excluded.time, pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price, "
-                    "auction_pct=excluded.auction_pct, auction_amount=excluded.auction_amount",
-                    (trade_date, ts_code, time_text, value, virtual_amount, price, auction_value, virtual_amount),
-                )
-                existing.add(ts_code)
-                written += 1
-                continue
+                eff_price = bid_p
+            else:
+                eff_price = raw_price if (raw_price or 0) > 0 else bid_p
+            # #12 竞价涨幅：用有效价算（竞价窗口内 shm last_price=0，不能用它）
+            auction_value = pct_chg(eff_price, pre_close)
+            # #9 金额 / #13 竞价金额：<09:25 尚未撮合，shm 累计成交额恒 0，取虚拟撮合金额
+            #   `bid_p1 × bid_v1`（bid_v1 缺失 → NULL，契约 §2.1 不得 0.0 兜底；0 为合法值）；
+            # >=09:25 恢复真实累计成交额。
+            if tick_ns < AUCTION_MATCH_NS:
+                row_amount = bid_p * bid_v if (bid_p is not None and bid_v is not None) else None
+            else:
+                row_amount = amount
+            frozen_amount = row_amount
 
-            # ── 阶段 2：09:25–09:30 撮合结算——按撮合价做名单最终确认（可增删） ──
-            # 成交在涨停价 → UPSERT（含冻结列）；未成交在涨停价的临时代删除
-            # （避免"闪现一下涨停价就撤单"的票污染全表，如 000509）。
+            upper_limit = number(snap.get("upper_limit"))
+            eligible_here = eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
+            qualifies = (
+                eligible_here
+                and upper_limit is not None
+                and upper_limit > 0
+                and eff_price is not None
+                and eff_price > 0
+                and eff_price >= upper_limit
+            )
+
+            if ts_code not in existing:
+                # 只增不删：仅「触到涨停」的票入池；>=09:30 名单冻结，不再新增行。
+                if tick_ns >= AUCTION_END_NS or not qualifies:
+                    continue
+
             if tick_ns < AUCTION_END_NS:
-                if not eligible(int_(prev_limit.get(ts_code, {}).get("limit_times"))):
-                    continue
-                upper_limit = number(snap.get("upper_limit"))
-                if not (upper_limit and upper_limit > 0):
-                    continue
-                if not (auction_price and auction_price >= upper_limit):
-                    if ts_code in existing:
-                        conn.execute(
-                            f"DELETE FROM {table} WHERE trade_date=? AND ts_code=?", (trade_date, ts_code)
-                        )
-                        existing.discard(ts_code)
-                        written += 1
-                    continue
+                # 09:15–09:30：写入/更新实时列 + 冻结列（冻结列 09:25 后定稿为撮合口径）
                 conn.execute(
                     f"INSERT INTO {table} "
                     "(trade_date, ts_code, time, pct_chg, amount, price, auction_pct, auction_amount) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
-                    "time=excluded.time, pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price, "
+                    "pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price, "
                     "auction_pct=excluded.auction_pct, auction_amount=excluded.auction_amount",
-                    (trade_date, ts_code, time_text, value, amount, price, auction_value, amount),
+                    (trade_date, ts_code, time_text, value, row_amount, price, auction_value, frozen_amount),
                 )
-                existing.add(ts_code)
-                written += 1
-                continue
-
-            # ── 阶段 3：>=09:30 名单冻结——只更新已入表行的实时列，冻结列不动 ──
-            if ts_code in existing:
+            else:
+                # >=09:30 名单冻结——只更新已入表行的实时列，冻结列不动
                 conn.execute(
-                    f"UPDATE {table} SET time=?, pct_chg=?, amount=?, price=? "
+                    f"UPDATE {table} SET pct_chg=?, amount=?, price=? "
                     "WHERE trade_date=? AND ts_code=?",
-                    (time_text, value, amount, price, trade_date, ts_code),
+                    (value, row_amount, price, trade_date, ts_code),
                 )
-                written += 1
+            existing.add(ts_code)
+            written += 1
         conn.commit()
     finally:
         conn.close()
@@ -198,9 +174,10 @@ def write_intraday_snapshot(
     eligible: Any,
     align_price: bool = False,
 ) -> int:
-    """盘中类快照表写入（实时视图）：`>=09:30` 且满足判据才 UPSERT，否则 DELETE。
+    """盘中类快照表写入（实时视图，**只增不删**）：`>=09:30` 触到一次涨停即永久留表。
 
     入池判据仍用**原始** `price`；``align_price=True`` 时只把存入的 ``price``（#11）按 `/market` 口径对齐。
+    未满足判据时**不删除**，只继续更新实时列 `pct_chg/amount/price`（`time` 冻结在首次入池；仅在有有效价时更新）。
     """
     prev_limit = sources.load_prev_limit(trade_date)
     conn = connect()
@@ -214,36 +191,36 @@ def write_intraday_snapshot(
             if tick_ns < AUCTION_END_NS:
                 continue  # <09:30 是竞价表的窗口，本表一个字节都不动（含 tick_ns<=0）
             raw_price = number(snap.get("price"))
+            if raw_price is None or raw_price <= 0:
+                continue  # 无有效价，不动已入表行
             upper_limit = number(snap.get("upper_limit"))
+            time_text = ns_to_hms(tick_ns)
+            value = pct_chg(raw_price, number(snap.get("pre_close")))
+            amount = number(snap.get("amount"))
+            price = market_aligned_price(snap, tick_ns) if align_price else raw_price  # #11
             qualifies = (
                 eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
-                and raw_price is not None
-                and raw_price > 0
                 and upper_limit is not None
                 and upper_limit > 0
                 and raw_price >= upper_limit
             )
             if qualifies:
-                price = market_aligned_price(snap, tick_ns) if align_price else raw_price  # #11
                 conn.execute(
                     f"INSERT INTO {table} "
                     "(trade_date, ts_code, time, pct_chg, amount, price) VALUES (?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
-                    "time=excluded.time, pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
-                    (
-                        trade_date,
-                        ts_code,
-                        ns_to_hms(tick_ns),
-                        pct_chg(raw_price, number(snap.get("pre_close"))),
-                        number(snap.get("amount")),
-                        price,
-                    ),
+                    "pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
+                    (trade_date, ts_code, time_text, value, amount, price),
                 )
                 existing.add(ts_code)
                 written += 1
             elif ts_code in existing:
-                conn.execute(f"DELETE FROM {table} WHERE trade_date=? AND ts_code=?", (trade_date, ts_code))
-                existing.discard(ts_code)
+                # 只增不删：跌出涨停/炸板不再删除，继续更新实时列
+                conn.execute(
+                    f"UPDATE {table} SET pct_chg=?, amount=?, price=? "
+                    "WHERE trade_date=? AND ts_code=?",
+                    (value, amount, price, trade_date, ts_code),
+                )
                 written += 1
         conn.commit()
     finally:

@@ -85,7 +85,7 @@ def test_writer_freezes_auction_and_updates_live_only(monkeypatch, tmp_path):
         {"600001.SH": _snap(_ns(10, 0), price=11.5, pre_close=10.0, amount=1.0e8, bid_p1=11.5, upper_limit=11.0)},
     )
     row = _read(path, "20260915")["600001.SH"]
-    assert row["time"] == "10:00:00"
+    assert row["time"] == "09:25:00"  # 冻结在首次入池
     assert row["price"] == 11.5
     assert row["auction_pct"] == 10.0  # 冻结在 09:25
     assert row["pct_chg"] == 15.0

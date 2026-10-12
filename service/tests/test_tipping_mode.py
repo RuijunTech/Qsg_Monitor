@@ -77,13 +77,16 @@ def test_tick_ignores_when_still_pinned(monkeypatch, tmp_path):
     assert _read(path, "20260915") == {}
 
 
-def test_tick_deletes_when_falls_back(monkeypatch, tmp_path):
-    """先撬开入池，随后回落压在跌停价 → 从实时视图移除。"""
+def test_tick_keeps_when_falls_back(monkeypatch, tmp_path):
+    """先撬开入池，随后回落压在跌停价 → 不再移除，保留并更新实时列。"""
     path = _db(monkeypatch, tmp_path)
     tipping_mode.update_tick("20260915", _tick("600001", price=9.2, low=9.0, lower_limit=9.0))
     assert set(_read(path, "20260915")) == {"600001.SH"}
     tipping_mode.update_tick("20260915", _tick("600001", price=9.0, low=9.0, lower_limit=9.0))
-    assert _read(path, "20260915") == {}
+    rows = _read(path, "20260915")
+    assert set(rows) == {"600001.SH"}
+    assert rows["600001.SH"]["price"] == 9.0
+    assert rows["600001.SH"]["pct_chg"] == -10.0
 
 
 def test_build_panels_merges_tipping_mode(monkeypatch, tmp_path):

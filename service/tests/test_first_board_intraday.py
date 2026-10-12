@@ -66,7 +66,7 @@ def test_writer_ignores_pre_auction_ticks(monkeypatch, tmp_path):
     assert _read(path, "20260915") == {}
 
 
-def test_writer_upserts_at_limit_and_deletes_below(monkeypatch, tmp_path):
+def test_writer_upserts_at_limit_and_keeps_below(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     at_limit = _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.5e8, upper_limit=11.0)
     first_board_intraday.update_snapshot("20260915", {"600001.SH": at_limit})
@@ -75,10 +75,15 @@ def test_writer_upserts_at_limit_and_deletes_below(monkeypatch, tmp_path):
     assert rows["600001.SH"]["pct_chg"] == 10.0
     assert rows["600001.SH"]["auction_pct"] is None  # 预留列不填
 
-    # 炸板（价格跌破涨停价）→ 从实时视图移除
+    # 炸板（价格跌破涨停价）→ 不再移除，保留并继续更新实时列
     below = _snap(_ns(10, 5), price=10.8, pre_close=10.0, amount=2.0e8, upper_limit=11.0)
     first_board_intraday.update_snapshot("20260915", {"600001.SH": below})
-    assert _read(path, "20260915") == {}
+    rows = _read(path, "20260915")
+    assert set(rows) == {"600001.SH"}
+    assert rows["600001.SH"]["time"] == "10:00:00"  # 冻结在首次入池
+    assert rows["600001.SH"]["price"] == 10.8
+    assert rows["600001.SH"]["pct_chg"] == 8.0
+    assert rows["600001.SH"]["amount"] == 2.0e8
 
 
 def test_writer_skips_prev_limit_stock(monkeypatch, tmp_path):

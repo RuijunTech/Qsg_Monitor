@@ -5,7 +5,7 @@
 **数据源**：shm 全市场快照（最新价/涨幅）＋ HistCache（流通市值、昨日成交额——后者按
 `limit_date`（昨交易日）精确取，见 `sector/hist_cache.py::StockHist.prev_amount`）。
 
-**表** `capacity_mode_snapshot`：**实时视图**——满足三条件才有行，不满足即 DELETE；
+**表** `capacity_mode_snapshot`：**只增不删**——当日曾满足三条件即留表，之后不满足也不删除；
 `#1 时间` = 实时 tick 时间；`#9 金额` = shm `amount(170)`（当前恒 0.0）；无冻结列；`#12/#13` 预留 null。
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ PCT_CHG_MIN = float(os.getenv("BOARD_CAPACITY_PCT_CHG", "7"))  # 今日涨幅 �
 
 
 def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None = None) -> int:
-    """扫 shm 全市场快照，按三条件维护容量表（满足即 UPSERT，不满足即 DELETE）。"""
+    """扫 shm 全市场快照，按三条件维护容量表（只增不删：满足即 UPSERT，已入表者不满足时继续更新实时列；`time` 冻结在首次入池）。"""
     if snapshots is None:
         snapshots = read_snapshots()
     if not snapshots:
@@ -70,16 +70,18 @@ def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None
                     f"INSERT INTO {TABLE} (trade_date, ts_code, time, pct_chg, amount, price) "
                     "VALUES (?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
-                    "time=excluded.time, pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
+                    "pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
                     (trade_date, ts_code, ns_to_hms(tick_ns), value, number(snap.get("amount")), price),
                 )
                 existing.add(ts_code)
                 written += 1
-            elif ts_code in existing:
+            elif ts_code in existing and price is not None and price > 0:
+                # 只增不删：跌出三条件也不删除，继续更新实时列
                 conn.execute(
-                    f"DELETE FROM {TABLE} WHERE trade_date=? AND ts_code=?", (trade_date, ts_code)
+                    f"UPDATE {TABLE} SET pct_chg=?, amount=?, price=? "
+                    "WHERE trade_date=? AND ts_code=?",
+                    (value, number(snap.get("amount")), price, trade_date, ts_code),
                 )
-                existing.discard(ts_code)
                 written += 1
         conn.commit()
     finally:

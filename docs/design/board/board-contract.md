@@ -317,11 +317,11 @@ CREATE TABLE IF NOT EXISTS first_board_auction_snapshot (
 ```
 shm 行情快照 (/dev/shm/qsg_aggregation_snapshot, MarketSnapshotReader)   ← 五张 shm 表
    │  0.5s 轮询一次、读一份快照（quote/signal_ingest.py::_poll_loop）
-   ├──▶ first_board_auction_snapshot 表（首板竞价01：09:30 撮合结算后名单冻结 / 只更实时列）
-   ├──▶ first_board_intraday_snapshot 表（首板盘中03：实时视图）
+   ├──▶ first_board_auction_snapshot 表（首板竞价01：只增不删 / 09:30 后名单冻结、只更实时列）
+   ├──▶ first_board_intraday_snapshot 表（首板盘中03：只增不删）
    ├──▶ consecutive_auction_snapshot 表（连板竞价05：同竞价01，池判据=昨日涨停）
    ├──▶ consecutive_intraday_snapshot 表（连板盘中06：同盘中03，池判据=昨日涨停）
-   └──▶ capacity_mode_snapshot 表（容量模式02：实时视图，扫全市场）
+   └──▶ capacity_mode_snapshot 表（容量模式02：只增不删，扫全市场）
 
 Python tick 流 (main.py::_consume_tick，逐 tick)                            ← 翘板模式04
    └──▶ tipping_mode_snapshot 表（今日曾跌停 ∧ 已撬开；shm 无 lower_limit/low，只能走这条）
@@ -409,41 +409,45 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 | 规则 | 说明 |
 |---|---|
-| 入池判据 | 昨日未涨停（`daily_limit.limit_times == 0`）∧ **09:25 竞价价 ≥ 涨停价**；**只在写入端判定，判定输入不入表** |
-| `09:15–09:25` | **实时观察列表**（行数随行情增删）：虚拟撮合价 `bid_p1 >= upper_limit` 即入池，跌出涨停价即**删除**；全 6 列 UPSERT（含冻结列） |
-| `09:25–09:30` | **撮合结算**：以**撮合价** `price`（缺失回落 `bid_p1`）判定：仍 ≥ 涨停价 → UPSERT；否则**删除**该临时代（闪现一下涨停价就撤单的票不入终表）。窗口开到 09:30（连续竞价开始） |
-| `tick_time >= 09:30` | **名单冻结（行数固定）**：只 `UPDATE` 已入表行的实时列 `time/pct_chg/amount/price`；**不新增行、不动冻结列**（确认后即使炸板也不回退） |
+| 入池判据 | 昨日未涨停（`daily_limit.limit_times == 0`）∧ **`[09:15, 09:30)` 内有效价触到一次 ≥ 涨停价**；有效价：`<09:25` 用虚拟撮合价 `bid_p1`，`[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）。**只在写入端判定，判定输入不入表** |
+| 只增不删 | 触到一次即**永久留表**（`[09:15,09:25)` 不再“跌出即删”、`[09:25,09:30)` 不再“撮合未在涨停即删”）；未满足判据时已入表行不删除，继续更新实时列 |
+| `#1 时间` | **冻结在首次入池**那一刻；后续任何 UPSERT/UPDATE 都不改 `time` |
+| `09:15–09:25` | 金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，累计成交额恒 0）；`bid_v1` 缺失写 NULL |
+| `09:25–09:30` | 仍可新增（用撮合价判定）；对**所有已入表行**把冻结列 `auction_pct/auction_amount` 更新为**09:25 撮合价 / 真实累计成交额**（即使其 09:25 有效价 < 涨停也照写） |
+| `tick_time >= 09:30` | **名单冻结（不再新增行）**：只 `UPDATE` 已入表行的实时列 `pct_chg/amount/price`；**不动 `time` 与冻结列** |
 | 缺失语义 | `price <= 0` → `pct_chg/auction_pct` 为 `NULL`（不编造 `-100%`） |
 | 历史 | 只读表 |
 
 **连板竞价05（`consecutive_auction.py`）**：与上表**完全同规则**，仅入池判据改为
-**昨日涨停（`limit_times >= 1`）∧ 09:25 竞价价 ≥ 涨停价**（列/窗口/冻结/历史全同）。
+**昨日涨停（`limit_times >= 1`）∧ `[09:15, 09:30)` 内有效价触到一次 ≥ 涨停价**（列/窗口/只增不删/冻结/历史全同）。
 
-**首板盘中03 写入规则（实时视图，`first_board_intraday.py`）**：
+**首板盘中03 写入规则（只增不删，`first_board_intraday.py`）**：
 
 | 规则 | 说明 |
 |---|---|
 | 窗口 | **仅 `tick_time >= 09:30`** 才读写；`<09:30`（含 `tick_ns <= 0`）一个字节都不动 |
 | 入池判据 | 昨日未涨停（`limit_times == 0`）∧ `price > 0` ∧ `upper_limit > 0` ∧ `price >= upper_limit` |
-| 满足 | UPSERT `time/pct_chg/amount/price`（预留列不动） |
-| 不满足且行存在 | **DELETE**（炸板/回落即从视图移除） |
+| 满足 | UPSERT（`time` 仅首次写入）`pct_chg/amount/price`（预留列不动） |
+| `#1 时间` | **冻结在首次入池**；后续只更新 `pct_chg/amount/price` |
+| 不满足 | 已入表行**不删除**（`price<=0` 时不动），继续更新实时列 → 表 = “今日曾涨停” |
 | 无 shm 槽的票 | **不主动删**（避免误删） |
-| 历史 | 只读表 → 留下"当天最后一次轮询时仍封板"的票（≈收盘仍封板） |
+| 历史 | 只读表 → 留下“当天曾触板”的名单 |
 
 **连板盘中06（`consecutive_intraday.py`）**：与上表**完全同规则**，仅入池判据改为
-**昨日涨停（`limit_times >= 1`）**（列/窗口/删除/历史全同）。
+**昨日涨停（`limit_times >= 1`）**（列/窗口/只增不删/历史全同）。
 
-**翘板模式04 写入规则（实时视图，`tipping_mode.py`，挂 `_consume_tick` 逐 tick）**：
+**翘板模式04 写入规则（只增不删，`tipping_mode.py`，挂 `_consume_tick` 逐 tick）**：
 
 | 规则 | 说明 |
 |---|---|
 | 数据源 | **Python tick 流**（`main.py::_consume_tick`，逐 tick）——shm 无 `lower_limit`/`low` |
 | 入池判据 | **今日曾跌停（`tick.low <= tick.lower_limit`）∧ 已撬开（`tick.price > tick.lower_limit`）** |
-| 满足 | UPSERT `time/pct_chg/amount/price`（`#9`= `tick.acc_turover`，**真值**） |
-| 不满足且行存在 | **DELETE** |
+| 满足 | UPSERT（`time` 仅首次写入）`pct_chg/amount/price`（`#9`= `tick.acc_turover`，**真值**） |
+| `#1 时间` | **冻结在首次入池**；后续只更新 `pct_chg/amount/price` |
+| 不满足 | 已入表行**不删除**，继续更新实时列（`price<=0` 时不动） |
 | 历史 | 只读表 |
 
-**容量模式02 写入规则（实时视图，`capacity_mode.py`，挂 `_poll_loop`）**：
+**容量模式02 写入规则（只增不删，`capacity_mode.py`，挂 `_poll_loop`）**：
 
 | 规则 | 说明 |
 |---|---|
@@ -451,13 +455,15 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 | 候选范围 | **扫全市场**（不要求有板；+7% 的票可能不在原关注集合内） |
 | 入池判据 | **流通市值 ≥ 50亿 ∧ 昨日成交额 ≥ 5亿 ∧ 今日涨幅 ≥ 7%** |
 | 单位 | 流通市值/昨日成交额均换算为**元**；昨日成交额 = `StockHist.prev_amount`（万元×1e4，按 `limit_date` 精确取） |
-| 满足 | UPSERT `time/pct_chg/amount/price`；不满足且行存在 → **DELETE** |
+| 满足 | UPSERT（`time` 仅首次写入）`pct_chg/amount/price` |
+| `#1 时间` | **冻结在首次入池**；后续只更新 `pct_chg/amount/price` |
+| 不满足 | 已入表行**不删除**，继续更新实时列 |
 
 ### 6.4 13 列（新端点口径）
 
 | # | 列 | 字段 | 新端点来源 | 时点 |
 |---|---|---|---|---|
-| 1 | 时间 | `time` | 表 `time` = shm 槽 `tick_time_ns(130)` | 实时 |
+| 1 | 时间 | `time` | 表 `time` = 首次入池时写入的 shm 槽 `tick_time_ns(130)`（之后冻结） | 首次入池 |
 | 2 | 概念 | `topics` | 题材引擎 → 降级 `events.db.layer` | 非 tick |
 | 3 | 异动原因 | `reason` | `events.db.reason` | 非 tick |
 | 4 | 代码 | `code` | ts_code → 6 位 | — |
@@ -496,7 +502,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 ### 6.7 首板盘中03（`first_board_intraday`）取值
 
 `#6/#9/#11` 实时同竞价表；`#1` = 实时 tick 时间；`#12/#13` = 表预留列（当前恒 `null`）；
-非 tick 列读取时从原来源拼。**无冻结列、无"首次触板"记录**；成员资格 = 当前 `price >= 涨停价`。
+非 tick 列读取时从原来源拼。**无冻结列**；成员资格 = **当日曾** `price >= 涨停价`（只增不删）。
 
 ### 6.8 连板竞价05（`consecutive_auction`）
 
@@ -507,8 +513,8 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 ### 6.9 连板盘中06（`consecutive_intraday`）
 
-与「首板盘中03」**完全对称**（实时视图、无冻结列、`>=09:30` 且 `price >= 涨停价` 才有行、
-炸板即删），**唯一差别是入池判据 `limit_times >= 1`（昨日涨停）**。表 `consecutive_intraday_snapshot`，
+与「首板盘中03」**完全对称**（只增不删、无冻结列、`>=09:30` 且 `price >= 涨停价` 入池、
+炸板不删），**唯一差别是入池判据 `limit_times >= 1`（昨日涨停）**。表 `consecutive_intraday_snapshot`,
 写入端 `write_intraday_snapshot(..., lambda times: times >= 1)`。
 
 ### 6.12 首板组 `#11 最新价` 对齐 `/market` + 竞价 3 列来源
@@ -528,7 +534,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 **重新定义**（2026-09）：**今日曾跌停（`low <= lower_limit`）∧ 已撬开（最新价 > 跌停价）**；
 旧口径”涨停触板未封板“作废。**数据源是 Python tick 流、不是 shm**——因为 shm 槽没有 `lower_limit`/`low`；
 写入端挂在 `main.py::_consume_tick`（逐 tick），`#9 金额` 取 `tick.acc_turover`（**真值**，不受 P2 影响），
-`#6=(price−pre_close)/pre_close`、`#11=tick.price`、`#1=tick.time`；实时视图，无冻结列，`#12/#13` 预留 `null`。
+`#6=(price−pre_close)/pre_close`、`#11=tick.price`、`#1=tick.time`；只增不删（曾跌停且撬开即留表），无冻结列，`#12/#13` 预留 `null`。
 表 `tipping_mode_snapshot`。
 
 ### 6.11 容量模式02（`capacity_mode`）
@@ -537,5 +543,5 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 旧口径（`流通市值 OR 成交额`、可选有板）作废。**数据源仍是 shm 全市场快照**（最新价/涨幅）＋ HistCache：
 流通市值 `circ_mv`、**昨日成交额** `StockHist.prev_amount`——后者是 2026-09 新增字段，在 `HistCache` 构建时
 按 `limit_date`（昨交易日）从 `daily.amount`（万元）精确取（见 §6.2 注释与 `sector/hist_cache.py`）。
-写入端挂 `_poll_loop`（0.5s），**扫全市场**（不要求有板）筛三条件；实时视图，无冻结列。
+写入端挂 `_poll_loop`（0.5s），**扫全市场**（不要求有板）筛三条件；只增不删（曾满足即留表），无冻结列。
 `#12/#13` 读取时取 `auction_limit`（见 §6.12）。表 `capacity_mode_snapshot`。

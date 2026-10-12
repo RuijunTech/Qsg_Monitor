@@ -6,7 +6,7 @@
 （Rust `MarketSnapshotStore`）**没有 `lower_limit`/`low`**，只有 `QuoteTick` 有；挂在逐 tick
 还顺带拿到 `acc_turover`，所以本表 `#9 金额` 是**真值**（不受 P2 影响）。
 
-**表** `tipping_mode_snapshot`：**实时视图**——满足判据才有行，不满足即 DELETE；
+**表** `tipping_mode_snapshot`：**只增不删**——当日曾满足判据即留表，之后不满足也不删除；
 `#1 时间` = 实时 tick 时间；无冻结列；`#12/#13` 为预留列（恒 null）。
 """
 from __future__ import annotations
@@ -31,7 +31,7 @@ _active_date: str = ""
 
 
 def update_tick(trade_date: str, tick: Any) -> None:
-    """逐 tick 维护翘板表：满足判据 UPSERT，不满足且已入表则 DELETE。"""
+    """逐 tick 维护翘板表（只增不删）：满足判据 UPSERT；已入表者不满足时不再删除，继续更新实时列；`time` 冻结在首次入池。"""
     global _active_date
     if trade_date != _active_date:
         _active.clear()
@@ -57,16 +57,24 @@ def update_tick(trade_date: str, tick: Any) -> None:
     )
 
     if not qualifies:
-        if ts_code in _active:
+        # 只增不删：跌回跌停/不再撬开也不删除，继续更新实时列（仅在有有效价时）
+        if ts_code in _active and price is not None and price > 0:
             conn = connect()
             try:
                 conn.execute(
-                    f"DELETE FROM {TABLE} WHERE trade_date=? AND ts_code=?", (trade_date, ts_code)
+                    f"UPDATE {TABLE} SET pct_chg=?, amount=?, price=? "
+                    "WHERE trade_date=? AND ts_code=?",
+                    (
+                        pct_chg(price, number(getattr(tick, "pre_close", None))),
+                        number(getattr(tick, "acc_turover", None)),
+                        price,
+                        trade_date,
+                        ts_code,
+                    ),
                 )
                 conn.commit()
             finally:
                 conn.close()
-            _active.discard(ts_code)
         return
 
     conn = connect()
@@ -75,7 +83,7 @@ def update_tick(trade_date: str, tick: Any) -> None:
             f"INSERT INTO {TABLE} (trade_date, ts_code, time, pct_chg, amount, price) "
             "VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
-            "time=excluded.time, pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
+            "pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
             (
                 trade_date,
                 ts_code,

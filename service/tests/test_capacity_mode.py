@@ -65,13 +65,17 @@ def test_writer_requires_all_three_conditions(monkeypatch, tmp_path):
     assert _read(path, "20260915")["600001.SH"]["pct_chg"] == 7.0
 
 
-def test_writer_deletes_when_drops_below_pct(monkeypatch, tmp_path):
+def test_writer_keeps_when_drops_below_pct(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     _mock_hist(monkeypatch, {"600001.SH": 6e9}, {"600001.SH": 6e8})
     capacity_mode.update_snapshot("20260915", {"600001.SH": _snap(_ns(10, 0), price=10.7)})
     assert set(_read(path, "20260915")) == {"600001.SH"}
     capacity_mode.update_snapshot("20260915", {"600001.SH": _snap(_ns(10, 5), price=10.2)})
-    assert _read(path, "20260915") == {}
+    rows = _read(path, "20260915")
+    assert set(rows) == {"600001.SH"}
+    assert rows["600001.SH"]["time"] == "10:00:00"  # 冻结在首次入池
+    assert rows["600001.SH"]["price"] == 10.2
+    assert rows["600001.SH"]["pct_chg"] == 2.0
 
 
 def test_writer_ignores_pre_auction_slot(monkeypatch, tmp_path):

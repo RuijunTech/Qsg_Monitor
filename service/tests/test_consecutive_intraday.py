@@ -69,7 +69,7 @@ def test_writer_requires_prev_limit_up(monkeypatch, tmp_path):
     assert set(_read(path, "20260915")) == {"600001.SH"}
 
 
-def test_writer_ignores_pre_auction_and_deletes_when_below_limit(monkeypatch, tmp_path):
+def test_writer_ignores_pre_auction_and_keeps_below_limit(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     _seed_daily_limit(path, "20260915", {"600001.SH": 3})
     # <09:30 不动
@@ -84,12 +84,16 @@ def test_writer_ignores_pre_auction_and_deletes_when_below_limit(monkeypatch, tm
         {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0)},
     )
     assert set(_read(path, "20260915")) == {"600001.SH"}
-    # 炸板 → 移除
+    # 炸板 → 不再移除，保留并更新实时列
     consecutive_intraday.update_snapshot(
         "20260915",
         {"600001.SH": _snap(_ns(10, 5), price=10.5, pre_close=10.0, amount=1.2e8, upper_limit=11.0)},
     )
-    assert _read(path, "20260915") == {}
+    rows = _read(path, "20260915")
+    assert set(rows) == {"600001.SH"}
+    assert rows["600001.SH"]["time"] == "10:00:00"  # 冻结在首次入池
+    assert rows["600001.SH"]["price"] == 10.5
+    assert rows["600001.SH"]["pct_chg"] == 5.0
 
 
 def test_build_panels_merges_consecutive_intraday(monkeypatch, tmp_path):

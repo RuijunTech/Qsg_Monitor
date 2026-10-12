@@ -87,7 +87,7 @@ def test_update_snapshot_freezes_auction_columns_and_skips_prev_limit(monkeypatc
     rows = _read(path, "20260915")
     assert set(rows) == {"600488.SH"}
     row = rows["600488.SH"]
-    assert row["time"] == "10:00:00"
+    assert row["time"] == "09:25:00"  # 冻结在首次入池
     assert row["price"] == 6.0
     assert row["pct_chg"] == round((6.0 - 5.36) / 5.36 * 100, 2)
     assert row["auction_pct"] == 10.07  # 冻结
@@ -151,21 +151,28 @@ def test_update_snapshot_uses_virtual_amount_before_match(monkeypatch, tmp_path)
     assert row["auction_amount"] == 1.2e7
 
 
-def test_update_snapshot_removes_when_bid_falls_below_limit(monkeypatch, tmp_path):
-    """09:15–09:25 观察期：虚拟撮合价跌出涨停价 → 立即移出（行数随行情增删）。"""
+def test_update_snapshot_keeps_when_bid_falls_below_limit(monkeypatch, tmp_path):
+    """09:15–09:25：触涨停入池后跌出涨停价不再删除（只增不删），实时列继续更新。"""
     path = _db(monkeypatch, tmp_path)
     # 09:16 触涨停 → 入池
     first_board_auction.update_snapshot(
         "20260915",
-        {"600488.SH": _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
+        {"600488.SH": _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0,
+                            bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)},
     )
     assert "600488.SH" in _read(path, "20260915")
-    # 09:18 跌回涨停价下方（bid_p1=5.8 < 5.9）→ 移出实时观察列表
+    # 09:18 跌回涨停价下方（bid_p1=5.8 < 5.9）→ 保留，不删除；实时列/金额继续更新
     first_board_auction.update_snapshot(
         "20260915",
-        {"600488.SH": _snap(_ns(9, 18), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.8, upper_limit=5.9)},
+        {"600488.SH": _snap(_ns(9, 18), price=0.0, pre_close=5.36, amount=0.0,
+                            bid_p1=5.8, upper_limit=5.9, bid_v1=800_000)},
     )
-    assert _read(path, "20260915") == {}
+    rows = _read(path, "20260915")
+    assert set(rows) == {"600488.SH"}
+    row = rows["600488.SH"]
+    assert row["time"] == "09:16:00"  # 冻结在首次入池
+    assert row["price"] == 5.8
+    assert row["amount"] == 5.8 * 800_000
 
 
 def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_path):
@@ -180,22 +187,25 @@ def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_pa
     assert row["auction_pct"] == 10.07
 
 
-def test_update_snapshot_drops_transient_flash_at_match(monkeypatch, tmp_path):
-    """09:25 前闪现涨停价、09:25 撮合未涨停的临时行，在撮合后被删除。"""
+def test_update_snapshot_keeps_transient_flash_at_match(monkeypatch, tmp_path):
+    """09:25 前闪现涨停价、撮合未涨停：只增不删，保留并把冻结列定为 09:25 撮合口径。"""
     path = _db(monkeypatch, tmp_path)
-    # 09:20：虚拟竞价价触涨停 → 先入实时观察列表
+    # 09:20：虚拟竞价价触涨停 → 入池
     first_board_auction.update_snapshot(
         "20260915",
         {"000509.SZ": _snap(_ns(9, 20), price=0.0, pre_close=3.76, amount=0.0, bid_p1=4.14, upper_limit=4.14)},
     )
     assert "000509.SZ" in _read(path, "20260915")
 
-    # 09:25:10：撮合价 3.77（+0.27%）< 涨停价 4.14 → 临时行删除
+    # 09:25:10：撮合价 3.77（+0.27%）< 涨停价 4.14 → 不删除；冻结列写 09:25 撮合口径
     first_board_auction.update_snapshot(
         "20260915",
         {"000509.SZ": _snap(_ns(9, 25, 10), price=3.77, pre_close=3.76, amount=1.6e6, bid_p1=3.77, upper_limit=4.14)},
     )
-    assert _read(path, "20260915") == {}
+    row = _read(path, "20260915")["000509.SZ"]
+    assert row["time"] == "09:20:00"  # 冻结在首次入池
+    assert row["auction_pct"] == round((3.77 - 3.76) / 3.76 * 100, 2)
+    assert row["auction_amount"] == 1.6e6
 
 
 def test_update_snapshot_keeps_confirmed_match_at_limit(monkeypatch, tmp_path):
@@ -212,7 +222,7 @@ def test_update_snapshot_keeps_confirmed_match_at_limit(monkeypatch, tmp_path):
     row = _read(path, "20260915")["600488.SH"]
     assert row["auction_pct"] == 10.07
     assert row["auction_amount"] == 1.8e7
-    assert row["time"] == "09:25:00"
+    assert row["time"] == "09:20:00"  # 冻结在首次入池
 
 
 def test_update_snapshot_confirm_uses_match_price_when_bid_below_limit(monkeypatch, tmp_path):
