@@ -6,6 +6,23 @@ import { fmt, fmtProb, pctColor } from './theme';
 
 export type ContentField = 'reason' | 'news';
 
+// 可排序列：#1 时间 + 全部数值列（代码/名称/概念/文本列不参与）。
+type SortKey =
+  | 'time'
+  | 'price'
+  | 'pct_chg'
+  | 'auction_pct'
+  | 'auction_amount'
+  | 'amount'
+  | 'float_mv'
+  | 'score'
+  | 'seal_prob';
+
+const SORTABLE = new Set<SortKey>([
+  'time', 'price', 'pct_chg', 'auction_pct', 'auction_amount',
+  'amount', 'float_mv', 'score', 'seal_prob',
+]);
+
 interface Props {
   table: BoardTableData;
   contentField?: ContentField;
@@ -21,11 +38,25 @@ const amount = (value: number | null) => {
 };
 
 export default function BoardTable({ table, contentField = 'reason', hideHidden = true, onSelect }: Props) {
-  const [sort, setSort] = useState<'pct_chg' | 'score' | 'seal_prob'>('score');
+  const [sort, setSort] = useState<SortKey>('time');
+  const [asc, setAsc] = useState(false); // false = 降序（默认）
   const rows = useMemo(() => {
     const visible = hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows;
-    return [...visible].sort((a, b) => (b[sort] ?? -Infinity) - (a[sort] ?? -Infinity));
-  }, [hideHidden, sort, table.rows]);
+    const dir = asc ? 1 : -1;
+    return [...visible].sort((a, b) => {
+      // 空值（含时间空串）无论升/降一律排最后。
+      if (sort === 'time') {
+        const av = a.time || '';
+        const bv = b.time || '';
+        if (!av || !bv) return !av && !bv ? 0 : !av ? 1 : -1;
+        return av < bv ? -dir : av > bv ? dir : 0;
+      }
+      const av = a[sort];
+      const bv = b[sort];
+      if (av == null || bv == null) return av == null && bv == null ? 0 : av == null ? 1 : -1;
+      return av < bv ? -dir : av > bv ? dir : 0;
+    });
+  }, [hideHidden, sort, asc, table.rows]);
   const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
   // 展示顺序：身份（时间/代码/名称）→ 价 → 量 → 策略分 → 文本参考列（概念/原因放最右）。
   // 与 columns.py / 契约 §2 的「口径编号」顺序（稳定 #1..#13）不同：那份是取数口径清单，本数组只决定渲染顺序。
@@ -42,7 +73,10 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
     <div className="max-h-[19.8125rem] overflow-auto rounded-b-lg border border-slate-200 bg-white">
       <table className="min-w-[1180px] w-full border-collapse text-[12px]">
         <thead className="sticky top-0 z-10 bg-slate-50 text-left text-slate-600">
-          <tr>{headers.map(([key, label]) => <th key={key} className={`whitespace-nowrap border-b border-slate-200 px-2 py-2 font-semibold ${key === 'time' || key === 'code' ? 'sticky z-10 bg-slate-50' : ''} ${key === 'time' ? 'left-0' : key === 'code' ? 'left-[68px]' : ''}`} onClick={() => (key === 'pct_chg' || key === 'score' || key === 'seal_prob') && setSort(key)}>{label}{sort === key ? ' ↓' : ''}</th>)}</tr>
+          <tr>{headers.map(([key, label]) => {
+            const sortable = SORTABLE.has(key as SortKey);
+            return <th key={key} className={`whitespace-nowrap border-b border-slate-200 px-2 py-2 font-semibold ${sortable ? 'cursor-pointer select-none' : ''} ${key === 'time' || key === 'code' ? 'sticky z-10 bg-slate-50' : ''} ${key === 'time' ? 'left-0' : key === 'code' ? 'left-[68px]' : ''}`} onClick={() => { if (!sortable) return; if (sort === key) { setAsc((v) => !v); } else { setSort(key as SortKey); setAsc(false); } }}>{label}{sort === key ? (asc ? ' ↑' : ' ↓') : ''}</th>;
+          })}</tr>
         </thead>
         <tbody>
           {rows.length === 0 ? <tr><td colSpan={headers.length} className="px-3 py-6 text-center text-slate-400">暂无数据</td></tr> : rows.map((row, index) => {
