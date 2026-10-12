@@ -27,3 +27,23 @@ def test_init_is_idempotent(tmp_path):
     db = tmp_path / "immutable.db"
     init_immutable_db(str(db))
     init_immutable_db(str(db))  # 不抛异常
+
+
+def test_migration_adds_lu_desc_to_legacy_stock_basic(tmp_path):
+    """旧库（stock_basic 无 lu_desc）启动时自动补列，且保留已有行。"""
+    db = tmp_path / "immutable.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE stock_basic (ts_code TEXT PRIMARY KEY, name TEXT, industry TEXT, list_status TEXT, updated_at TEXT)"
+    )
+    conn.execute("INSERT INTO stock_basic (ts_code, name) VALUES ('000001.SZ', '平安银行')")
+    conn.commit()
+    conn.close()
+
+    init_immutable_db(str(db))
+
+    conn = sqlite3.connect(str(db))
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(stock_basic)")}
+    assert "lu_desc" in columns
+    assert conn.execute("SELECT name FROM stock_basic WHERE ts_code='000001.SZ'").fetchone()[0] == "平安银行"
+    conn.close()

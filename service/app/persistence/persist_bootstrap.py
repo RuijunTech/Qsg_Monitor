@@ -83,7 +83,12 @@ def persist_stock_basic(
     rows: Iterable[dict[str, Any]],
     db_path: str | None = None,
 ) -> int:
-    """落库全市场股票名称（盘前加载一次）。返回写入行数。"""
+    """落库全市场股票名称（盘前加载一次）。返回写入行数。
+
+    用 upsert 只更新名称/行业/状态列，**不触碰 ``lu_desc``**（异动原因由
+    :func:`persist_lu_desc` 单独写入；不能再用 ``INSERT OR REPLACE``，否则
+    删行重插会把已落库的 ``lu_desc`` 清空）。
+    """
     conn = _connect(_resolve_db_path(db_path))
     count = 0
     try:
@@ -92,8 +97,11 @@ def persist_stock_basic(
             if not ts_code or not name:
                 continue
             conn.execute(
-                "INSERT OR REPLACE INTO stock_basic (ts_code, name, industry, list_status, updated_at) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO stock_basic (ts_code, name, industry, list_status, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(ts_code) DO UPDATE SET "
+                "name=excluded.name, industry=excluded.industry, "
+                "list_status=excluded.list_status, updated_at=excluded.updated_at",
                 (ts_code, name, row.get("industry") or "", row.get("list_status") or "", _now()),
             )
             count += 1
@@ -101,6 +109,34 @@ def persist_stock_basic(
     finally:
         conn.close()
     logger.info("persist_bootstrap: stock_basic=%d", count)
+    return count
+
+
+def persist_lu_desc(
+    rows: Iterable[dict[str, Any]],
+    db_path: str | None = None,
+) -> int:
+    """落库异动原因（``stock_basic.lu_desc``）。返回实际更新行数。
+
+    只 ``UPDATE`` 命中的 ``ts_code``（不清空其它行、不新增行）；``lu_desc``
+    为空的跳过。数据源优先级（limit_list_ths → kpl_list）由调用方选好后传入。
+    """
+    conn = _connect(_resolve_db_path(db_path))
+    count = 0
+    try:
+        for row in rows:
+            ts_code, lu_desc = row.get("ts_code"), row.get("lu_desc")
+            if not ts_code or not lu_desc:
+                continue
+            cur = conn.execute(
+                "UPDATE stock_basic SET lu_desc = ? WHERE ts_code = ?",
+                (str(lu_desc).strip(), ts_code),
+            )
+            count += cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    logger.info("persist_bootstrap: stock_basic.lu_desc=%d", count)
     return count
 
 

@@ -17,6 +17,7 @@ DDL = [
         name TEXT,
         industry TEXT,
         list_status TEXT,
+        lu_desc TEXT,
         updated_at TEXT
     )""",
     # 涨跌停（盘前加载，按 trade_date）
@@ -202,6 +203,8 @@ DDL = [
 
 # 增量列迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的旧表补列，这里显式补齐。
 MIGRATIONS: list[tuple[str, str, str]] = [
+    # 异动原因（涨停原因）：Tushare limit_list_ths 涨停池 → kpl_list，盘前落库。
+    ("stock_basic", "lu_desc", "TEXT"),
     ("auction_limit", "pre_close", "REAL"),
     ("auction_limit", "pct_chg", "REAL"),
     ("auction_limit", "amount", "REAL"),

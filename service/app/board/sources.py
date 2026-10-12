@@ -249,6 +249,18 @@ def load_names(trade_date: str) -> dict[str, str]:
     return dict(market_state.stock_names)
 
 
+def load_lu_desc() -> dict[str, str]:
+    """异动原因（Tushare ``limit_list_ths`` 涨停池 → ``kpl_list`` 盘前落库）。
+
+    读 ``stock_basic.lu_desc``；为空的行不返回，调用方回落 ``events.db.reason``。
+    与 ``load_names`` 一样按 ts_code 索引（库表小、不缓存）。
+    """
+    rows = _select(
+        "stock_basic", "ts_code, lu_desc", "lu_desc IS NOT NULL AND lu_desc != ''", ()
+    )
+    return {str(row["ts_code"]): str(row["lu_desc"]) for row in rows}
+
+
 def load_float_mv() -> dict[str, float]:
     """流通市值（元）。产出方：Tushare daily_basic.circ_mv，由 HistCache 盘前构建（单位万元）。"""
     from ..sector import state as sector_state
@@ -644,6 +656,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
     live = trade_date == today()
     prev_limit = load_prev_limit(trade_date)
     names = load_names(trade_date)
+    lu_desc = load_lu_desc()
     auction = load_auction(trade_date)
     status = load_seal_status(trade_date)
     day = load_day_prices(trade_date)
@@ -664,7 +677,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
     for ts_code in sorted(watch):
         if not ts_code:
             continue
-        facts.append(_build_facts(ts_code, prev_limit, names, auction, status, day, snapshot, float_mv, scores, events))
+        facts.append(_build_facts(ts_code, prev_limit, names, lu_desc, auction, status, day, snapshot, float_mv, scores, events))
     return facts
 
 
@@ -672,6 +685,7 @@ def _build_facts(
     ts_code: str,
     prev_limit: dict[str, dict[str, Any]],
     names: dict[str, str],
+    lu_desc: dict[str, str],
     auction: dict[str, dict[str, Any]],
     status: dict[str, dict[str, Any]],
     day_prices: dict[str, dict[str, float | None]],
@@ -748,7 +762,7 @@ def _build_facts(
         first_seal_time=str(seal.get("first_seal_time") or ""),
         zhaban_count=_int(seal.get("zhaban_count")),
         topics=load_topics(ts_code) or list(event.get("topics") or []),
-        reason=event.get("reason"),
+        reason=lu_desc.get(ts_code) or event.get("reason"),
         news=event.get("news"),
         strategy_scores=dict(scores.get(ts_code) or {}),
     )

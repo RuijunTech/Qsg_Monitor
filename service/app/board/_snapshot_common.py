@@ -349,6 +349,7 @@ def build_rows(
     if not rows:
         return []
     names = sources.load_names(trade_date)
+    lu_desc = sources.load_lu_desc()
     float_mv = sources.load_float_mv()
     float_shares = sources.load_float_shares()
     # 当日口径：daily_basic 盘中未发布 → 用「流通股本 × 最新价」现算；历史日期保持当日 circ_mv
@@ -380,7 +381,7 @@ def build_rows(
                 "row_id": ts_code,
                 "time": row["time"],
                 "topics": sources.load_topics(ts_code) or list(event.get("topics") or []),
-                "reason": event.get("reason"),
+                "reason": lu_desc.get(ts_code) or event.get("reason"),
                 "news": event.get("news"),
                 "code": ts_code.split(".")[0],
                 "name": names.get(ts_code) or ts_code.split(".")[0],

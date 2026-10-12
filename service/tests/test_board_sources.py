@@ -618,3 +618,58 @@ def test_reset_board_snapshots_clears_only_given_date(monkeypatch, tmp_path):
         "SELECT COUNT(*) FROM first_board_auction_snapshot WHERE trade_date='20261008'"
     ).fetchone()[0] == 1
     conn.close()
+
+
+# ── 异动原因（stock_basic.lu_desc → events.db.reason 兜底） ────────────────────
+
+
+def test_load_lu_desc_reads_stock_basic(monkeypatch, tmp_path):
+    """只返回 lu_desc 非空的 ts_code。"""
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO stock_basic (ts_code, name, lu_desc) VALUES ('000001.SZ', '平安银行', '银行+中特估')"
+    )
+    conn.execute(
+        "INSERT INTO stock_basic (ts_code, name, lu_desc) VALUES ('000002.SZ', '万科A', NULL)"
+    )
+    conn.commit()
+    conn.close()
+    assert sources.load_lu_desc() == {"000001.SZ": "银行+中特估"}
+
+
+def test_collect_reason_prefers_lu_desc_over_events(monkeypatch, tmp_path):
+    path = _db(monkeypatch, tmp_path)
+    _seed_prev_limit(path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO stock_basic (ts_code, name, lu_desc) VALUES ('000001.SZ', '平安银行', '银行+中特估')"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(sources, "load_market_snapshot", lambda: {})
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(
+        sources,
+        "load_event_contexts",
+        lambda codes: {"000001.SZ": {"reason": "事件库原因", "news": None, "topics": []}},
+    )
+
+    assert _row_for().reason == "银行+中特估"
+
+
+def test_collect_reason_falls_back_to_events(monkeypatch, tmp_path):
+    """lu_desc 为空时回落 events.db.reason（契约 §2 第 3 行）。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_prev_limit(path)
+    monkeypatch.setattr(sources, "load_market_snapshot", lambda: {})
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(
+        sources,
+        "load_event_contexts",
+        lambda codes: {"000001.SZ": {"reason": "事件库原因", "news": None, "topics": []}},
+    )
+
+    assert _row_for().reason == "事件库原因"

@@ -42,7 +42,7 @@
 |---|---|---|---|---|---|---|---|
 | 1 | 时间 | `time` | 聚合层 `seal-signal` 封板状态机（首触/首封边沿 emit） | `immutable.db.stock_status.first_seal_time` / `first_touch_time`；竞价表用 `auction_limit.time` | 状态机 emit 事件信号时（**不是每 tick**；触板未封板标的不落库首触时间，见 §3 缺口） | `null` | **按表**：`time_source=auction` 的两张竞价表取 `auction_limit.time`；`time_source=seal` 的其余 4 表取 `first_seal_time` → `first_touch_time` |
 | 2 | 概念 | `topics` | 题材引擎 `SectorEngine.topic_window`（`kpl_concept_cons` 盘前构建） | 内存 `topic_window` 题材名（候选取前 5）→ 按 hot_num 取前 3 | 盘前构建 + 盘中 tick 标 active | 降级 `events.db.layer`；仍无 → `[]` | 6 表相同 |
-| 3 | 异动原因 | `reason` | 外部事件库 `event-stocks-3d` | `events.db.reason`（`main_id = primary_main_id` 或 `main_id IS NULL`，按 `calendar_day` 降序取最新） | 事件库每日/每小时更新 | `null` | 6 表相同 |
+| 3 | 异动原因 | `reason` | Tushare `limit_list_ths` 涨停池 / `kpl_list`（盘前落库） | `immutable.db.stock_basic.lu_desc`（启动时取当日，空则回退上一交易日；同日先 `limit_list_ths` 后 `kpl_list`） | 启动时一次 | 降级 `events.db.reason`；仍无 → `null` | 6 表相同 |
 | 4 | 代码 | `code` | 各来源主键派生（ts_code → 6 位） | 各来源 `ts_code` | — | 无代码则整行丢弃 | 6 表相同 |
 | 5 | 名称 | `name` | Tushare `stock_basic`（盘前落库） | `immutable.db.stock_basic.name` | 盘前加载 | 降级 `market_state.stock_names` → `daily_limit.name`；仍无 → 6 位代码 | 6 表相同 |
 | 6 | 涨幅 | `pct_chg` | 聚合层（shm 快照实时值 / `seal-signal` 事件时点值） | shm 快照 `pct_chg`（仅当日、每 tick）；无快照或无可用价时回落 `immutable.db.stock_status.pct_chg` | 每 tick（快照）/ 状态机 emit（事件时点值） | 竞价表降级用同源的 `auction_pct`；否则 `null` | **按表**：仅 `time_source=auction` 的两张竞价表降级用 `auction_pct`；`time_source=seal` 的 4 张盘中表保持 `null`（不编造） |
@@ -465,7 +465,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 |---|---|---|---|---|
 | 1 | 时间 | `time` | 表 `time` = 首次入池时写入的 shm 槽 `tick_time_ns(130)`（之后冻结） | 首次入池 |
 | 2 | 概念 | `topics` | 题材引擎 → 降级 `events.db.layer` | 非 tick |
-| 3 | 异动原因 | `reason` | `events.db.reason` | 非 tick |
+| 3 | 异动原因 | `reason` | `stock_basic.lu_desc`（启动落库）→ 降级 `events.db.reason` | 非 tick |
 | 4 | 代码 | `code` | ts_code → 6 位 | — |
 | 5 | 名称 | `name` | `stock_basic` → `market_state` | 非 tick |
 | 6 | 涨幅 | `pct_chg` | 表 `pct_chg` = `(price − pre_close)/pre_close` | 实时 |

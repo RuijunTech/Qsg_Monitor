@@ -8,6 +8,7 @@ from app.market import auction, state as market_state
 from app.persistence.persist_bootstrap import (
     persist_auction_snapshot,
     persist_daily_limit,
+    persist_lu_desc,
     persist_stock_basic,
 )
 from app.persistence.persist_strategy import persist_strategy_scores
@@ -65,6 +66,40 @@ def test_persist_stock_basic_writes_names(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     assert persist_stock_basic([{"ts_code": "000001.SZ", "name": "平安银行"}], path) == 1
     assert sources.load_names("20260915") == {"000001.SZ": "平安银行"}
+
+
+def test_persist_lu_desc_updates_only_matching_rows(monkeypatch, tmp_path):
+    """只 UPDATE 命中行：不在基础表里的忽略，空值跳过。"""
+    path = _db(monkeypatch, tmp_path)
+    persist_stock_basic(
+        [{"ts_code": "000001.SZ", "name": "平安银行"}, {"ts_code": "000002.SZ", "name": "万科A"}],
+        path,
+    )
+    assert persist_lu_desc(
+        [
+            {"ts_code": "000001.SZ", "lu_desc": "银行+中特估"},
+            {"ts_code": "603999.SH", "lu_desc": "不在基础表"},
+            {"ts_code": "000002.SZ", "lu_desc": ""},
+        ],
+        path,
+    ) == 1
+
+    conn = sqlite3.connect(path)
+    rows = conn.execute("SELECT ts_code, lu_desc FROM stock_basic ORDER BY ts_code").fetchall()
+    conn.close()
+    assert rows == [("000001.SZ", "银行+中特估"), ("000002.SZ", None)]
+
+
+def test_persist_stock_basic_keeps_existing_lu_desc(monkeypatch, tmp_path):
+    """每日名称刷新不得清空异动原因（upsert 不是 INSERT OR REPLACE）。"""
+    path = _db(monkeypatch, tmp_path)
+    persist_stock_basic([{"ts_code": "000001.SZ", "name": "平安银行"}], path)
+    persist_lu_desc([{"ts_code": "000001.SZ", "lu_desc": "银行+中特估"}], path)
+
+    persist_stock_basic(
+        [{"ts_code": "000001.SZ", "name": "平安银行", "industry": "银行"}], path
+    )
+    assert sources.load_lu_desc() == {"000001.SZ": "银行+中特估"}
 
 
 def test_replay_context_persists_prev_limit_under_trade_date(monkeypatch, tmp_path):

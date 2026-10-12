@@ -266,6 +266,48 @@ async def lifespan(app: FastAPI):
             logger.error("market: 名称字典全部失败(%s)", exc2)
             startup_results.extend(check_stock_names(0))
 
+    # 异动原因（lu_desc）：启动时取当日 limit_list_ths 涨停池；当日两源都空则回退上一交易日。
+    # 每个候选日都先 limit_list_ths 后 kpl_list；两日两源全空则不动数据库（保留旧值）。
+    # 口径见 docs/design/board/board-contract.md §2 第 3 行。
+    try:
+        from .persistence.persist_bootstrap import persist_lu_desc
+
+        lu_days: list[str] = []
+        for day in (live_trade_date or _today_str(), prev_date):
+            if day and day not in lu_days:
+                lu_days.append(day)
+        lu_rows: list[dict] = []
+        for day in lu_days:
+            try:
+                ths_rows = query_local("limit_list_ths", {"trade_date": day})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("market: 读取 limit_list_ths 失败 day=%s (%s)", day, exc)
+                ths_rows = []
+            ths_rows = [
+                r for r in ths_rows if r.get("limit_type") == "涨停池" and r.get("lu_desc")
+            ]
+            if ths_rows:
+                lu_rows = ths_rows
+                logger.info("market: 异动原因来源 limit_list_ths(%s) %d 条", day, len(ths_rows))
+                break
+            try:
+                kpl_rows = query_local("kpl_list", {"trade_date": day})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("market: 读取 kpl_list 失败 day=%s (%s)", day, exc)
+                kpl_rows = []
+            kpl_rows = [r for r in kpl_rows if r.get("lu_desc")]
+            if kpl_rows:
+                lu_rows = kpl_rows
+                logger.info("market: 异动原因来源 kpl_list(%s) %d 条", day, len(kpl_rows))
+                break
+        if lu_rows:
+            written = await asyncio.to_thread(persist_lu_desc, lu_rows, immutable_db_path())
+            logger.info("market: 异动原因落库 %d 行（stock_basic.lu_desc）", written)
+        else:
+            logger.info("market: 异动原因两日两源均空，保留 stock_basic.lu_desc 旧值不更新")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("market: 异动原因落库失败(%s)，看板回落 events.db.reason", exc)
+
     # ST 名单（仅今日；live 直拉、不入库）—— board 页不展示北交所 / ST
     try:
         from .sector.tushare_client import TushareClient, load_token

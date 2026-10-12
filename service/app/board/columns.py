@@ -20,6 +20,7 @@ MARKET_SNAPSHOT = "聚合层 MarketSnapshotStore（tick 中转）"
 AGGREGATION_INTRADAY = "聚合层（shm 快照 MarketSnapshotStore 实时值 / seal-signal 事件时点值）"
 TOPIC_ENGINE = "题材引擎 SectorEngine.topic_window"
 EVENT_DB = "外部事件库 events.db"
+LU_DESC = "Tushare limit_list_ths 涨停池 / kpl_list（盘前落库）"
 PREV_LIMIT = "Tushare limit_list_d（盘前落库）"
 STOCK_BASIC = "Tushare stock_basic（盘前落库）"
 DAILY_BASIC = "Tushare daily_basic 日频"
@@ -59,7 +60,7 @@ class ColumnSpec:
 COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec("time", "时间", SEAL_SIGNAL, "immutable.db.stock_status.first_seal_time/first_touch_time（竞价表用 auction_limit.time）；触板未封板标的不落库首触时间", per_table=PER_TABLE_TIME),
     ColumnSpec("topics", "概念", TOPIC_ENGINE, "topic_window 题材名（候选取前 5，按 hot_num 取前 3）", "降级 events.db.layer；仍无 → []（前端显示 -）"),
-    ColumnSpec("reason", "异动原因", EVENT_DB, "events.db.reason（main_id = primary_main_id 或 main_id IS NULL，按 calendar_day 降序取最新）", "null（前端显示 -）"),
+    ColumnSpec("reason", "异动原因", LU_DESC, "immutable.db.stock_basic.lu_desc（Tushare limit_list_ths 涨停池 → kpl_list，盘前落库）", "降级 events.db.reason；仍无 → null（前端显示 -）"),
     ColumnSpec("code", "代码", DERIVED_FROM_SOURCE, "各来源 ts_code → 6 位代码", "无代码则整行丢弃"),
     ColumnSpec("name", "名称", STOCK_BASIC, "immutable.db.stock_basic.name", "降级 market_state.stock_names → daily_limit.name；仍无 → 6 位代码"),
     ColumnSpec("pct_chg", "涨幅", AGGREGATION_INTRADAY, "shm 快照 pct_chg（仅当日、每 tick）；无快照或无可用价时回落 immutable.db.stock_status.pct_chg（封板事件时点值）", "竞价表降级同源的竞价涨幅；否则 null", PER_TABLE_PCT_CHG),
