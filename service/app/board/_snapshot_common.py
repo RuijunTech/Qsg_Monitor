@@ -34,18 +34,28 @@ AUCTION_RANGES_SEC = (
 READ_COLUMNS = "ts_code, time, pct_chg, amount, price, auction_pct, auction_amount"
 
 
+def is_bj(symbol: str) -> bool:
+    """北交所标的（ts_code 后缀 ``.BJ``）。board 页不展示北交所，统一用此判据剔除。"""
+    return symbol.endswith(".BJ")
+
+
 def read_snapshots() -> dict[str, dict[str, Any]]:
-    """读一次 shm 全市场快照（多张首板/连板表共用同一份，避免重复读）。"""
+    """读一次 shm 全市场快照（多张首板/连板表共用同一份，避免重复读）。
+
+    **剔除北交所（`.BJ`）**：board 页不展示 BJ 股票，统一在此判据过滤（不影响
+    `/market/*` 等其它页——它们直读 ``MarketSnapshotReader``，不走此包装）。
+    """
     reader = MarketSnapshotReader(SNAPSHOT_SEGMENT)
     if not reader.open():
         return {}
     try:
-        return reader.read_snapshots()
+        snaps = reader.read_snapshots()
     except Exception as exc:  # noqa: BLE001
         logger.warning("快照读取: 读共享内存快照失败: %s", exc)
         return {}
     finally:
         reader.close()
+    return {k: v for k, v in snaps.items() if not is_bj(k)}
 
 
 def market_tick_count() -> int:
@@ -299,7 +309,11 @@ def build_rows(
       ``auction_pct/auction_amount``——写入端在 ``<09:30`` 从实时行情（shm）冻结；
     - 其余表（盘中×2 / 翘板 / 容量）：取全市场 09:25 竞价快照 ``auction_limit``。
     """
-    rows = sources._select(table, READ_COLUMNS, "trade_date = ?", (trade_date,))
+    rows = [
+        row
+        for row in sources._select(table, READ_COLUMNS, "trade_date = ?", (trade_date,))
+        if not is_bj(str(row["ts_code"]))
+    ]
     if not rows:
         return []
     names = sources.load_names(trade_date)
