@@ -20,6 +20,13 @@ BUILTIN_DEFAULT_MISSING_FIELDS: dict[str, float] = {
     "auction_metrics_0920.unmatched_amount": 0.0,
 }
 
+# 全局兜底：凡**未在上表列出**的必需列缺失，统一用这个值补齐（内置默认 0.0）。
+# 语义：把「信号尚未产出 / 当天没产出」视同中性 0，让打分链路继续跑。若没有它，
+# 竞价段（09:15–09:25）6 个 `limit_up_*` 信号一帧未出时 59 列全缺 → 全市场
+# `可打分=0`、得分/封板概率恒空。可用 env `QSG_DEFAULT_MISSING_FALLBACK` 覆盖，
+# 传空串 / `none` / `off` 关闭全局兜底（回到“缺列即 incomplete”）。
+BUILTIN_DEFAULT_MISSING_FALLBACK: float | None = 0.0
+
 
 def parse_default_missing(raw: str | None) -> dict[str, float]:
     """Parse ``column=value,column=value``; invalid fragments are ignored."""
@@ -34,6 +41,19 @@ def parse_default_missing(raw: str | None) -> dict[str, float]:
         except ValueError:
             continue
     return out
+
+
+def parse_fallback_missing(raw: str | None, *, default: float | None) -> float | None:
+    """解析全局兜底值：未设置（None）用 `default`；空串 / none / off → 关闭。"""
+    if raw is None:
+        return default
+    text = raw.strip()
+    if not text or text.lower() in {"none", "off", "disable"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return default
 
 
 def parse_placeholder_zero(raw: str | None) -> frozenset[str]:
@@ -88,6 +108,8 @@ class FeatureBuilder:
     required_cols: tuple[str, ...]
     default_missing: Mapping[str, float] = field(default_factory=dict)
     placeholder_zero: Container[str] = field(default_factory=frozenset)
+    # 逐列默认值未命中时的全局兜底；None = 不做全局兜底（缺列即 incomplete）。
+    fallback_missing: float | None = None
 
     @classmethod
     def from_env(cls, required_cols: Iterable[str]) -> FeatureBuilder:
@@ -101,6 +123,10 @@ class FeatureBuilder:
             ),
             placeholder_zero=parse_placeholder_zero(
                 os.getenv("QSG_PLACEHOLDER_ZERO_FIELDS")
+            ),
+            fallback_missing=parse_fallback_missing(
+                os.getenv("QSG_DEFAULT_MISSING_FALLBACK"),
+                default=BUILTIN_DEFAULT_MISSING_FALLBACK,
             ),
         )
 
@@ -125,7 +151,7 @@ class FeatureBuilder:
             for col, signal_name, field_name in parsed:
                 value = _field(signals.get(signal_name), field_name)
                 if value is None:
-                    value = self.default_missing.get(col)
+                    value = self.default_missing.get(col, self.fallback_missing)
                 if value is None or is_placeholder(col, value, self.placeholder_zero):
                     complete = False
                     break
@@ -146,6 +172,7 @@ def build_rows(
     *,
     default_missing: Mapping[str, float] | None = None,
     placeholder_zero: Container[str] | None = None,
+    fallback_missing: float | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Function form for callers that do not need a reusable builder."""
     builder = FeatureBuilder(
@@ -156,5 +183,6 @@ def build_rows(
             else default_missing
         ),
         placeholder_zero=frozenset() if placeholder_zero is None else placeholder_zero,
+        fallback_missing=fallback_missing,
     )
     return builder.build_rows(factors, trade_date)
