@@ -15,7 +15,7 @@ import logging
 from typing import Any
 
 from ._snapshot_common import build_rows as _build_rows
-from ._snapshot_common import connect, envelope, is_bj, number, pct_chg
+from ._snapshot_common import connect, envelope, is_excluded, number, pct_chg
 from ..quote.codes import to_ts_code
 
 logger = logging.getLogger(__name__)
@@ -43,8 +43,8 @@ def update_tick(trade_date: str, tick: Any) -> None:
     except ValueError:
         return
 
-    if is_bj(ts_code):
-        return  # board 页不展示北交所
+    if is_excluded(ts_code, trade_date):
+        return  # board 页不展示北交所 / ST
 
     lower_limit = number(getattr(tick, "lower_limit", None))
     price = number(getattr(tick, "price", None))

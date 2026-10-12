@@ -90,6 +90,17 @@ class TushareClient:
         dates = sorted((r["cal_date"] for r in rows), reverse=True)
         return dates[:n] if n is not None else dates
 
+    def stock_st(self, trade_date: str) -> list[dict]:
+        """当日 ST 股票列表（Tushare ``stock_st``，doc 397）。
+
+        出参：``ts_code / name / trade_date / type / type_name``。
+        """
+        return self.fetch(
+            "stock_st",
+            {"trade_date": trade_date},
+            "ts_code,name,trade_date,type,type_name",
+        )
+
     def close(self) -> None:
         """关闭底层 HTTP 连接池。"""
         self._http.close()

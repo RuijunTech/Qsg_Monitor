@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
 from typing import Any
 
 from . import groups, sources
@@ -37,6 +38,34 @@ READ_COLUMNS = "ts_code, time, pct_chg, amount, price, auction_pct, auction_amou
 def is_bj(symbol: str) -> bool:
     """北交所标的（ts_code 后缀 ``.BJ``）。board 页不展示北交所，统一用此判据剔除。"""
     return symbol.endswith(".BJ")
+
+
+# ── ST 名单（纯内存，不入库）：main 启动时 live 拉取当日名单后注入 ──────────────
+_st_lock = threading.Lock()
+_st_date = ""
+_st_codes: frozenset[str] = frozenset()
+
+
+def set_st_codes(trade_date: str, codes: Any) -> None:
+    """设置该交易日的 ST 名单（内存；main 启动时 live 拉取 ``stock_st`` 后注入）。"""
+    global _st_date, _st_codes
+    with _st_lock:
+        _st_date = trade_date
+        _st_codes = frozenset(str(c) for c in codes if c)
+
+
+def st_codes(trade_date: str) -> frozenset[str]:
+    """该交易日的 ST 名单；日期不匹配（如回放历史日）返回空集合。"""
+    with _st_lock:
+        return _st_codes if trade_date == _st_date else frozenset()
+
+
+def is_excluded(ts_code: str, trade_date: str, st: frozenset[str] | None = None) -> bool:
+    """board 页不展示的标的：北交所（``.BJ``）或 ST（该交易日名单）。"""
+    if is_bj(ts_code):
+        return True
+    codes = st_codes(trade_date) if st is None else st
+    return ts_code in codes
 
 
 def read_snapshots() -> dict[str, dict[str, Any]]:
@@ -103,8 +132,9 @@ def write_auction_snapshot(
     written = 0
     try:
         existing = existing_codes(conn, table, trade_date)
+        st = st_codes(trade_date)
         for ts_code, snap in snapshots.items():
-            if not ts_code:
+            if not ts_code or is_excluded(ts_code, trade_date, st):
                 continue
             tick_ns = int(number(snap.get("tick_time_ns")) or 0)
             if tick_ns <= 0:
@@ -194,8 +224,9 @@ def write_intraday_snapshot(
     written = 0
     try:
         existing = existing_codes(conn, table, trade_date)
+        st = st_codes(trade_date)
         for ts_code, snap in snapshots.items():
-            if not ts_code:
+            if not ts_code or is_excluded(ts_code, trade_date, st):
                 continue
             tick_ns = int(number(snap.get("tick_time_ns")) or 0)
             if tick_ns < AUCTION_END_NS:
@@ -309,10 +340,11 @@ def build_rows(
       ``auction_pct/auction_amount``——写入端在 ``<09:30`` 从实时行情（shm）冻结；
     - 其余表（盘中×2 / 翘板 / 容量）：取全市场 09:25 竞价快照 ``auction_limit``。
     """
+    st = st_codes(trade_date)
     rows = [
         row
         for row in sources._select(table, READ_COLUMNS, "trade_date = ?", (trade_date,))
-        if not is_bj(str(row["ts_code"]))
+        if not is_excluded(str(row["ts_code"]), trade_date, st)
     ]
     if not rows:
         return []

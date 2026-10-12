@@ -266,6 +266,22 @@ async def lifespan(app: FastAPI):
             logger.error("market: 名称字典全部失败(%s)", exc2)
             startup_results.extend(check_stock_names(0))
 
+    # ST 名单（仅今日；live 直拉、不入库）—— board 页不展示北交所 / ST
+    try:
+        from .sector.tushare_client import TushareClient, load_token
+        from .board._snapshot_common import set_st_codes
+
+        st_date = live_trade_date or _today_str()
+        client_st = TushareClient(load_token())
+        try:
+            st_rows = client_st.stock_st(st_date)
+        finally:
+            client_st.close()
+        set_st_codes(st_date, [r.get("ts_code") for r in st_rows])
+        logger.info("market: ST 名单加载 %d 条（trade_date=%s，来源: Tushare stock_st）", len(st_rows), st_date)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("market: ST 名单加载失败(%s)，board 不做 ST 过滤", exc)
+
     # 记录启动检查结果
     log_startup_checks(startup_results)
     

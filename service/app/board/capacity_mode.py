@@ -22,10 +22,12 @@ from ._snapshot_common import (
     connect,
     envelope,
     existing_codes,
+    is_excluded,
     ns_to_hms,
     number,
     pct_chg,
     read_snapshots,
+    st_codes,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,8 +53,9 @@ def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None
     written = 0
     try:
         existing = existing_codes(conn, TABLE, trade_date)
+        st = st_codes(trade_date)
         for ts_code, snap in snapshots.items():
-            if not ts_code:
+            if not ts_code or is_excluded(ts_code, trade_date, st):
                 continue
             tick_ns = int(number(snap.get("tick_time_ns")) or 0)
             if tick_ns <= 0:
