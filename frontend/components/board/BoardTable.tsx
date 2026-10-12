@@ -72,7 +72,7 @@ const COLS: ColDef[] = [
   { key: 'float_mv', label: '流值', width: 90, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
   { key: 'score', label: '得分', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.score) },
   { key: 'seal_prob', label: '封板概率', width: 80, minWidth: 64, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmtProb(r.seal_prob) },
-  { key: 'topics', label: '概念', width: 160, minWidth: 80, cellClass: 'truncate text-slate-600', render: (r) => <span title={r.topics?.join(' / ') || ''}>{r.topics?.join(' / ') || '-'}</span> },
+  { key: 'topics', label: '概念', width: 160, minWidth: 80, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
   { key: 'content', label: '异动原因', width: 400, minWidth: 120, cellClass: 'truncate text-slate-600', render: (r, cf) => { const c = cf === 'news' ? r.news : r.reason; return <span title={c || ''}>{c || '-'}</span>; } },
 ];
 
