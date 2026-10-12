@@ -102,6 +102,32 @@ def test_persist_mixed(tmp_path):
     assert stats == {"kline": 1, "seal": 1}
 
 
+def test_persist_kline_disabled_skips_only_kline(tmp_path):
+    """persist_kline=False（回放）：不写 kline_bar，但 seal_event/stock_status 照写。"""
+    db = str(tmp_path / "immutable.db")
+    init_immutable_db(db)
+
+    stats = persist_signals(
+        [_kline_signal(), _seal_signal()], "20260914", db, persist_kline=False
+    )
+    assert stats == {"kline": 0, "seal": 1}
+
+    conn = sqlite3.connect(db)
+    kline_rows = conn.execute(
+        "SELECT COUNT(*) FROM kline_bar WHERE trade_date='20260914'"
+    ).fetchone()[0]
+    seal_rows = conn.execute(
+        "SELECT COUNT(*) FROM seal_event WHERE trade_date='20260914'"
+    ).fetchone()[0]
+    status_rows = conn.execute(
+        "SELECT COUNT(*) FROM stock_status WHERE trade_date='20260914'"
+    ).fetchone()[0]
+    conn.close()
+    assert kline_rows == 0  # 回放跳过
+    assert seal_rows == 1
+    assert status_rows == 1
+
+
 def test_missing_fields_are_written_as_null(tmp_path):
     """信号未携带的字段写 NULL，不得用 0.0 兜底（0 与 null 语义，契约 §3.1）。"""
     db = str(tmp_path / "immutable.db")

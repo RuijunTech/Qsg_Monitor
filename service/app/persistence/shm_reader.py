@@ -124,7 +124,9 @@ class ShmSignalReader:
         write_offset = struct.unpack_from("<Q", mm, 8)[0]
         cursor = self._cursor or 1
         out = []
-        last_seq = cursor  # 最后读到的 send_seq
+        # “最后读到的 send_seq”；初值 cursor-1，使**本轮未读到新帧时游标不前移**
+        # （否则空闲期每轮 +1，会把后续真正到达的帧跳过去）。
+        last_seq = cursor - 1
         pos = self._frame_pos
         while pos + FRAME_HEADER <= write_offset and (max_count is None or len(out) < max_count):
             send_seq, plen = struct.unpack_from("<QI", mm, DATA_START + pos)

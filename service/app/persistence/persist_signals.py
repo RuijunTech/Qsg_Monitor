@@ -42,8 +42,14 @@ def persist_signals(
     signals: list[dict],
     trade_date: str,
     db_path: Optional[str] = None,
+    *,
+    persist_kline: bool = True,
 ) -> dict:
-    """把信号落盘到 SQLite，返回统计 {kline: n, seal: n}。"""
+    """把信号落盘到 SQLite，返回统计 {kline: n, seal: n}。
+
+    ``persist_kline=False`` 时跳过 ``kline_bar`` 落库（回放模式：历史 K 线服务内无读者，
+    且会覆盖 live 当日已落好的数据）；``seal_event`` / ``stock_status`` 始终落库。
+    """
     # 默认库路径优先取环境变量 IMMUTABLE_DB（与 persist_bootstrap/persist_strategy 一致），
     # 否则 dev/多实例会把信号写进生产库（或就地因无权限而失败）。
     db_path = db_path or os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
@@ -58,6 +64,8 @@ def persist_signals(
             vals = _values_map(sig)
 
             if name == "kline_1min":
+                if not persist_kline:
+                    continue  # 回放：跳过 K 线落库（见 persist_kline 说明）
                 conn.execute(
                     "INSERT OR REPLACE INTO kline_bar "
                     "(trade_date, ts_code, timeframe, bar_time, open, high, low, close, volume) "

@@ -54,6 +54,19 @@ QUOTE_INGEST_CURSOR_DIR = os.getenv(
 # 信号轮询间隔（秒）
 POLL_INTERVAL = float(os.getenv("QUOTE_INGEST_POLL", "0.5"))
 
+# kline_bar 落库开关：默认跟随模式（live 写、replay 跳过），QSG_PERSIST_KLINE 可强制覆盖。
+# 回放跳过原因：历史 K 线服务内无读者，且会覆盖 live 当日已落好的数据；live 是 RDS 上游，必须写。
+QSG_PERSIST_KLINE = os.getenv("QSG_PERSIST_KLINE", "").strip().lower()
+
+
+def _resolve_persist_kline(mode: str) -> bool:
+    """是否把 kline_bar 落库：env 覆盖优先，否则 live=True / replay=False。"""
+    if QSG_PERSIST_KLINE in ("1", "true", "yes", "on"):
+        return True
+    if QSG_PERSIST_KLINE in ("0", "false", "no", "off"):
+        return False
+    return mode == "live"
+
 # ── 链路二：qsg-signal-live（单进程因子链路，见 qsg-aggregation
 #    docs/plan_factor_chain_single_process.md）───────────────────────────────
 # 交付物二进制名沿用 qsg-signal-live，但改由 qsg-aggregation 构建（包名 factor-live）：
@@ -136,6 +149,7 @@ class SignalIngestManager:
         self._date = ""      # 当前交易日（落 SQLite 用）
         self._last_board_tick = -1  # 上次看板快照写入时的 tick_count（不变=无新行情）
         self._speed = 0.0    # 回放倍速（0=极速；仅链路一支持）
+        self._persist_kline = True  # kline_bar 是否落库（start() 按模式解析）
         self._paused = False  # 暂停状态（SIGSTOP/SIGCONT）
         self._degraded = ""   # 非空 = 链路一降级原因（如二进制缺失）
         self._factor_degraded = ""  # 非空 = 链路二降级原因
@@ -306,6 +320,7 @@ class SignalIngestManager:
         """启动两条链路（各自独立降级）+ 共享内存轮询。"""
         await self.stop()
         self._mode = mode
+        self._persist_kline = _resolve_persist_kline(mode)
         self._date = date or self._today()
         self._speed = speed
         self._paused = False
@@ -492,7 +507,9 @@ class SignalIngestManager:
         try:
             signals = await asyncio.to_thread(self._reader.read_signals, 5000)
             if signals:
-                stats = await asyncio.to_thread(persist_signals, signals, self._date)
+                stats = await asyncio.to_thread(
+                    persist_signals, signals, self._date, persist_kline=self._persist_kline
+                )
                 apply_signals(signals)
                 logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
         except Exception as exc:  # noqa: BLE001
@@ -600,7 +617,9 @@ class SignalIngestManager:
         try:
             signals = await asyncio.to_thread(self._reader.read_signals, 5000)
             if signals:
-                await asyncio.to_thread(persist_signals, signals, self._date)
+                await asyncio.to_thread(
+                    persist_signals, signals, self._date, persist_kline=self._persist_kline
+                )
                 apply_signals(signals)
         except Exception:  # noqa: BLE001
             pass
