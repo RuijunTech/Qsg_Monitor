@@ -454,7 +454,7 @@ def test_collect_accepts_strategy_score_rows(monkeypatch, tmp_path):
     此前 ``collect()`` 里写的是 ``{ts for ts, _ in scores}``，而 ``load_strategy_scores``
     返回 ``{ts_code: {...}}``——迭代出来是字符串 key，解包成二元组直接 ValueError。
     该 bug 只在「当日有分」时触发（09:38 分之前 strategy_score 为空，所以一直没暴露），
-    导致 ``GET /board/panels`` 500；SSE 路径不经过 ``collect()`` 故不受影响。
+    导致旧的 ``GET /board/panels``（已删除）500；SSE 路径不经过 ``collect()`` 故不受影响。
     """
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)

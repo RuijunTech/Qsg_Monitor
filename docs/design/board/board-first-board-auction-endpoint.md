@@ -13,7 +13,7 @@
 首板竞价要为一堆用不上的字段（盘中四价、连板、容量阈值等）背取数逻辑与降级链。
 
 **决定**：为 `first_board_auction`（首板竞价01）新开一个专用取数端点，
-**旧 `/board/panels` 暂时保留**（一个迭代期），前端同批切到新端点。
+**旧 `/board/panels` 已删除**（看板只走新 SSE 端点）。
 
 ---
 
@@ -147,4 +147,4 @@ first_board_auction_snapshot(
 `GET /board/first-board-auction` 把两个 builder 的 `{date, groups}` 按 `table.id` 合并返回。
 盘中表的全部决策见 `docs/design/board/board-first-board-intraday-endpoint.md`。
 
-两个新端点响应均**不含 `market_time/session`**（`BoardPanels` 只留 `{date, groups}`）；旧 `/board/panels` 不动。
+两个新端点响应均**不含 `market_time/session`**（`BoardPanels` 只留 `{date, groups}`）；旧 `/board/panels` 已删除。

@@ -14,7 +14,7 @@ import os
 import sqlite3
 from typing import Any
 
-from . import groups, panels, sources
+from . import groups, sources
 from ..persistence.snapshot_reader import MarketSnapshotReader
 
 logger = logging.getLogger(__name__)
@@ -377,7 +377,7 @@ def group_metrics(
 ) -> dict[str, Any]:
     """组级四价（契约 §3.2）：组内**可见标的**去重后等权平均，口径实现见 ``sources.group_metrics``。
 
-    与 `/board/panels` 同一套口径：开/高/低 取 ``sources.load_day_prices``（当日内存 tick 快照
+    与 board SSE（`_snapshot_common.envelope`）同一套口径：开/高/低 取 ``sources.load_day_prices``（当日内存 tick 快照
     优先 → ``stock_status`` 回落），收取行内「最新价」列（即行内「涨幅」列同一个价）。
     """
     visible = [
@@ -402,9 +402,9 @@ def metrics_from_tables(
 
 def news_group() -> dict[str, Any]:
     return {
-        "id": panels.NEWS_GROUP[0],
-        "name": panels.NEWS_GROUP[1],
-        "subtitle": panels.NEWS_GROUP[2],
+        "id": groups.NEWS_GROUP[0],
+        "name": groups.NEWS_GROUP[1],
+        "subtitle": groups.NEWS_GROUP[2],
         "tables": [
             {
                 "id": "news_supplement",
@@ -424,7 +424,7 @@ def envelope(date: str, rows_by_table: dict[str, list[dict[str, Any]]]) -> dict[
     """组装 `{date, groups}`：6 张策略表结构齐全，rows 由 rows_by_table 提供，其余为空。"""
     day_prices = sources.load_day_prices(date)
     result_groups: list[dict[str, Any]] = []
-    for group_id, group_name, subtitle, table_ids in panels.GROUP_LAYOUT:
+    for group_id, group_name, subtitle, table_ids in groups.GROUP_LAYOUT:
         tables = [strategy_table(table_id, rows_by_table.get(table_id, [])) for table_id in table_ids]
         result_groups.append(
             {

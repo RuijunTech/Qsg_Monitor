@@ -1,4 +1,4 @@
-# 看板（`/board/panels`）取数契约 + 首板竞价快照
+# 看板（SSE `GET /board/first-board-auction/stream`）取数契约 + 首板竞价快照
 
 > 本文件**取代** `docs/design/board-panels-data-contract.md`（已退役），是看板 13 列口径与
 > 首板竞价快照设计的**唯一来源**。术语见 `CONTEXT.md`；架构见 `docs/plan_20260907.md`。
@@ -91,7 +91,7 @@
 | `date` | 请求参数（缺省见 §3「默认交易日」） | 本次查询的**交易日**，回显实际使用的值 |
 | `market_time` | 本次全部事实里最大的时间（首封/首触/竞价） | 页面"市场时间"；无数据为空串 |
 | `session` | 由 `market_time` 推导 | 集合竞价 / 盘中 / 午间休市 / 收盘 / 无数据。**不得用墙钟**，否则查历史日期时显示的是今天所处时段 |
-| `groups[].metrics.open_pct` / `high_pct` / `low_pct` / `close_pct` | `sources.load_day_prices`（载体验体切换：当日内存 tick 快照的 `open`/`high`/`low`/`pre_close` → `stock_status` 回落）+ 行内「最新价」 | 组内**可见标的等权平均**的四价相对昨收涨跌幅（%）：开 = mean((open − pre_close)/pre_close)、高 = mean((high − pre_close)/pre_close)、低 = mean((low − pre_close)/pre_close)、收 = mean((price − pre_close)/pre_close)，保留 2 位小数。"收"与行内「涨幅」列同一个价。逐项独立取有效样本（`pre_close > 0` 且该项价格 `> 0`），某项无有效样本返回 `null`（前端 `-`），**不得**用其它列推算。两条读路径（`/board/panels`、看板 SSE）同一实现 `sources.group_metrics`；看板 SSE 在 6 表 merge 后重算，避免漏掉同组另一张表的标的 |
+| `groups[].metrics.open_pct` / `high_pct` / `low_pct` / `close_pct` | `sources.load_day_prices`（载体验体切换：当日内存 tick 快照的 `open`/`high`/`low`/`pre_close` → `stock_status` 回落）+ 行内「最新价」 | 组内**可见标的等权平均**的四价相对昨收涨跌幅（%）：开 = mean((open − pre_close)/pre_close)、高 = mean((high − pre_close)/pre_close)、低 = mean((low − pre_close)/pre_close)、收 = mean((price − pre_close)/pre_close)，保留 2 位小数。"收"与行内「涨幅」列同一个价。逐项独立取有效样本（`pre_close > 0` 且该项价格 `> 0`），某项无有效样本返回 `null`（前端 `-`），**不得**用其它列推算。读路径为看板 SSE，同一实现 `sources.group_metrics`；在 6 表 merge 后重算，避免漏掉同组另一张表的标的 |
 | `groups[].metrics.emotion`、`position` | **无口径（恒 null）** | 组级指标暂无业务定义；旧实现用组内平均涨幅冒充"高开低收"，已移除。待业务给定口径后补齐 |
 | `groups[].metrics.status` | 固定 `监控中` | 展示态 |
 | `tables[].seal_rate` | `groups.build_tables` | 封板率 = 已封板标的 / 可见标的；可见标的为 0 时返回 `null`（前端 `-`） |
@@ -146,7 +146,7 @@
 写入点有两处：实盘启动（`main.lifespan`，键取 `trade_cal` 的最近交易日）与
 回放加载上下文（`market/context.load_for_trade_date`，键取回放日期）。
 
-**默认交易日（读取端）**：`/board/panels` 与看板 SSE 不带 `?date=` 时取 `sources.panels_trade_date()`
+**默认交易日（读取端）**：看板 SSE 不带日期时取 `sources.panels_trade_date()`
 = **日历今日**（Asia/Shanghai）。只看当日数据：盘前、非交易日、或当日链路尚未产出时，
 各表一律为空（**不回落到上一交易日**，否则会把昨日行情当成今日展示）；要看历史日期必须显式传 `?date=YYYYMMDD`。
 > 2026-09-30 产品决定，取代旧规则（取 `immutable.db` 三张按日表 `MAX(trade_date) <= 今日` 的最大值）。
@@ -331,7 +331,7 @@ GET /board/first-board-auction/stream    ← 前端 useBoardPanels（EventSource
       → { date, groups }，广播给所有 SSE 连接（内容不变不发帧）
 ```
 
-端点**只读表**；历史日期也只读表。旧 `GET /board/panels` 保留一个迭代期。
+端点**只读表**；历史日期也只读表。旧 `GET /board/panels` 已删除（看板只走 SSE）。
 **不暴露**单独的 `/board/first-board-intraday` 路由。
 
 ### 6.2 表结构（列 = 前端展示的 tick 派生字段）
@@ -478,7 +478,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 | 13 | 竞价金额 | `auction_amount` | 竞价类表：表自己的列（`<09:30` 实时行情冻结）；其余表：`auction_limit.amount`（§6.12） | 竞价类=冻结 / 其余=09:25 快照 |
 
 非 tick 字段在读取时从各自权威来源拼，不进本表。
-（`columns.py` 仍描述旧 `/board/panels` 口径；新端点的逐列映射以本节为准。）
+（`columns.py` 描述逐列口径；端点逐列映射以本节为准。）
 
 ### 6.5 响应信封
 
@@ -486,10 +486,10 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 `groups[首板组/连板组/容量组/资讯组]`，6 张策略表结构齐全，**六张表均可有 `rows`**
 （`first_board_auction` / `first_board_intraday` / `consecutive_auction` / `consecutive_intraday` /
 `tipping_mode` / `capacity_mode`）；资讯组 `rows=[]`；
-组级 `metrics` 四项按 §2.2 计算（与 `/board/panels` 同一实现，merge 后重算）；
+组级 `metrics` 四项按 §2.2 计算（`sources.group_metrics` 同一实现，merge 后重算）；
 `emotion/position` 恒 `null`、`status=监控中`。
 
-（旧 `/board/panels` 仍返回 `market_time/session`，原样保留。）
+（已删除的旧 `/board/panels` 曾返回 `market_time/session`；SSE 响应不含。）
 
 ### 6.6 已知限制 / 部署前提
 

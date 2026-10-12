@@ -366,7 +366,7 @@ def test_build_panels_default_date_uses_panels_trade_date(monkeypatch, tmp_path)
 def test_envelope_group_metrics_use_day_prices_and_row_price(monkeypatch, tmp_path):
     """组级四价（契约 §3.2）：开/高/低取当日开高低价，收取行内「最新价」列，等权平均。
 
-    与 `/board/panels` 同一口径，`first_board_auction` 与 `first_board_intraday`
+    与 board SSE 组装（`_snapshot_common.envelope`）同一口径，`first_board_auction` 与 `first_board_intraday`
     属同一组 → 标的去重后一起平均。
     """
     path = _db(monkeypatch, tmp_path)

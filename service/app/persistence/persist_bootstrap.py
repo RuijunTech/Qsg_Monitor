@@ -44,7 +44,7 @@ def persist_daily_limit(
 ) -> int:
     """落库昨日涨跌停（``limit`` 为 U/D/Z）。返回写入行数。
 
-    ``trade_date`` 是**该数据所服务的交易日**（即看板 ``/board/panels?date=`` 的取值），
+    ``trade_date`` 是**该数据所服务的交易日**（即看板 SSE ``data.date`` 的取值），
     不是涨停发生日：上午 09/16 看到的「昨日涨停」按 ``trade_date='20260916'`` 落库。
     """
     conn = _connect(_resolve_db_path(db_path))

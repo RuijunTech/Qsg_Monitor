@@ -53,8 +53,18 @@ STRATEGY_TABLES: tuple[StrategyTableSpec, ...] = (
     ),
 )
 
-# 分组布局（panels.GROUP_LAYOUT）必须覆盖全部表 id
+# GROUP_LAYOUT（见下）必须覆盖全部表 id
 EXPECTED_TABLE_IDS: tuple[str, ...] = tuple(spec.id for spec in STRATEGY_TABLES)
+
+# 分组布局：(组 id, 组名, 副标题, 表 id 列表) —— 表 id 即策略 id。
+# 消费方：``_snapshot_common.envelope``（board SSE 组装）。与 EXPECTED_TABLE_IDS 必须覆盖全部 6 张表。
+GROUP_LAYOUT: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("first", "首板组", "竞价+盘中", ("first_board_auction", "first_board_intraday")),
+    ("consecutive", "连板组", "竞价+盘中", ("consecutive_auction", "consecutive_intraday")),
+    ("capacity", "容量组", "翘板+容量", ("tipping_mode", "capacity_mode")),
+)
+
+NEWS_GROUP = ("news", "资讯组", "资讯+补充")
 
 
 def build_tables(facts: list[BoardFacts]) -> list[StrategyTable]:
