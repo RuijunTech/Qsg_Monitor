@@ -1,7 +1,16 @@
-# 进程内打分改造计划（不考虑旧 worker 兼容）
+# 进程内打分改造计划（历史方案，已废止）
+
+> **状态：superseded（已废止，2026-10-18）**
+>
+> 本文保留为历史设计和迁移记录，不得作为当前开发依据。
+>
+> 当前实现设计见：
+> [`docs/design/score/scoring-runtime-version-switch-design.md`](scoring-runtime-version-switch-design.md)
+>
+> 当前方案不再把打分放在 FastAPI 进程内执行，也不再删除独立 Runner。正式和候选 Python 算法均由独立 Runner 进程运行；因子 `.so` 由因子进程加载；版本切换、验证、确认、回滚和任务状态以 SQLite 为准。
 
 - 日期：2026-10-10
-- 状态：已按设计重新实现（2026-10-10；通过定向测试与模型加载 smoke test，待实盘链路验证）
+- 历史状态：已按当时方案重新实现（2026-10-10；不代表当前方案）
 - 范围：`service/app/score`、`service/app/quote/signal_ingest.py`、`strategy_score` 写读链路
 
 ## 1. 背景与目标

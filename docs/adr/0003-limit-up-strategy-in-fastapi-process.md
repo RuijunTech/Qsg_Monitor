@@ -1,6 +1,13 @@
 # 将 limit_up 策略计算耦合进 FastAPI service 进程
 
-**状态**：accepted
+**状态**：superseded（已废止，2026-10-18）
+
+> 本 ADR 保留为历史记录，不再作为实现依据。
+>
+> 最终方案见：
+> [`docs/design/score/scoring-runtime-version-switch-design.md`](../design/score/scoring-runtime-version-switch-design.md)
+>
+> 新方案将实时打分迁移到独立 Python Runner，由 supervisor 管理因子进程、Python Runner 和共享内存。FastAPI 只负责控制面、任务、日志和正式结果消费。
 
 ADR-0002 已允许策略计算任务与 Qsg_Monitor 服务同进程耦合部署，或独立部署。2026-10-10 针对 `limit_up` 打分链路做出具体选择：删除独立 score worker，把 `ScoreEngine` 和本地解压的 `limit_up` 模型放入 FastAPI service 进程执行，以简化调用链、降低进程间通信和模型加载成本。
 
