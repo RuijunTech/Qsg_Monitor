@@ -844,8 +844,6 @@ def get_data_health() -> dict:
             ]
         }
     """
-    from ..quote.control import quote_control
-    
     checks = []
     
     # 检查昨日涨停数据
@@ -886,16 +884,25 @@ def get_data_health() -> dict:
             'message': f'Bar聚合器检查失败: {e}'
         })
     
-    # 检查回放状态
-    if quote_control:
-        mode_info = quote_control.get_mode_info()
-        replay_running = mode_info.get('running', False)
+    # 检查回放状态（QuoteControl 单例由 app.main 启动时挂到 app.state，无模块级导出）
+    try:
+        from ..quote.router import _state_dict as quote_mode_dict
+
+        mode_info = quote_mode_dict()
+    except Exception as exc:  # noqa: BLE001
+        checks.append({
+            'check': 'replay_status',
+            'passed': False,
+            'message': f'回放状态读取失败: {exc}',
+        })
+    else:
+        replay_running = bool(mode_info.get('running', False))
         checks.append({
             'check': 'replay_status',
             'passed': True,
             'message': f'回放状态: {"运行中" if replay_running else "已停止"}',
             'running': replay_running,
-            'mode': mode_info.get('mode', 'unknown')
+            'mode': mode_info.get('mode', 'unknown'),
         })
     
     all_passed = all(c['passed'] for c in checks)
