@@ -255,3 +255,24 @@ def test_step_rows_are_unique(control_conn):
                VALUES (?, ?, ?, 13, 'PENDING', 0, 1)""",
             (f"{task_id}:13", task_id, "prepare_upload"),
         )
+
+
+def test_mark_succeeded_closes_wait_confirmation(control_conn):
+    """确认即 wait_confirmation 成功：不能留 RUNNING 到任务终态之后。"""
+    task_id = _new_task(control_conn)
+    for status in (
+        workflow.PREPARING,
+        workflow.VALIDATING,
+        workflow.RUNNING_CANDIDATE,
+        workflow.VERIFYING,
+    ):
+        workflow.transition(control_conn, task_id, status)
+    workflow.request_finish_observation(control_conn, task_id)
+    statuses = {s["step_name"]: s["status"] for s in workflow.get_steps(control_conn, task_id)}
+    assert statuses["wait_confirmation"] == workflow.RUNNING
+
+    workflow.transition(control_conn, task_id, workflow.SWITCHING)
+    workflow.mark_succeeded(control_conn, task_id)
+    statuses = {s["step_name"]: s["status"] for s in workflow.get_steps(control_conn, task_id)}
+    assert statuses["wait_confirmation"] == workflow.STEP_SUCCEEDED
+    assert workflow.get_task(control_conn, task_id)["status"] == workflow.SUCCEEDED

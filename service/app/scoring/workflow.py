@@ -532,12 +532,19 @@ def request_retry(conn: sqlite3.Connection, task_id: str) -> dict:
 
 
 def mark_succeeded(conn: sqlite3.Connection, task_id: str) -> None:
-    """切换完成：`activate_release` 收尾 + 任务 SUCCEEDED。
+    """切换完成：`wait_confirmation`/`activate_release` 收尾 + 任务 SUCCEEDED。
+
+    `wait_confirmation` 在这里收尾，而不是等执行器线程下一次轮询发现任务已
+    SUCCEEDED：确认动作本身就是该步骤的“成功”，若留给后台线程补标，库里会
+    出现“任务 SUCCEEDED 而 wait_confirmation 仍 RUNNING”的中间态（前端在终态
+    停止轮询，会把该中间态冻结在页面上）。
 
     `cleanup_old_runtime` **不在这里假标**：它由真实清理（activation.run_cleanup_step）
     标记，否则看板会显示"已清理"而磁盘上旧段仍在。
     """
     with _maybe_transaction(conn):
+        if _get_step(conn, task_id, "wait_confirmation")["status"] == RUNNING:
+            _mark_step(conn, task_id, "wait_confirmation", STEP_SUCCEEDED)
         _mark_step(conn, task_id, "activate_release", STEP_SUCCEEDED)
         transition(conn, task_id, SUCCEEDED, current_step=None)
 
