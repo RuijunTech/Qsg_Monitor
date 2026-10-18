@@ -111,6 +111,9 @@ DDL = [
         score REAL,
         seal_prob REAL,
         updated_at TEXT,
+        release_id TEXT,
+        task_id TEXT,
+        activation_seq INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(trade_date, ts_code, strategy_id)
     )""",
     # 首板竞价快照（shm 行情 → 表 → 看板 SSE 流）
@@ -212,6 +215,10 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     # 新接口只增补两张冻结列，旧列保留但不再读写。
     ("first_board_auction_snapshot", "auction_pct", "REAL"),
     ("first_board_auction_snapshot", "auction_amount", "REAL"),
+    # P4-03：分数来源可追溯（哪次激活/哪个 release 写的），旧行保留 NULL/0。
+    ("strategy_score", "release_id", "TEXT"),
+    ("strategy_score", "task_id", "TEXT"),
+    ("strategy_score", "activation_seq", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 

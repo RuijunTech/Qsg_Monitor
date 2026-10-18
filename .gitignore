@@ -25,6 +25,7 @@ frontend/.env.*.local
 # 实际环境配置（含密钥/对外端口），只保留 .env.example 作模板
 service/.env.main
 service/.env.dev
+service/.env.dev.bak.*
 
 # 本地运行日志 / 进程文件
 logs/

@@ -8,3 +8,10 @@ USERS = {
         "roles": ["user"],
     },
 }
+
+USERS["admin"] = {
+    "user_id": "admin_demo",
+    "tenant_id": "tenant_demo",
+    "password": "admin",  # TODO(M5+)：bcrypt/argon2 哈希
+    "roles": ["user", "admin"],
+}

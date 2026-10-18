@@ -25,19 +25,11 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from ..scoring.contracts import FACTOR_NAMES
+
 # 因子链路承载的信号名（与 qsg-signal-live 加载的 8 个 .so 对应）
-FACTOR_SIGNALS = frozenset(
-    {
-        "limit_up_time",
-        "limit_up_amount",
-        "limit_up_cancel",
-        "limit_up_strength",
-        "limit_up_jump",
-        "limit_up_momentum",
-        "auction_metrics_0920",
-        "tw_active_order_flow_decay10m",
-    }
-)
+# 唯一来源：`app.scoring.contracts.FACTOR_NAMES`（顺序即加载/输入列顺序）。
+FACTOR_SIGNALS = frozenset(FACTOR_NAMES)
 
 _lock = threading.Lock()
 # (signal_name, symbol) → 最新 SignalData dict

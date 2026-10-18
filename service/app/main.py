@@ -34,6 +34,7 @@ from .sector import state as sector_state
 from .market.router import router as market_router
 from .market import state as market_state
 from .persistence.schema import init_immutable_db
+from .scoring.router_admin import router as scoring_admin_router
 from .subscriptions.routes import router as subs_router
 from .system.health import router as system_router
 from .board.router import router as board_router
@@ -159,6 +160,15 @@ def _consume_tick(tick) -> None:
 async def lifespan(app: FastAPI):
     # 0. 不可变状态库（盘前静态数据 + 盘中事件/K线）先就绪，供排查与后续 Rust 迁移对账
     init_immutable_db(immutable_db_path())
+
+    # 0.1 打分控制面（控制库/正式版本构件校验；失败只告警，不阻断看板/回放）
+    from .scoring.lifecycle import shutdown_scoring, startup_scoring
+
+    scoring_startup = startup_scoring()
+    if scoring_startup.errors:
+        logger.error("scoring: 启动检查有错误：%s", "; ".join(scoring_startup.errors))
+    elif scoring_startup.release_id:
+        logger.info("scoring: 正式版本 %s 就绪", scoring_startup.release_id)
 
     from .startup_checks import (
         check_prev_limit_data,
@@ -353,6 +363,7 @@ async def lifespan(app: FastAPI):
     mock_task.cancel()
     await state.signal_ingest.stop()
     await broadcaster.stop()
+    shutdown_scoring()
     await state.quote_control.shutdown()
     await asyncio.gather(mock_task, return_exceptions=True)
 
@@ -384,6 +395,7 @@ def create_app() -> FastAPI:
     app.include_router(ops_router)
     app.include_router(system_router)
     app.include_router(board_router)
+    app.include_router(scoring_admin_router)
 
     @app.get("/")
     def root() -> dict:

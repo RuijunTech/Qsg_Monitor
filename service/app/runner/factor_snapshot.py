@@ -1,0 +1,227 @@
+"""因子段读取（P3-06）：全表 ver 向量签名 + seqlock 逐槽复读。
+
+段布局与 hlib `factor_table.rs` 一致（小端）：
+
+```text
+header 16B : magic "FSA1" | version=1 | slot_count | slot_size
+slot       : ver u64 | key_len u8 | payload_len u32 | pad 3B | key 64B | payload
+```
+
+读取策略（决策 D3）：
+
+1. 读前扫一遍全表 `ver` 得签名 V1；
+2. 逐槽读 key/payload，只接受「ver 偶且非 0，读完复查 ver 不变」的槽；
+3. 读后再扫一遍得 V2；V1 != V2 时重试一次（写端持续覆盖时可能仍不稳定，
+   此时照常返回数据并标记 ``stable=False``，由 Runner 决定是否参与本轮推理）。
+
+签名用全表 ver 向量的 BLAKE2b 摘要表示，比较成本与槽数线性、内存常数。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterator, Optional
+
+FACTOR_MAGIC = 0x46534131
+FACTOR_VERSION = 1
+HEADER_SIZE = 16
+KEY_OFF = 16
+KEY_CAP = 64
+PAYLOAD_OFF = 80
+
+SHM_DIR_ENV = "QSG_SHM_DIR"
+DEFAULT_SHM_DIR = "/dev/shm"
+
+
+class FactorSnapshotError(RuntimeError):
+    """段不存在/表头非法/文件截断。"""
+
+
+@dataclass(frozen=True)
+class FactorValue:
+    signal: str
+    symbol: str
+    payload: dict
+    ver: int
+    slot: int
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.signal, self.symbol)
+
+
+@dataclass(frozen=True)
+class FactorReading:
+    values: dict[tuple[str, str], FactorValue]
+    signature: bytes
+    stable: bool
+    slot_count: int
+    slot_size: int
+
+    def by_signal(self) -> dict[str, dict[str, FactorValue]]:
+        grouped: dict[str, dict[str, FactorValue]] = {}
+        for value in self.values.values():
+            grouped.setdefault(value.signal, {})[value.symbol] = value
+        return grouped
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+
+def shm_dir() -> Path:
+    return Path(os.getenv(SHM_DIR_ENV, "").strip() or DEFAULT_SHM_DIR)
+
+
+def resolve_segment_path(source: str | Path) -> Path:
+    """接受三种写法：段文件绝对路径 / flink 文件 / 段名。"""
+    path = Path(source)
+    if path.is_file():
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(4)
+        except OSError as exc:
+            raise FactorSnapshotError(f"无法读取段/flink：{path}") from exc
+        if head == struct.pack("<I", FACTOR_MAGIC):  # 直接给了段文件
+            return path
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FactorSnapshotError(f"非法 flink/段：{path}") from exc
+        if text:  # flink：内容是段 id（可能带前导 /）
+            return shm_dir() / text.lstrip("/")
+        return path
+    if path.is_absolute():
+        return path
+    return shm_dir() / str(source).lstrip("/")
+
+
+def _ver_at(mm, offset: int) -> int:
+    return int.from_bytes(mm[offset : offset + 8], "little")
+
+
+class FactorSnapshot:
+    def __init__(self, path: str | Path) -> None:
+        self.path = resolve_segment_path(path)
+        try:
+            self._fh = self.path.open("rb")
+        except FileNotFoundError as exc:
+            raise FactorSnapshotError(f"因子段不存在：{self.path}") from exc
+        self._size = os.fstat(self._fh.fileno()).st_size
+        self._mm = None
+        self._open()
+
+    def _open(self) -> None:
+        if self._size < HEADER_SIZE:
+            self._fh.close()
+            raise FactorSnapshotError(f"因子段过小：{self.path}")
+        header = self._fh.read(HEADER_SIZE)
+        magic, version, slot_count, slot_size = struct.unpack("<IIII", header)
+        if magic != FACTOR_MAGIC:
+            self._fh.close()
+            raise FactorSnapshotError(f"magic 非法：0x{magic:08x}")
+        if version != FACTOR_VERSION:
+            self._fh.close()
+            raise FactorSnapshotError(f"表版本不支持：{version}")
+        if slot_count == 0 or slot_size <= PAYLOAD_OFF + 8:
+            self._fh.close()
+            raise FactorSnapshotError(f"槽参数非法：{slot_count}x{slot_size}")
+        expected = HEADER_SIZE + slot_count * slot_size
+        if self._size < expected:
+            self._fh.close()
+            raise FactorSnapshotError(f"段被截断：{self._size} < {expected}")
+        self.slot_count = slot_count
+        self.slot_size = slot_size
+        import mmap
+
+        self._mm = mmap.mmap(self._fh.fileno(), expected, access=mmap.ACCESS_READ)
+
+    # ---- 基础读取 ----
+
+    def _slot_offset(self, index: int) -> int:
+        return HEADER_SIZE + index * self.slot_size
+
+    def versions(self) -> tuple[int, ...]:
+        assert self._mm is not None
+        step = self.slot_size
+        return tuple(
+            int.from_bytes(self._mm[off : off + 8], "little")
+            for off in range(HEADER_SIZE, HEADER_SIZE + self.slot_count * step, step)
+        )
+
+    def signature(self) -> bytes:
+        versions = self.versions()
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(b"".join(v.to_bytes(8, "little") for v in versions))
+        return digest.digest()
+
+    def _read_slot(self, index: int) -> Optional[FactorValue]:
+        assert self._mm is not None
+        base = self._slot_offset(index)
+        ver = _ver_at(self._mm, base)
+        if ver == 0 or ver % 2 == 1:
+            return None
+        key_len = self._mm[base + 8]
+        payload_len = int.from_bytes(self._mm[base + 9 : base + 13], "little")
+        if key_len == 0 or key_len > KEY_CAP or payload_len > self.slot_size - PAYLOAD_OFF:
+            return None
+        key_raw = bytes(self._mm[base + KEY_OFF : base + KEY_OFF + key_len])
+        payload_raw = bytes(
+            self._mm[base + PAYLOAD_OFF : base + PAYLOAD_OFF + payload_len]
+        )
+        if _ver_at(self._mm, base) != ver:  # 读中变化：丢弃本槽
+            return None
+        try:
+            signal, _, symbol = key_raw.decode("utf-8").partition("\0")
+            payload = json.loads(payload_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not signal or not symbol or not isinstance(payload, dict):
+            return None
+        return FactorValue(signal=signal, symbol=symbol, payload=payload, ver=ver, slot=index)
+
+    def iter_values(self) -> Iterator[FactorValue]:
+        for index in range(self.slot_count):
+            value = self._read_slot(index)
+            if value is not None:
+                yield value
+
+    # ---- 稳定快照 ----
+
+    def read(self, *, retries: int = 1) -> FactorReading:
+        for _ in range(retries + 1):
+            before = self.signature()
+            values = {v.key: v for v in self.iter_values()}
+            after = self.signature()
+            if before == after:
+                return FactorReading(
+                    values=values,
+                    signature=after,
+                    stable=True,
+                    slot_count=self.slot_count,
+                    slot_size=self.slot_size,
+                )
+        return FactorReading(
+            values=values,
+            signature=after,
+            stable=False,
+            slot_count=self.slot_count,
+            slot_size=self.slot_size,
+        )
+
+    def close(self) -> None:
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        if not self._fh.closed:
+            self._fh.close()
+
+    def __enter__(self) -> "FactorSnapshot":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
