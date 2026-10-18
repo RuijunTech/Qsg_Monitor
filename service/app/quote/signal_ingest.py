@@ -784,6 +784,7 @@ class SignalIngestManager:
                 first_board_intraday,
             )
             from ..board import state as board_state
+            from ..board import sources as board_sources
             from ..board._snapshot_common import market_tick_count, read_snapshots
 
             tick = await asyncio.to_thread(market_tick_count)
@@ -794,14 +795,22 @@ class SignalIngestManager:
 
             snapshots = await asyncio.to_thread(read_snapshots)
             if snapshots:
-                for updater in (
+                updaters = (
                     first_board_auction.update_snapshot,
                     first_board_intraday.update_snapshot,
                     consecutive_auction.update_snapshot,
                     consecutive_intraday.update_snapshot,
                     capacity_mode.update_snapshot,
-                ):
-                    await asyncio.to_thread(updater, self._date, snapshots)
+                )
+                date = self._date
+
+                def _update_tables() -> None:
+                    # 5 张表共用一次取数（名称/昨涨停/得分等，见 sources.read_scope）
+                    with board_sources.read_scope():
+                        for updater in updaters:
+                            updater(date, snapshots)
+
+                await asyncio.to_thread(_update_tables)
                 board_state.bump()  # 通知广播：看板数据已变
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 策略表快照更新失败 %s", exc)

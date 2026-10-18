@@ -12,6 +12,7 @@
 """
 
 import logging
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -20,8 +21,10 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# 默认数据库路径
-DEFAULT_DB_PATH = "/nas/qsg_monitor/state/quote_state.db"
+# 默认数据库路径（`QUOTE_STATE_DB` 可覆盖；/nas 对本机用户只读，回放环境需指向可写目录）
+DEFAULT_DB_PATH = os.environ.get(
+    "QUOTE_STATE_DB", "/nas/qsg_monitor/state/quote_state.db"
+)
 
 
 class QuoteStateStore:

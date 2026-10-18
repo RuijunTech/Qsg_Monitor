@@ -10,10 +10,13 @@
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import sqlite3
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -176,6 +179,49 @@ def _select(table: str, columns: str, where: str, params: tuple[Any, ...]) -> li
         return []
 
 
+# ── 同帧读取去重 ─────────────────────────────────────────────────────────────
+#
+# 看板一帧要构建 6 张表，每张表各自读一遍名称/竞价/得分/日线（同一批静态表），
+# 2Hz 推送下 35 次 `_select` 里有 27 次是重复查询（实测一帧 85ms，占总 CPU ~20%）。
+# `read_scope()` 只在**同一帧/同一轮**内去重：不跨轮次，所以没有陈旧窗口，
+# 测试里写库后立刻读仍看到最新值。
+
+_SCOPE = threading.local()
+
+
+@contextmanager
+def read_scope():
+    """进入“帧内读取缓存”作用域（可嵌套）；离开时丢弃缓存。"""
+    stack = getattr(_SCOPE, "stack", None)
+    if stack is None:
+        stack = _SCOPE.stack = []
+    stack.append({})
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _scope_cached(fn):
+    """作用域内按 `(函数, 参数)` 记忆化；不在作用域内则直通。"""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        stack = getattr(_SCOPE, "stack", None)
+        if not stack:
+            return fn(*args, **kwargs)
+        cache = stack[-1]
+        key = (fn.__name__, args, tuple(sorted(kwargs.items())))
+        try:
+            return cache[key]
+        except KeyError:
+            value = fn(*args, **kwargs)
+            cache[key] = value
+            return value
+
+    return wrapper
+
+
 def _number(value: Any) -> float | None:
     try:
         return float(value) if value is not None and value != "" else None
@@ -206,6 +252,7 @@ def _positive(value: Any) -> float | None:
 # ── 盘前来源 ──────────────────────────────────────────────────────────────────
 
 
+@_scope_cached
 def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
     """昨日涨跌停（Tushare limit_list_d 盘前落库）。
 
@@ -238,6 +285,7 @@ def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
     }
 
 
+@_scope_cached
 def load_names(trade_date: str) -> dict[str, str]:
     """股票名称（Tushare stock_basic 盘前落库；降级 market_state.stock_names）。"""
     rows = _select("stock_basic", "ts_code, name", "name IS NOT NULL AND name != ''", ())
@@ -249,6 +297,7 @@ def load_names(trade_date: str) -> dict[str, str]:
     return dict(market_state.stock_names)
 
 
+@_scope_cached
 def load_lu_desc() -> dict[str, str]:
     """异动原因（Tushare ``limit_list_ths`` 涨停池 → ``kpl_list`` 盘前落库）。
 
@@ -261,6 +310,7 @@ def load_lu_desc() -> dict[str, str]:
     return {str(row["ts_code"]): str(row["lu_desc"]) for row in rows}
 
 
+@_scope_cached
 def load_float_mv() -> dict[str, float]:
     """流通市值（元）。产出方：Tushare daily_basic.circ_mv，由 HistCache 盘前构建（单位万元）。"""
     from ..sector import state as sector_state
@@ -277,6 +327,7 @@ def load_float_mv() -> dict[str, float]:
     return result
 
 
+@_scope_cached
 def load_float_shares() -> dict[str, float]:
     """流通股本（股）。来源同 `load_float_mv`：Tushare `daily_basic.float_share`（万股）。"""
     from ..sector import state as sector_state
@@ -310,6 +361,7 @@ def intraday_float_mv(
     return base_mv
 
 
+@_scope_cached
 def load_prev_amount() -> dict[str, float]:
     """昨交易日成交额（元）。来源：HistCache.data[*].prev_amount（万元，按 limit_date 精确取）。"""
     from ..sector import state as sector_state
@@ -329,6 +381,7 @@ def load_prev_amount() -> dict[str, float]:
 # ── 竞价快照（09:25） ─────────────────────────────────────────────────────────
 
 
+@_scope_cached
 def load_auction(trade_date: str) -> dict[str, dict[str, Any]]:
     """09:25 竞价快照。权威源：immutable.db.auction_limit；降级：内存竞价快照。"""
     rows = _select(
@@ -349,6 +402,7 @@ def load_auction(trade_date: str) -> dict[str, dict[str, Any]]:
 # ── 盘中来源（聚合层） ────────────────────────────────────────────────────────
 
 
+@_scope_cached
 def load_seal_status(trade_date: str) -> dict[str, dict[str, Any]]:
     """聚合层封板事件状态。权威源：immutable.db.stock_status；降级：内存 tick 快照。
 
@@ -425,6 +479,7 @@ def mean_pct(samples: Iterable[tuple[Any, Any]]) -> float | None:
     return round(sum(values) / len(values), 2) if values else None
 
 
+@_scope_cached
 def load_day_prices(trade_date: str) -> dict[str, dict[str, float | None]]:
     """当日 开/高/低/昨收（组级四价用）。载体按「同一语义、不同载体」整体切换：
 
@@ -628,6 +683,7 @@ def _format_news(title: str, calendar_day: Any) -> str:
 # ── 策略计算任务产出（得分 / 封板概率） ───────────────────────────────────────
 
 
+@_scope_cached
 def load_strategy_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
     """Read score and seal probability from the current limit_up_v1 strategy.
 

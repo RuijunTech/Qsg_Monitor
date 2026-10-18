@@ -673,3 +673,65 @@ def test_collect_reason_falls_back_to_events(monkeypatch, tmp_path):
     )
 
     assert _row_for().reason == "事件库原因"
+
+
+# ── 帧内读取去重（read_scope） ───────────────────────────────────────────────
+
+
+def test_read_scope_dedupes_only_inside_scope(monkeypatch):
+    """同一帧内同一 `load_*` 只查一次库；离开作用域立刻失效（无陈旧窗口）。"""
+    calls: list[str] = []
+
+    def fake_select(table, columns, where, params):
+        calls.append(table)
+        return []
+
+    monkeypatch.setattr(sources, "_select", fake_select)
+    monkeypatch.setattr(sources, "today", lambda: "20261016")
+
+    # 作用域外：直通，每次都查
+    sources.load_names("20261016")
+    sources.load_names("20261016")
+    assert calls == ["stock_basic", "stock_basic"]
+
+    calls.clear()
+    with sources.read_scope():
+        sources.load_names("20261016")
+        sources.load_names("20261016")  # 命中帧内缓存
+        sources.load_prev_limit("20261016")
+        sources.load_prev_limit("20261016")
+    assert calls == ["stock_basic", "daily_limit"]
+
+    # 作用域结束后必须重新读（下一帧看到最新写入）
+    calls.clear()
+    sources.load_names("20261016")
+    assert calls == ["stock_basic"]
+
+
+def test_read_scope_is_per_thread_and_reentrant(monkeypatch):
+    """缓存不跨线程（看板构建在 to_thread 里跑），且可嵌套。"""
+    import threading
+
+    calls: list[str] = []
+
+    def fake_select(table, columns, where, params):
+        calls.append(table)
+        return []
+
+    monkeypatch.setattr(sources, "_select", fake_select)
+
+    with sources.read_scope():
+        sources.load_names("20261016")
+        done = threading.Event()
+
+        def worker() -> None:
+            sources.load_names("20261016")  # 别的线程没有作用域 → 直通
+            done.set()
+
+        threading.Thread(target=worker).start()
+        done.wait(2)
+        with sources.read_scope():  # 嵌套作用域独立
+            sources.load_names("20261016")
+        sources.load_names("20261016")
+
+    assert calls == ["stock_basic", "stock_basic", "stock_basic"]
