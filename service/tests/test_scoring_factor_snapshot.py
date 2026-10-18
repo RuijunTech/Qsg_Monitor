@@ -123,3 +123,30 @@ def test_retry_marks_unstable(tmp_path, monkeypatch):
         monkeypatch.setattr(snap, "signature", lambda: next(signatures))
         reading = snap.read(retries=1)
         assert reading.stable is False
+
+
+def test_read_is_incremental_and_picks_up_changes(tmp_path, monkeypatch):
+    """增量读：无变化不重解，槽 ver 变化后必须反映新值（缓存不腐坏）。"""
+    seg = _segment(tmp_path, slots=4)
+    _write_slot(seg.path, 0, _key("a", "X"), {"value": 1})
+    _write_slot(seg.path, 1, _key("b", "X"), {"value": 2})
+    with fs.FactorSnapshot(seg.path) as snap:
+        calls = {"n": 0}
+        orig = snap._read_slot
+
+        def counting(index):
+            calls["n"] += 1
+            return orig(index)
+
+        monkeypatch.setattr(snap, "_read_slot", counting)
+        assert len(snap.read()) == 2
+        first = calls["n"]
+        assert first == 2  # 冷启动：全量解码
+
+        snap.read()
+        assert calls["n"] == first  # 无变化：不重复解码
+
+        _write_slot(seg.path, 0, _key("a", "X"), {"value": 9}, ver=4)
+        reading = snap.read()
+        assert reading.values[("a", "X")].payload == {"value": 9}
+        assert calls["n"] == first + 1  # 只重解变化的槽

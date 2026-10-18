@@ -139,6 +139,9 @@ class FactorSnapshot:
         import mmap
 
         self._mm = mmap.mmap(self._fh.fileno(), expected, access=mmap.ACCESS_READ)
+        # 增量读缓存：slot_index → 已解码的 FactorValue（含其 ver）。
+        # 因子宿主按槽原地覆盖、ver 每写一次 +2，因此“ver 未变的槽”无需重新解码。
+        self._cache: dict[int, FactorValue] = {}
 
     # ---- 基础读取 ----
 
@@ -185,28 +188,61 @@ class FactorSnapshot:
         return FactorValue(signal=signal, symbol=symbol, payload=payload, ver=ver, slot=index)
 
     def iter_values(self) -> Iterator[FactorValue]:
+        """全表扫描并逐槽解码（不做缓存；监控/一次性读取用）。"""
         for index in range(self.slot_count):
             value = self._read_slot(index)
             if value is not None:
                 yield value
 
+    def _refresh_cache(self) -> None:
+        """把自上次扫描以来 ver 变化的槽解码进缓存（增量，降 CPU）。
+
+        41k 非空槽的全量 `json.loads` 在本项目实测约 700ms/次，而 Runner 每 2s 就要
+        一轮推理；宿主只是原地覆盖并递增 ver，未变槽的值与上次完全一致，不必重解。
+        空槽（ver=0）从缓存里移除；写入中（奇 ver）的槽留到下轮再试。
+        """
+        mm = self._mm
+        assert mm is not None
+        for index in range(self.slot_count):
+            base = self._slot_offset(index)
+            ver = _ver_at(mm, base)
+            if ver == 0:
+                self._cache.pop(index, None)
+                continue
+            if ver % 2 == 1:
+                continue
+            cached = self._cache.get(index)
+            if cached is not None and cached.ver == ver:
+                continue
+            value = self._read_slot(index)
+            if value is not None:
+                self._cache[index] = value
+
+    def _values(self) -> dict[tuple[str, str], FactorValue]:
+        return {v.key: v for v in self._cache.values()}
+
     # ---- 稳定快照 ----
 
     def read(self, *, retries: int = 1) -> FactorReading:
+        """取一轮稳定快照：签名前后一致才返回 `stable=True`。
+
+        读的是增量缓存（只解码 ver 变化的槽），但 `values` 仍是**全表最新值**，
+        与“每次全量扫表”语义等价（宿主原地覆盖，未变槽的值不变）。
+        """
         for _ in range(retries + 1):
             before = self.signature()
-            values = {v.key: v for v in self.iter_values()}
+            self._refresh_cache()
             after = self.signature()
             if before == after:
                 return FactorReading(
-                    values=values,
+                    values=self._values(),
                     signature=after,
                     stable=True,
                     slot_count=self.slot_count,
                     slot_size=self.slot_size,
                 )
         return FactorReading(
-            values=values,
+            values=self._values(),
             signature=after,
             stable=False,
             slot_count=self.slot_count,
@@ -217,6 +253,7 @@ class FactorSnapshot:
         if self._mm is not None:
             self._mm.close()
             self._mm = None
+        self._cache.clear()
         if not self._fh.closed:
             self._fh.close()
 
