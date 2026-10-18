@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { login, LoginError, API_BASE } from '@/lib/authClient';
+import { login, LoginError, API_BASE, resolveNext } from '@/lib/authClient';
 
 export default function LoginPage() {
   const [username, setUsername] = useState('demo');
@@ -14,9 +14,14 @@ export default function LoginPage() {
     e.preventDefault();
     setError('');
     try {
-      const token = await login(username, password);
-      sessionStorage.setItem('access_token', token);
-      router.push('/board');
+      // 登录成功即由 authClient 写入 token 对（access + refresh）
+      await login(username, password);
+      // 从 401 兜底跳转带过来的回跳地址；不合法则回落看板。
+      const next =
+        typeof window === 'undefined'
+          ? '/board'
+          : resolveNext(new URLSearchParams(window.location.search).get('next'));
+      router.replace(next);
     } catch (cause: unknown) {
       // 区分凭据错误与网络/CORS 失败（后者含跨域被拦截、后端不可达）
       if (cause instanceof LoginError && cause.kind === 'network') {

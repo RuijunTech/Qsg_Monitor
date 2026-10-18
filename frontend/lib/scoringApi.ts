@@ -1,6 +1,13 @@
 /** 版本切换控制面 API 客户端。所有请求走 authFetch（Bearer token）。 */
 
-import { authFetch } from './authClient';
+import {
+  API_BASE,
+  authFetch,
+  ensureFreshToken,
+  getToken,
+  redirectToLogin,
+  refreshAccessToken,
+} from './authClient';
 import type {
   AliasInfo,
   CreateTaskResponse,
@@ -13,6 +20,11 @@ import type {
 } from './scoringTypes';
 
 export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
+
+export interface UploadResponse {
+  upload_session_id: string;
+  files?: Array<{ filename: string; sha256: string; size: number }>;
+}
 
 export class ScoringApiError extends Error {
   constructor(
@@ -102,35 +114,51 @@ export const scoringApi = {
     kind: 'factor' | 'score',
     onProgress?: (ratio: number) => void,
     sessionId?: string,
-  ) =>
-    new Promise<{
-      upload_session_id: string;
-      files?: Array<{ filename: string; sha256: string; size: number }>;
-    }>((resolve, reject) => {
-      if (file.size > MAX_UPLOAD_BYTES) {
-        reject(new ScoringApiError(413, '单文件不得超过 200MB'));
-        return;
-      }
-      const form = new FormData();
-      // 后端按字段名区分构件类型（factor / score），不是 kind + file。
-      form.append(kind, file, file.name);
-      if (sessionId) form.append('upload_session_id', sessionId);
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `${process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8000'}/admin/scoring/uploads`);
-      const token = typeof window !== 'undefined' ? sessionStorage.getItem('access_token') : null;
-      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
-      };
-      xhr.onerror = () => reject(new ScoringApiError(0, '网络错误'));
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            resolve(JSON.parse(xhr.responseText));
-          } catch {
-            reject(new ScoringApiError(xhr.status, '响应解析失败'));
+  ): Promise<UploadResponse> => {
+    if (file.size > MAX_UPLOAD_BYTES) {
+      return Promise.reject(new ScoringApiError(413, '单文件不得超过 200MB'));
+    }
+    const form = new FormData();
+    // 后端按字段名区分构件类型（factor / score），不是 kind + file。
+    form.append(kind, file, file.name);
+    if (sessionId) form.append('upload_session_id', sessionId);
+
+    const attempt = (retried: boolean): Promise<UploadResponse> =>
+      new Promise<UploadResponse>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `${API_BASE}/admin/scoring/uploads`);
+        const token = getToken();
+        if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
+        };
+        xhr.onerror = () => reject(new ScoringApiError(0, '网络错误'));
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try {
+              resolve(JSON.parse(xhr.responseText) as UploadResponse);
+            } catch {
+              reject(new ScoringApiError(xhr.status, '响应解析失败'));
+            }
+            return;
           }
-        } else {
+          if (xhr.status === 401) {
+            // token 中途失效：续期一次再重传（大文件重传代价高，但比丢会话好）。
+            if (retried) {
+              redirectToLogin();
+              reject(new ScoringApiError(401, '登录已过期'));
+              return;
+            }
+            void refreshAccessToken().then((ok) => {
+              if (ok) {
+                resolve(attempt(true));
+              } else {
+                redirectToLogin();
+                reject(new ScoringApiError(401, '登录已过期'));
+              }
+            });
+            return;
+          }
           let detail = `HTTP ${xhr.status}`;
           try {
             const body = JSON.parse(xhr.responseText);
@@ -139,8 +167,17 @@ export const scoringApi = {
             /* ignore */
           }
           reject(new ScoringApiError(xhr.status, detail));
-        }
-      };
-      xhr.send(form);
-    }),
+        };
+        xhr.send(form);
+      });
+
+    // 发送前先续期，避免“传到一半才 401”白白重传 200MB。
+    return ensureFreshToken().then((ok) => {
+      if (!ok) {
+        redirectToLogin();
+        throw new ScoringApiError(401, '登录已过期');
+      }
+      return attempt(false);
+    });
+  },
 };

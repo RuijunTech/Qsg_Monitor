@@ -1,14 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
 
 import RollbackPanel from '../../../components/scoring/RollbackPanel';
 import StatusPanel from '../../../components/scoring/StatusPanel';
 import TaskActions from '../../../components/scoring/TaskActions';
 import TaskLogsPanel from '../../../components/scoring/TaskLogsPanel';
 import UploadPanel from '../../../components/scoring/UploadPanel';
-import { getToken } from '../../../lib/authClient';
+import { ensureFreshToken, redirectToLogin } from '../../../lib/authClient';
 import { scoringApi } from '../../../lib/scoringApi';
 import { useScoringTask } from '../../../lib/useScoringTask';
 
@@ -16,20 +15,30 @@ const TASK_KEY = 'scoring_task_id';
 
 /** 打分版本切换控制台骨架（P5-04 ~ P5-08）。 */
 export default function ScoringAdminPage() {
-  const router = useRouter();
   const [taskId, setTaskId] = useState<string | null>(null);
+  const [ready, setReady] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
+  // 先静默续期（或确认登录态），再开始轮询；续期失败才带 next 跳登录。
   useEffect(() => {
-    if (!getToken()) {
-      router.replace('/login');
-      return;
-    }
-    setTaskId(sessionStorage.getItem(TASK_KEY));
-  }, [router]);
+    let alive = true;
+    void (async () => {
+      const ok = await ensureFreshToken();
+      if (!alive) return;
+      if (!ok) {
+        redirectToLogin();
+        return;
+      }
+      setTaskId(sessionStorage.getItem(TASK_KEY));
+      setReady(true);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
 
-  const { task, state, runtime, validation, error, refresh } = useScoringTask(taskId);
+  const { task, state, runtime, validation, error, refresh } = useScoringTask(taskId, ready);
 
   const selectTask = useCallback((id: string) => {
     sessionStorage.setItem(TASK_KEY, id);

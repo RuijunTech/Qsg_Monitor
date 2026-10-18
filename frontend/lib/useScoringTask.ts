@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { scoringApi } from './scoringApi';
+import { scoringApi, ScoringApiError } from './scoringApi';
 import {
   TERMINAL_STATUSES,
   type RuntimeOverview,
@@ -18,7 +18,7 @@ const SETTLE_MAX_POLLS = 5;
 const TERMINAL_STEP_STATUSES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'SKIPPED']);
 
 /** 轮询任务/状态；终态或隐藏页面时停止，失败指数退避。 */
-export function useScoringTask(taskId?: string | null) {
+export function useScoringTask(taskId?: string | null, enabled = true) {
   const [task, setTask] = useState<TaskDetail | null>(null);
   const [state, setState] = useState<RuntimeState | null>(null);
   const [runtime, setRuntime] = useState<RuntimeOverview | null>(null);
@@ -68,6 +68,11 @@ export function useScoringTask(taskId?: string | null) {
       setError(null);
       delay.current = POLL_MS;
     } catch (err) {
+      if (err instanceof ScoringApiError && err.status === 401) {
+        // authFetch 已触发“带 next 跳登录”；停止轮询，避免把 401 文案刷在页面上。
+        stop.current = true;
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
       delay.current = Math.min(delay.current * 2, MAX_BACKOFF_MS);
     } finally {
@@ -76,13 +81,14 @@ export function useScoringTask(taskId?: string | null) {
   }, [taskId]);
 
   useEffect(() => {
+    if (!enabled) return;
     setLoading(true);
     stop.current = false;
     settlePolls.current = 0;
     void refresh();
     let cancelled = false;
     const schedule = () => {
-      if (cancelled) return;
+      if (cancelled || stop.current) return;
       timer.current = setTimeout(async () => {
         await refresh();
         if (cancelled || stop.current) return;
@@ -100,7 +106,7 @@ export function useScoringTask(taskId?: string | null) {
       document.removeEventListener('visibilitychange', onVisibility);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [taskId, refresh]);
+  }, [enabled, taskId, refresh]);
 
   return { task, state, runtime, validation, error, loading, refresh };
 }

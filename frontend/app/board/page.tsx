@@ -1,8 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { useRouter } from 'next/navigation';
-import { getToken } from '@/lib/authClient';
+import { ensureFreshToken, redirectToLogin } from '@/lib/authClient';
 import { useBoardPanels } from '@/lib/useBoardPanels';
 import type { BoardRow } from '@/lib/boardTypes';
 import BoardTable, { type ContentField } from '@/components/board/BoardTable';
@@ -20,7 +19,6 @@ const groupKey = (id: string, name: string) => {
 };
 
 export default function BoardPage() {
-  const router = useRouter();
   const [ready, setReady] = useState(false);
   const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true });
   const [hideEmpty, setHideEmpty] = useState(true);
@@ -28,10 +26,19 @@ export default function BoardPage() {
   // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
   const { data, loading, error } = useBoardPanels(ready);
 
+  // 看板数据本身不鉴权（SSE 开放）；这里只静默续期登录态，续期失败才带 next 跳登录。
   useEffect(() => {
-    if (!getToken()) router.replace('/login');
-    else setReady(true);
-  }, [router]);
+    let alive = true;
+    void (async () => {
+      const ok = await ensureFreshToken();
+      if (!alive) return;
+      if (ok) setReady(true);
+      else redirectToLogin();
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
   useEffect(() => { setSelected(null); }, [data?.date]);
 
   const groups = useMemo(() => data?.groups || [], [data]);
