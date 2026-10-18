@@ -165,6 +165,11 @@ class QuoteControl:
         self._replay_ctl: Optional[ReplayControl] = None
 
     @property
+    def trade_date(self) -> str:
+        """当前交易日（热路径专用：不分配 `QuoteModeState`）。"""
+        return self._state.date
+
+    @property
     def state(self) -> QuoteModeState:
         s = self._state
         rc = self._replay_ctl

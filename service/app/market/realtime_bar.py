@@ -9,7 +9,13 @@
 from dataclasses import dataclass, field
 from typing import Dict, Optional
 from datetime import datetime
+import gc
 import threading
+import time
+
+# 清理后 gc 的最小间隔（秒）：tick 窗口没有环引用，gc 只是兜底，
+# 全量 gc 很贵（几十 ms），不能每次分钟切换都跑。
+GC_MIN_INTERVAL_S = 30.0
 
 from ..quote.models import QuoteTick
 
@@ -87,6 +93,8 @@ class RealtimeBarCache:
         self.windows: Dict[str, MinuteWindow] = {}
         self.current_minute: Optional[str] = None
         self.lock = threading.RLock()  # 线程安全
+        self._cleared_minute: Optional[str] = None  # 已清理到的分钟（只前进）
+        self._last_gc: float = 0.0
         
     def update(self, tick: QuoteTick):
         """更新 tick（自动清理旧分钟）"""
@@ -96,11 +104,14 @@ class RealtimeBarCache:
         minute = tick.time[:5] + ":00"  # "HH:MM:00"
         
         with self.lock:
-            # 检测分钟切换，清理旧窗口
-            if self.current_minute and minute > self.current_minute:
-                self._clear_old_windows(minute)
-            
-            self.current_minute = minute
+            # 检测分钟切换，清理旧窗口。
+            # 回放的 tick 可能乱序（同一分钟内多条流交错），分钟**只允许前进**：
+            # 若按“最后一条 tick 的分钟”回退，会反复触发全表清理（曾占总 CPU 8%）。
+            if self.current_minute is None or minute > self.current_minute:
+                self.current_minute = minute
+                if self._cleared_minute is None or minute > self._cleared_minute:
+                    self._cleared_minute = minute
+                    self._clear_old_windows(minute)
             
             # 获取或创建窗口
             key = f"{tick.code}_{minute}"
@@ -111,6 +122,8 @@ class RealtimeBarCache:
     
     def _clear_old_windows(self, current_minute: str):
         """清理已完成的分钟窗口（释放内存）"""
+        if not self.windows:
+            return
         to_remove = [
             k for k, w in self.windows.items()
             if w.minute < current_minute
@@ -119,10 +132,13 @@ class RealtimeBarCache:
         for k in to_remove:
             del self.windows[k]
         
-        # 清理后强制垃圾回收（可选）
-        if len(to_remove) > 100:
-            import gc
-            gc.collect()
+        # 清理后强制垃圾回收（可选）：窗口对象无环引用、删字典即释放，
+        # gc 只做兜底，故按时间节流（全量 gc 会暂停所有线程）。
+        if to_remove and len(to_remove) > 100:
+            now = time.monotonic()
+            if now - self._last_gc >= GC_MIN_INTERVAL_S:
+                self._last_gc = now
+                gc.collect()
     
     def get_current_bar(self, code: str) -> Optional[dict]:
         """获取指定股票的当前未完成 bar"""

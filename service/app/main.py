@@ -33,6 +33,9 @@ from .sector.router import router as sector_router
 from .sector import state as sector_state
 from .market.router import router as market_router
 from .market import state as market_state
+from .market.async_bar_cache import async_bar_aggregator
+from .market.auction import record_auction_snapshot, update_auction_limit
+from .board import tipping_mode
 from .persistence.schema import init_immutable_db
 from .scoring.router_admin import router as scoring_admin_router
 from .subscriptions.routes import router as subs_router
@@ -56,10 +59,15 @@ def _today_str() -> str:
 
 
 def _current_trade_date() -> str:
-    """当前交易日：回放取回放日期，实盘取今日。"""
+    """当前交易日：回放取回放日期，实盘取今日。
+
+    热路径（每秒数千次）：走 ``QuoteControl.trade_date``，不分配 ``QuoteModeState``。
+    """
     control = state.quote_control
-    if control is not None and control.state.date:
-        return control.state.date
+    if control is not None:
+        date = getattr(control, "trade_date", "") or control.state.date
+        if date:
+            return date
     return _today_str()
 
 
@@ -116,24 +124,20 @@ def _consume_tick(tick) -> None:
 
     供 QuoteControl 注入；与旧 quote_and_sector_run 的处理顺序一致。
     单步失败不中断整体消费。
-    """
-    from .market import state as _mkt
-    from .market.auction import record_auction_snapshot, update_auction_limit
-    from .market.async_bar_cache import async_bar_aggregator
-    from .sector import state as _sector
 
+    热路径：10 倍速回放约 6k tick/s，所有依赖在模块级解析（原来每次调用都做
+    5 次 ``from ... import``，占总 CPU 的百分之几）。
+    """
     try:
         for alert in state.quote_engine.evaluate(tick):
             state.bus.publish(alert)
     except Exception:  # noqa: BLE001
         pass
     try:
-        _mkt.tick_cache.update(tick)
+        market_state.tick_cache.update(tick)
     except Exception:  # noqa: BLE001
         pass
     try:
-        from .board import tipping_mode
-
         tipping_mode.update_tick(_current_trade_date(), tick)  # 翘板模式04（逐 tick）
     except Exception:  # noqa: BLE001
         pass
@@ -145,9 +149,9 @@ def _consume_tick(tick) -> None:
         record_auction_snapshot(tick, _current_trade_date())
     except Exception:  # noqa: BLE001
         pass
-    if _sector.sector_engine is not None:
+    if sector_state.sector_engine is not None:
         try:
-            _sector.sector_engine.process(tick)
+            sector_state.sector_engine.process(tick)
         except Exception:  # noqa: BLE001
             pass
     try:
