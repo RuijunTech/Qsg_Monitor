@@ -10,6 +10,25 @@
 - `docs/adr/0003-limit-up-strategy-in-fastapi-process.md`
 - `docs/design/score/in-memory-score-no-compat-plan.md`
 
+## 0. 已确认的实现决策（2026-10-18）
+
+以下决策在多轮评审中确认，与正文同等效力；正文相关小节已按这些决策改写。
+
+| 编号 | 决策 | 说明位置 |
+| --- | --- | --- |
+| D1 | 缺失因子填 `0` 后仍按 `skip_invalid=True` 调用 `predict()` | §5.1 |
+| D2 | 候选验证不做统计比较，只保留输出数量存在性检查 | §7.3 |
+| D3 | “槽位签名”= 全表槽位 `ver` 向量（读前读后比对），不改写端表头 | §5.2 |
+| D4 | `runtime_state` 增加 `active_factor_segment` / `candidate_factor_segment` | §3.4、§10.8 |
+| D5 | 分数段切换由帧内 `release_id` + 内存 `actual_release_id` 判定 | §5.4 |
+| D6 | supervisor 用 Python 实现，与 FastAPI 同仓库、独立进程 | §2.1 |
+| D7 | 不可信产物的执行校验一律由 supervisor 起一次性子进程完成，FastAPI 不导入、不 dlopen | §1、§4.2、§7.1 |
+| D8 | 非交易时段允许走完整验证流程（replay 驱动，判据改为“推进性”） | §7.5 |
+| D9 | 回滚复用完整验证流程，另提供“快速回滚”通道 | §9.2 |
+| D10 | 共享内存只有 supervisor 有创建/删除权限，段名带角色和任务 | §2.4 |
+| D11 | 初始 `factor_file_aliases` 由部署初始化命令注册 | §12.1 |
+| D12 | 只替换因子时 `start_candidate_score` 必须执行，仅 `validate_score` 跳过 | §6.3 |
+
 ## 1. 目标和边界
 
 系统需要支持在程序运行期间替换因子和 Python 打分算法，同时保持主业务链路持续运行：
@@ -41,7 +60,9 @@ supervisor
     └── 启动、停止、监控因子进程、Python Runner 和共享内存
 ```
 
-Python Runner 不加载因子 `.so`。FastAPI 不执行实时模型推理，也不直接导入候选算法。
+Python Runner 不加载因子 `.so`。FastAPI 不执行实时模型推理，也不导入候选算法、
+不 `dlopen` 候选 `.so`：所有需要执行不可信产物的校验（`.pyz` 入口、`predict()`、
+`.so` ABI）都在 supervisor 起的一次性校验子进程里完成（§7.1），FastAPI 只读取校验结果。
 
 ## 2. 最终架构
 
@@ -68,7 +89,9 @@ supervisor 由 FastAPI 拉起，但仍然是独立进程。生命周期规则如
 - FastAPI 崩溃、被强制终止或其他异常退出时，也停止 supervisor 和受管 Runner；
 - FastAPI 启动时无法恢复正式 release，FastAPI 启动失败；
 - FastAPI 启动成功后，未确认候选任务不能自动晋级；
-- supervisor 的控制接口只监听 `127.0.0.1`，并使用内部令牌。
+- supervisor 的控制接口只监听 `127.0.0.1`，并使用内部令牌；
+- supervisor 用 Python 实现，与 FastAPI 同仓库但独立进程；它只管理子进程，不在自身进程内加载因子 `.so` 或候选算法；
+- Runner 与因子进程不写 SQLite：心跳、段位点、切段请求等运行态通过本地控制通道上报 supervisor，由 supervisor 落 `runtime_instances` / `score_segments`。
 
 ### 2.2 候选链路
 
@@ -97,6 +120,26 @@ supervisor 由 FastAPI 拉起，但仍然是独立进程。生命周期规则如
 同一时刻只允许一个升级、回滚或任务重试流程运行。
 
 已有活动任务时，新请求直接返回任务冲突错误，建议使用 HTTP `409`。不允许通过新任务覆盖旧任务，也不允许多个候选同时等待确认。
+
+### 2.4 共享内存所有权和命名
+
+共享内存只有 supervisor 有创建和删除权限；Runner 与因子进程只 mmap 读写，FastAPI
+只读消费，任何一方都不直接删除 `/dev/shm` 下的段。
+
+段命名固定带角色和任务：
+
+```text
+因子段：qsg_factors_<role>_<task_id>          role ∈ {formal, candidate}
+分数段：qsg_score_<role>_<task_id>_<seq>      role ∈ {formal, candidate}
+```
+
+- `role=formal` 的段在 FastAPI 正常或异常退出时随 supervisor 一起清理；`task_id` 取
+  当前 `actual_release_id` 对应的升级任务，回滚和初始化任务同样适用；
+- `role=candidate` 的段在任务进入终态（成功切换、失败、取消、超时）后由 supervisor 删除；
+- 启动任何因子进程前，supervisor 先删同名 flink 文件和 `/dev/shm` 段（对应现有
+  `signal_ingest._reset_segment()` 的逻辑），再交给写端 `FactorTable::create()` 自建。
+  写端“创建时清旧段”的行为保留，但不得依赖它——ver 归零会让读者缓存的 `ver` 失效；
+- 段名带 `task_id`，候选链路与正式链路天然隔离，不会互相覆盖。
 
 ## 3. 版本模型
 
@@ -157,6 +200,8 @@ Python score release 是一个自包含 `.pyz` 及其运行元数据，包含：
   "candidate_release_id": "uuid",
   "previous_release_id": "uuid",
   "active_task_id": "uuid",
+  "active_factor_segment": "qsg_factors_formal-uuid",
+  "candidate_factor_segment": "qsg_factors_candidate-task-uuid",
   "active_score_segment": "segment-id",
   "candidate_score_segment": "segment-id",
   "activation_seq": 18,
@@ -172,6 +217,8 @@ Python score release 是一个自包含 `.pyz` 及其运行元数据，包含：
 - `candidate_release_id`：正在验证的 release；
 - `previous_release_id`：最近一次正式切换前的 release；
 - `active_task_id`：当前活动任务；
+- `active_factor_segment`：正式因子段，供启动恢复和 §12.3 现场核对；
+- `candidate_factor_segment`：候选因子段，任务终态时清空；
 - `active_score_segment`：正式分数段；
 - `candidate_score_segment`：候选分数段；
 - `activation_seq`：正式输出切换边界；
@@ -207,7 +254,7 @@ runtime/
 
 ### 4.1 `.so` 上传
 
-用户一次上传一个 `.so` 文件。文件名允许任意格式，但后端通过服务端维护的文件名映射表识别对应的规范 `factor_name`：
+用户可只上传本次要替换的 `.so`（一个或多个），不要求一次凑齐 8 个。文件名允许任意格式，但后端通过服务端维护的文件名映射表识别对应的规范 `factor_name`：
 
 ```text
 上传文件名 → canonical factor_name
@@ -228,18 +275,25 @@ enabled
 用户点击“确定升级”后，后端以当前正式因子 release 为基础：
 
 1. 复制当前因子 manifest；
-2. 根据文件名映射定位被替换因子；
-3. 替换该因子文件；
-4. 校验 `.so`；
-5. 生成新的不可变 factor release；
-6. 记录完整哈希和任务来源。
+2. 叠加本次上传文件，**同名因子以本次上传为准**，未上传的沿用基线；
+3. 只校验本次上传的 `.so`（基线文件在进入正式版本时已校验）；
+4. 生成包含完整 8 个因子的新的不可变 factor release；
+5. 记录完整哈希和任务来源。
+
+首次部署没有基线 release 时，仍需一次提供完整 8 个 `.so`。
 
 ### 4.2 `.pyz` 上传和加载
 
-Python 算法只接受自包含 `.pyz`。上传阶段必须完成：
+Python 算法只接受自包含 `.pyz`。检查分两段，避免把重型执行放进上传请求：
 
-- 文件完整性校验；
-- SHA-256 校验；
+上传阶段（只做文件级检查，不执行 `.pyz` 内代码）：
+
+- 文件大小上限；
+- zip 结构合法、可解压；
+- SHA-256 计算并展示给用户。
+
+`validate_score` 步骤（由 supervisor 起一次性校验子进程，见 §7.1）：
+
 - `limit_up` 入口校验；
 - `load_model("model")` 校验；
 - `model.predict()` 校验；
@@ -285,7 +339,9 @@ missing_factor_policy
 
 Runner 按因子名称匹配，再按照契约顺序组装 DataFrame。
 
-缺失因子统一填 `0`，同时记录：
+缺失因子统一填 `0`（输入 DataFrame 中不使用 NaN），填完后仍按 `skip_invalid=True`
+调用 `model.predict()`：填 `0` 保证行不被跳过，`skip_invalid` 只作为交叉特征或模型侧
+仍产生 NaN 时的兜底。同时记录：
 
 ```text
 missing_stock_count
@@ -293,17 +349,24 @@ missing_factor_count
 missing_ratio
 ```
 
-缺失股票比例超过默认阈值时，候选验证失败。
+缺失股票比例超过默认阈值时，候选验证失败。`invalid_output_ratio` 因此只反映
+“填 0 后仍不可预测”的行，是次要指标。
 
 ### 5.2 因子共享内存读取
 
-当前因子共享内存是覆盖式槽位表，没有全局快照号。读取流程固定为：
+当前因子共享内存是覆盖式槽位表，表头没有全局快照号，只有每槽一个 `ver`（写前 +1
+变奇、写后 +1 变偶）。因此“槽位签名”定义为**全表槽位 `ver` 向量**，不修改写端表头
+（方案 A）：
 
-1. 读取槽位签名；
-2. 读取当前所有因子；
-3. 再次读取槽位签名；
-4. 签名变化时重试一次；
-5. 仍不一致时记录无效快照。
+1. 扫描全表，记录 `ver` 向量 `V1`；
+2. 读取当前所有因子（逐槽 seqlock：只认偶且非 0，读完复查该槽 `ver`）；
+3. 再次扫描全表，记录 `ver` 向量 `V2`；
+4. `V1 != V2` 时丢弃本快照并重试一次；
+5. 重试后仍不一致时记录无效快照，本轮不出分。
+
+语义边界：该协议保证“读窗口内没有槽位被写”，从而不会出现跨槽混合的新旧数据；
+两次扫描之间完成的多轮写入会被 `V2 != V1` 捕获。若未来要求“单次 flush 批次原子可见”，
+再在表头增加全局 `generation`（写端改动，属跨仓库变更），当前不采用。
 
 候选 Python Runner 必须读取绑定共享内存中的最新数据，不能读取 FastAPI 内部旧的 `factor_store` 缓存。
 
@@ -329,6 +392,11 @@ supervisor 生成不可变 `runner-config.json`，Runner 只通过 `--config` �
 ```
 
 共享内存地址、任务、release、算法路径和输出段必须明确传给 Runner。
+
+`runner-config.json` 不可变，因此运行期唯一的可变动作——分数段达到 80% 时切段——
+不走配置文件：Runner 检测到段容量达到 80% 后，通过本地控制通道向 supervisor 申请新段；
+supervisor 创建段并写 `score_segments`，Runner 收到新段名后从 `start_seq` 继续写。
+同一通道承载 Runner 的心跳和角色状态上报（§2.1），Runner 不直接写 SQLite。
 
 ### 5.4 分数输出契约
 
@@ -357,7 +425,21 @@ produced_at
 
 候选结果只写入候选分数段和 FastAPI 内存验证区，不写正式 `strategy_score`。
 
-Runner 每 5 秒全量重发内存中的最新结果。分数共享内存达到 80% 容量时创建新段并切换。
+Runner 每 5 秒全量重发内存中的最新结果。
+
+> **实现现状（2026-10-18，槽位布局）**：分数段改为按槽位写（段头 `layout=1`）：
+> `slot = hash(ts_code) % capacity`，同一个 `(trade_date, ts_code)` 固定占一个槽位，
+> 更新即覆盖该槽位。段大小恒定、永不回绕，因此**运行期不再按 80% 换段**
+> （`ScoreWriter.rotation_needed()` 恒 False），只有切换 release（promote/activate）时才建新段。
+> 消费者扫全表取每个 key 的最新值（`ScoreSegmentReader.snapshot()`），`poll()` 只返回本轮
+> 变过的 key，不再有 `overrun`；消费位点按“`seq <= 位点` 的 key”恢复。
+> 历史追加布局（`layout=0`）仅保留读取兼容；`Chain.prepare()` 遇到旧布局段会自动升级到下一段，
+> FastAPI 启动重建正式链时会把 `runtime_state.active_score_segment` 同步到升级后的段名。
+
+分数段切换的感知方式：每帧带 `release_id`，消费者在内存中持有当前
+`actual_release_id`（确认切换时由 FastAPI 自己更新，重启时从 SQLite 读回）。
+帧的 `release_id` 不等于当前 `actual_release_id` 时直接丢弃，等待新段帧到达；
+消费者不轮询 SQLite，也不解析段头元数据。
 
 消费者重启后从当前段尾部继续读取。发现序列缺口时：
 
@@ -477,7 +559,10 @@ activate_release         PENDING
 cleanup_old_runtime      PENDING
 ```
 
-只替换因子时，`validate_score` 和 `start_candidate_score` 根据是否需要候选算法重启生成；未变化组件的步骤标记为 `SKIPPED`。
+只替换因子时，`validate_score` 标记为 `SKIPPED`（`.pyz` 未变，复用 release 中已有的
+哈希和校验结果），但 `start_candidate_score` **必须执行**：候选 Runner 要用同一个
+score release 绑定候选因子段，否则候选链路上没有打分输出。其余未变化组件的步骤
+同样标记为 `SKIPPED`。
 
 同时替换时，先分别校验因子和 Python，再生成完整候选 release，最后启动候选因子链路和候选 Python Runner。
 
@@ -547,6 +632,10 @@ Python `.pyz` 验证：
 - 输入因子契约匹配；
 - 输出字段、类型和值域正确。
 
+以上校验全部由 supervisor 起一次性校验子进程执行（复用 Runner 的 `--validate-only` 模式，
+`.so` 走独立的校验 bin），FastAPI 只读取校验结果，不在自身进程内导入 `.pyz` 或 `dlopen`
+`.so`（§1）。
+
 静态验证失败时：
 
 ```text
@@ -572,8 +661,7 @@ candidate_release_id = NULL
 - CPU；
 - 内存；
 - 输出数量；
-- score 整体统计；
-- `seal_prob` 整体统计。
+- score 与 `seal_prob` 的运行业务统计（仅落库/展示，不参与判定，见 §7.3）。
 
 ### 7.3 首版默认阈值
 
@@ -590,27 +678,14 @@ CPU <= 80%
 memory <= 80%
 ```
 
-整体统计不做逐股票、逐日期逐条比较，比较以下摘要：
+候选验证不做统计比较：不比较候选与正式的均值、标准差、分位数或 `seal_prob` 汇总，
+`validation_results` 也不保存这类指标。只保留一条**存在性检查**：
 
 ```text
-输出数量
-score 均值
-score 标准差
-score 分位数
-seal_prob 汇总
+连续 3 轮输出数量 > 0
 ```
 
-默认通过标准：
-
-```text
-输出数量相对偏差 <= 10%
-均值相对偏差 <= 20%
-标准差相对偏差 <= 20%
-分位数相对偏差 <= 20%
-seal_prob 汇总相对偏差 <= 20%
-```
-
-近零值使用固定绝对误差。
+每轮全量重发都必须有非空结果；连续 3 轮为空判失败，防止“模型能加载但空转”被误判为通过。
 
 ### 7.4 观察和结束
 
@@ -625,6 +700,22 @@ READY_TO_SWITCH
 ```
 
 候选验证最长 30 分钟。候选进入 `READY_TO_SWITCH` 后，用户 30 分钟内没有确认，任务自动失败并清理候选资源。
+
+### 7.5 非交易时段验证
+
+非交易时段（`trade_calendar` 判定非交易日，或交易日 15:05 之后）也允许走完整验证流程，
+但判据切换为“推进性”而不是“墙钟新鲜度”：
+
+- 候选因子进程以 replay 节奏驱动当日（或最近交易日）MDBX，日期和 `--speed` 由 supervisor
+  在启动命令中指定（默认 0，全速），不写入 `runner-config.json`；
+- 心跳、CPU、内存、p95 推理延迟、缺失比例、无效输出比例、输出数量存在性检查保持不变；
+- `input freshness` / `output freshness` 两条阈值**不适用**：改为要求观察窗口内因子表
+  `ver` 向量推进次数和分数帧 `seq` 递增次数都达到配置下限（默认 3 分钟内各 10 次）；
+- 非交易时段的确认切换只完成版本登记和段指针切换（`activation_seq` 照常递增）；
+  候选进程在确认后**停止并清理**，不提升为正式进程——它们的因子进程由 replay 驱动，
+  不能承接次日 live 数据。下一交易时段 09:15 由 supervisor 按新 release 起正式链路；
+- 若当日及最近交易日都没有可用 MDBX，任务在 `validate_factor` 阶段直接失败，不允许
+  “无数据也确认切换”。
 
 ## 8. 确认切换
 
@@ -653,11 +744,13 @@ desired_release_id = candidate_release_id
 candidate_release_id = NULL
 active_score_segment = candidate_score_segment
 candidate_score_segment = NULL
+active_factor_segment = candidate_factor_segment
+candidate_factor_segment = NULL
 activation_seq = activation_seq + 1
 generation = generation + 1
 ```
 
-候选因子进程和候选 Python Runner 直接提升为正式进程，不重新启动。
+候选因子进程和候选 Python Runner 直接提升为正式进程，不重新启动（非交易时段例外，见 §7.5）。
 
 正式消费者按新的 `activation_seq` 接受候选分数段。旧正式进程停止，旧共享内存和旧输出段删除，旧 release 文件永久保留。
 
@@ -707,6 +800,14 @@ generation = generation + 1
 回滚目标启动失败或验证失败时，保持当前正式版本，回滚任务进入 `FAILED`，不强制切换。
 
 回滚窗口默认 30 分钟，可配置。历史 release 文件永久保留。
+
+**快速回滚通道**：默认路径与升级完全一致（完整验证 + 用户确认 + 30 分钟窗口）。
+故障止血场景允许在创建回滚任务时传 `skip_observation=true`：
+
+- 只做 5 分钟健康检查（进程存活、心跳、输出数量存在性、资源阈值）；
+- 跳过 `finish_observation` 与观察窗口，其余步骤照常执行；
+- 检查通过后仍需用户确认，`activation_seq` 原子切换逻辑不变；
+- 快速通道不改变候选隔离、失败保持当前正式版本的语义。
 
 ## 10. SQLite 数据模型
 
@@ -821,6 +922,8 @@ actual_release_id
 candidate_release_id
 previous_release_id
 active_task_id
+active_factor_segment
+candidate_factor_segment
 active_score_segment
 candidate_score_segment
 activation_seq
@@ -947,12 +1050,13 @@ result
 部署初始化命令必须显式注册初始 release：
 
 1. 校验初始因子文件和 `.pyz`；
-2. 生成初始 manifest；
-3. 写入 `releases`；
-4. 写入 `runtime_state.actual_release_id`；
-5. 写入 `runtime_state.desired_release_id`；
-6. 初始化 `generation` 和 `activation_seq`；
-7. 启动正式链路。
+2. 由 supervisor 一次性子进程执行 `.pyz` 入口检查（§7.1）；
+3. 生成初始 manifest；
+4. 写入 `releases`；
+5. 注册初始 `factor_file_aliases`（与 manifest 的 8 个因子一一对应）；
+6. 写入 `runtime_state.actual_release_id` / `desired_release_id` / `active_factor_segment`；
+7. 初始化 `generation` 和 `activation_seq`；
+8. 启动正式链路。
 
 不允许启动时扫描目录猜测正式版本。
 
@@ -964,7 +1068,7 @@ result
 2. 读取 `runtime_state`；
 3. 校验 actual release 文件和哈希；
 4. 启动 supervisor；
-5. 按 actual release 启动正式因子进程和正式 Python Runner；
+5. 按 actual release 和 `runtime_state.active_factor_segment` 启动正式因子进程和正式 Python Runner；
 6. 核对进程、共享内存和数据库版本；
 7. 将未确认候选任务标记为 `INTERRUPTED`；
 8. 对外提供管理 API。
@@ -976,9 +1080,11 @@ result
 如果 SQLite 中的 `actual_release_id` 与现场进程或共享内存中的 release 不一致：
 
 1. 停止受管进程；
-2. 清理不匹配共享内存；
-3. 按 SQLite 的 actual release 重建正式链路；
-4. 写入恢复日志。
+2. 比对 `runtime_instances.factor_shared_memory` 与 `runtime_state.active_factor_segment`，
+   以 SQLite 的段名为准；
+3. 清理不匹配共享内存；
+4. 按 SQLite 的 actual release 重建正式链路；
+5. 写入恢复日志。
 
 SQLite 是控制状态唯一权威来源，现场进程不能反向覆盖正式版本。
 
@@ -1100,7 +1206,7 @@ SQLite 是控制状态唯一权威来源，现场进程不能反向覆盖正式�
 - 分数全量重发；
 - 分数段达到 80%；
 - CPU、内存和延迟超阈值；
-- 整体统计超阈值；
+- 输出连续 3 轮为空；
 - 候选验证失败；
 - 手动结束观察；
 - 观察超时；
@@ -1113,7 +1219,13 @@ SQLite 是控制状态唯一权威来源，现场进程不能反向覆盖正式�
 - FastAPI 重启恢复；
 - 回滚成功；
 - 回滚目标验证失败；
-- 完整升级、确认、运行和回滚链路。
+- 完整升级、确认、运行和回滚链路；
+- 只替换因子时，候选 Runner 仍启动并绑定候选因子段；
+- 读因子表期间发生写入 → `ver` 向量不一致 → 重试/无效快照；
+- 因子段、分数段按角色 + 任务命名，任务终态清理，正式段随 FastAPI 退出清理；
+- 非当前 `actual_release_id` 的分数帧被丢弃；
+- 非交易时段 replay 推进判据（含无可用 MDBX 时失败）；
+- 快速回滚通道（5 分钟健康检查 + 用户确认切换）。
 
 验收标准：
 
