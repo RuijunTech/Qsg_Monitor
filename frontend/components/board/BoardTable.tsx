@@ -67,12 +67,12 @@ const COLS: ColDef[] = [
   { key: 'price', label: '最新价', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.price) },
   { key: 'pct_chg', label: '涨幅', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono font-semibold', render: (r) => <span style={{ color: pctColor(r.pct_chg) }}>{fmt(r.pct_chg, '%')}</span> },
   { key: 'auction_pct', label: '竞价涨幅', width: 80, minWidth: 64, sortable: true, cellClass: 'truncate font-mono', render: (r) => <span style={{ color: pctColor(r.auction_pct) }}>{fmt(r.auction_pct, '%')}</span> },
-  { key: 'auction_amount', label: '竞价金额', width: 100, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.auction_amount) },
-  { key: 'amount', label: '金额', width: 90, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.amount) },
-  { key: 'float_mv', label: '流值', width: 90, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
+  { key: 'auction_amount', label: '竞价金额', width: 88, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.auction_amount) },
+  { key: 'amount', label: '金额', width: 84, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.amount) },
+  { key: 'float_mv', label: '流值', width: 84, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
   { key: 'score', label: '得分', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.score) },
   { key: 'seal_prob', label: '封板概率', width: 80, minWidth: 64, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmtProb(r.seal_prob) },
-  { key: 'topics', label: '概念', width: 160, minWidth: 80, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
+  { key: 'topics', label: '概念', width: 110, minWidth: 80, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
   { key: 'content', label: '异动原因', width: 400, minWidth: 120, cellClass: 'truncate text-slate-600', render: (r, cf) => { const c = cf === 'news' ? r.news : r.reason; return <span title={c || ''}>{c || '-'}</span>; } },
 ];
 
@@ -83,7 +83,7 @@ const KNOWN = new Set(DEFAULT_ORDER);
 
 // ── 列顺序/列宽的共享存档（6~7 张表共用一份；localStorage 持久化）──────────────
 type Prefs = { order: string[]; widths: Record<string, number> };
-const STORAGE_KEY = 'qsg:board:columns:v1';
+const STORAGE_KEY = 'qsg:board:columns:v2';
 const DEFAULT_PREFS: Prefs = { order: DEFAULT_ORDER, widths: DEFAULT_WIDTHS };
 
 function sanitizePrefs(raw: unknown): Prefs {
@@ -282,8 +282,9 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
       }}
       onDragCancel={() => setActiveKey(null)}
     >
-      {/* 纵向封顶 8 行：行高 ≈ 34.7px（td py-2 + 12px 文本行高），表头 34px。
-          容器高 317px(19.8125rem) ≈ 8 行 + 表头 + 边框/横向滚动条余量；行高/字号变化时同步调整。
+      {/* 每张表封顶 8 行（固定）。行高 ≈ 35px（td py-2 + 12px×1.5 行高），表头 35px。
+          上限 = 35N+37，N=8 → 317px(19.8125rem)。内容不足时按内容自适应（空表只占表头 + 一行「暂无数据」），
+          超出上限才在该表内滚动（表头吸顶）。行高/字号变化时同步调整。
           列宽合计 < 容器时按 w-full 比例铺满；超出则横向滚动（minWidth=列宽合计）。 */}
       <div className="max-h-[19.8125rem] overflow-auto rounded-b-lg border border-slate-200 bg-white">
         <table className="w-full table-fixed border-collapse text-[12px]" style={{ minWidth: totalWidth }}>

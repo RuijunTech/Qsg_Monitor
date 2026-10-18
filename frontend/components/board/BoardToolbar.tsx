@@ -5,6 +5,9 @@ interface Props {
   dataDate?: string | null;
   enabledGroups: Record<string, boolean>;
   onToggleGroup: (id: string) => void;
+  /** 隐藏 0 候选表（竖屏 2560 高下把省下的高度让给满表）。 */
+  hideEmpty?: boolean;
+  onToggleHideEmpty?: () => void;
   loading?: boolean;
 }
 
@@ -18,10 +21,11 @@ const GROUPS: [string, string, string][] = [
 const fmtDate = (value?: string | null) =>
   value && /^\d{8}$/.test(value) ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : '-';
 
-export default function BoardToolbar({ dataDate, enabledGroups, onToggleGroup, loading }: Props) {
+export default function BoardToolbar({ dataDate, enabledGroups, onToggleGroup, hideEmpty = true, onToggleHideEmpty, loading }: Props) {
   return <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 pt-1 pb-3 text-[12px]">
     <span className="font-semibold whitespace-nowrap text-slate-700">显示分组：</span>
     {GROUPS.map(([id, name, subtitle]) => <label key={id} className="flex items-center gap-1 whitespace-nowrap"><input type="checkbox" checked={enabledGroups[id] !== false} onChange={() => onToggleGroup(id)} />{name}（{subtitle}）</label>)}
+    <label className="ml-2 flex items-center gap-1 whitespace-nowrap border-l border-slate-200 pl-3"><input type="checkbox" checked={hideEmpty !== false} onChange={() => onToggleHideEmpty?.()} />隐藏空表</label>
     <div className="ml-auto flex items-center gap-2">
       <span className="text-slate-500">行情日期：<b className="font-mono font-normal text-slate-700">{fmtDate(dataDate)}</b></span>
       <span className="mx-1 text-slate-400">{loading ? '加载中…' : ''}</span>
