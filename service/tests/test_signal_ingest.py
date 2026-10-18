@@ -200,7 +200,7 @@ async def test_start_clears_factor_store_even_when_factor_host_missing(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_start_enables_engine_and_preloads(monkeypatch):
+async def test_start_enables_engine_and_preloads(monkeypatch, tmp_path):
     manager = SignalIngestManager()
     monkeypatch.setattr(
         sig_mod.SignalIngestManager, "_binary_ready", staticmethod(lambda: False)
@@ -254,7 +254,24 @@ async def test_start_enables_engine_and_preloads(monkeypatch):
     manager._reader = _FakeReader()
     manager._factor_reader = _FakeReader()
 
+    # 当日 MDBX 门闩：把根目录指到已就绪的临时库 + 快速轮询，
+    # 断言「门闩打开后 spawn 因子宿主」（决定 2/3）。链路三不等门闩。
+    day = tmp_path / "20260909"
+    day.mkdir(parents=True, exist_ok=True)
+    (day / "mdbx.dat").touch()
+    import app.quote.gate as gate_mod
+    from app.quote.gate import MdbxDataGate
+
+    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
+    monkeypatch.setattr(gate_mod, "GATE_POLL_MS", 20)
+    monkeypatch.setattr(sig_mod, "mdbx_gate", MdbxDataGate())
+    monkeypatch.setattr(
+        sig_mod.trade_calendar, "resolve_trade_date", lambda strict=True: "20260909"
+    )
+
     await manager.start("live", "20260909")
+    assert manager._startup_task is not None
+    await asyncio.wait_for(manager._startup_task, 5)
     await asyncio.sleep(0.01)
 
     assert spawned == ["live"]

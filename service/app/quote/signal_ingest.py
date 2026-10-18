@@ -21,9 +21,7 @@ import logging
 import os
 import signal
 import time
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from ..market.factor_store import clear as clear_factors
 from ..market.factor_store import factors_snapshot, update_factors
@@ -32,6 +30,23 @@ from ..persistence.factor_table_reader import FactorTableReader
 from ..persistence.persist_signals import persist_signals
 from ..persistence.shm_reader import ShmSignalReader
 from ..score.engine import ScoreEngine, build_default_score_engine
+from . import trade_calendar
+from .gate import (
+    CLEAN,
+    GATE_RETRY_INTERVAL,
+    GAVE_UP,
+    NOT_READY,
+    OPEN,
+    RESTART_BACKOFF,
+    RESTART_MAX,
+    RESTART_WINDOW,
+    RetryBudget,
+    StderrTail,
+    classify_exit,
+    db_dir,
+    gate_status,
+    mdbx_gate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +124,28 @@ QSG_SIGNAL_LIVE_NO_CLOSE_CHECK = os.getenv(
 QSG_SIGNAL_LIVE_SYMBOLS = os.getenv("QSG_SIGNAL_LIVE_SYMBOLS", "").strip()
 
 # ── 链路三：进程内打分（factor_store → limit_up 模型 → strategy_score）────────
-QSG_SCORE_ENABLED = os.getenv("QSG_SCORE_ENABLED", "1").strip().lower() in (
-    "1", "true", "yes", "on",
+# 灰度开关（P4-07）：runner = 旧进程内打分关闭，正式输出由 supervisor/Runner 负责；
+# in_process = 保持旧链路（默认，双跑/回退期）。切换只改环境变量，不改代码。
+def resolve_scoring_runtime(
+    runtime: str | None, score_enabled: str | None
+) -> tuple[str, bool]:
+    """解析灰度模式（纯函数，便于测试）：返回 `(runtime, legacy_enabled)`。
+
+    `runner` 强制关闭旧进程内打分（即使 `QSG_SCORE_ENABLED=1`）；
+    未知取值按 `in_process` 处理。
+    """
+    mode = (runtime or "in_process").strip().lower()
+    if mode not in ("runner", "in_process"):
+        logger.warning(
+            "signal ingest: 未知 QSG_SCORING_RUNTIME=%s，按 in_process 处理", runtime
+        )
+        mode = "in_process"
+    enabled = (score_enabled or "1").strip().lower() in ("1", "true", "yes", "on")
+    return mode, mode != "runner" and enabled
+
+
+QSG_SCORING_RUNTIME, QSG_SCORE_ENABLED = resolve_scoring_runtime(
+    os.getenv("QSG_SCORING_RUNTIME"), os.getenv("QSG_SCORE_ENABLED")
 )
 _SCORE_PACKAGE_DIR = Path(__file__).resolve().parents[1] / "score"
 QSG_SCORE_MODEL_DIR = os.getenv(
@@ -122,10 +157,11 @@ QSG_SCORE_DB = os.getenv(
     "QSG_SCORE_DB", os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
 )
 
-# 宿主崩溃自动重启：退避序列（秒）/ 计数窗口 / 窗口内最大次数
-_FACTOR_RESTART_BACKOFF = (10.0, 30.0, 120.0)
-_FACTOR_RESTART_WINDOW = 3600.0
-_FACTOR_RESTART_MAX = 5
+# 宿主崩溃自动重启：退避序列（秒）/ 计数窗口 / 窗口内最大次数。
+# 口径与 gate.RESTART_* 一致（决定 4）：链路一（quote-ingest）用同一套预算。
+_FACTOR_RESTART_BACKOFF = RESTART_BACKOFF
+_FACTOR_RESTART_WINDOW = RESTART_WINDOW
+_FACTOR_RESTART_MAX = RESTART_MAX
 
 
 class SignalIngestManager:
@@ -163,6 +199,15 @@ class SignalIngestManager:
         self._score_factor_generation: int | None = None
         self._factor_restarts: list[float] = []  # 宿主重启时间戳（monotonic）
         self._factor_next_retry = 0.0
+        # 门闩（决定 2/3）：等待任务与 generation
+        self._startup_task: asyncio.Task | None = None
+        self._gate_gen = 0
+        # 链路一监督（决定 4/5）：stderr 尾部 + 退避预算 + 正常退出标记
+        self._proc_tail = StderrTail()
+        self._proc_budget = RetryBudget()
+        self._proc_next_retry = 0.0
+        self._proc_closed = False
+        self._factor_tail = StderrTail()
 
     # ── 对外状态 ────────────────────────────────────────────────
     @property
@@ -240,7 +285,8 @@ class SignalIngestManager:
 
     @staticmethod
     def _today() -> str:
-        return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+        # 与 QUOTE_TRADE_DATE 注入点保持一致（交易日历用同一个「今天」概念）
+        return trade_calendar.today_str()
 
     # ── 命令构造 ────────────────────────────────────────────────
     def _build_cmd(self, mode: str, date: str, speed: float = 0.0) -> list[str]:
@@ -341,6 +387,13 @@ class SignalIngestManager:
         self._score_factor_generation = None
         self._factor_restarts = []
         self._factor_next_retry = 0.0
+        self._gate_gen = 0
+        self._startup_task = None
+        self._proc_tail = StderrTail()
+        self._proc_budget = RetryBudget()
+        self._proc_next_retry = 0.0
+        self._proc_closed = False
+        self._factor_tail = StderrTail()
 
         # 回放切换：清空当日 6 张看板快照表——后端初始 live 阶段（续传游标、全速）会先写入
         # 一批盘中行，不清理会让回放页面残留 live 时点的旧数据。
@@ -349,7 +402,99 @@ class SignalIngestManager:
 
             await asyncio.to_thread(reset_board_snapshots, self._date)
 
+        # 当日 MDBX 库 09:15 才由 quote_server 创建（后端 09:00 启动）：
+        #   - 决定 1：非交易日不进入等待（日历判定见 trade_calendar）
+        #   - 决定 2/3：交易日先挂门闩，打开后再统一启动三条链路
+        # 注意：只在「确实有链路要跑」时才等门闩；全部静态不可用则立即降级返回。
+        if mode == "live" and (self._binary_ready() or self._factor_binary_ready()):
+            # strict=False：日历不可用时保守按交易日处理（等待门闩）。
+            # Q1 甲的「报错退出」由 QuoteControl 的 live 路径（strict=True）负责，
+            # 两条路径共享同一份判定缓存，谁先跑都不会漏掉退出语义。
+            trade_date = trade_calendar.resolve_trade_date(strict=False)
+            if trade_date is None:
+                self._active = False
+                logger.info("signal ingest: %s 非交易日，两条 Rust 链路不启动", self._date)
+                return
+            self._date = trade_date
+            self._mark_unavailable_links()
+            # 链路三（进程内打分）不依赖当日 MDBX：立即启用，把模型预加载放在等待期里做
+            self._enable_score_link()
+            self._gate_gen = mdbx_gate.arm(self._date)
+            self._startup_task = asyncio.create_task(
+                self._after_gate(self._gate_gen, mode, self._date, speed),
+                name="signal-ingest-gate",
+            )
+            logger.info(
+                "signal ingest: 等待当日 MDBX 门闩（date=%s db=%s），打开后启动两条 Rust 链路",
+                self._date, db_dir(self._date),
+            )
+            return
+
+        await self._launch(mode, date, speed)
+
+    def _mark_unavailable_links(self) -> None:
+        """门闩等待期间先把「静态不可用」的链路标出来（与 _launch 口径一致）。"""
+        if not self._binary_ready():
+            self._degraded = f"quote-ingest 不可用: {QUOTE_INGEST_BIN}"
+            logger.warning("signal ingest: %s，封板/K线链路降级", self._degraded)
+        if not self._factor_binary_ready():
+            self._factor_degraded = (
+                f"qsg-signal-live 不可用: {QSG_SIGNAL_LIVE_BIN} / "
+                f"信号: {QSG_SIGNAL_LIVE_SIGNALS}"
+            )
+            logger.warning("signal ingest: %s，因子链路降级", self._factor_degraded)
+
+    def _enable_score_link(self) -> bool:
+        """链路三：进程内打分引擎 + 模型预加载（幂等）。
+
+        不依赖当日 MDBX，所以不等门闩 —— 09:00 就把模型预热好，09:15 数据一
+        到就能出分。
+        """
+        if self._score_engine is not None:
+            return True
+        if self._score_ready():
+            self._score_engine = build_default_score_engine(
+                QSG_SCORE_MODEL_DIR or None,
+                QSG_SCORE_DB,
+            )
+            self._model_load_task = asyncio.create_task(self._load_score_model())
+            logger.info(
+                "signal ingest: 进程内打分引擎已启用 trade_date=%s "
+                "model_dir=%s interval=%ss",
+                self._date,
+                QSG_SCORE_MODEL_DIR,
+                QSG_SCORE_INTERVAL,
+            )
+            return True
+        if QSG_SCORING_RUNTIME == "runner":
+            self._score_degraded = "进程内打分已关闭（QSG_SCORING_RUNTIME=runner）"
+        elif not QSG_SCORE_ENABLED:
+            self._score_degraded = "进程内打分已关闭（QSG_SCORE_ENABLED=0）"
+        else:
+            self._score_degraded = (
+                f"进程内打分不可用（model_dir={QSG_SCORE_MODEL_DIR}）"
+            )
+        logger.info("signal ingest: %s，打分链路跳过", self._score_degraded)
+        return False
+
+    async def _after_gate(self, gen: int, mode: str, date: str, speed: float) -> None:
+        """门闩打开后统一启动三条链路（决定 3）。"""
+        outcome = await mdbx_gate.wait(gen)
+        if outcome != OPEN:
+            logger.warning(
+                "signal ingest: 门闩未打开（%s），两条 Rust 链路不启动 date=%s",
+                outcome, self._date,
+            )
+            return
+        logger.info("signal ingest: 门闩已打开，启动两条 Rust 链路 date=%s", self._date)
+        await self._launch(mode, date, speed)
+
+    async def _launch(self, mode: str, date: str, speed: float) -> None:
+        """真正启动三条链路（各自独立降级）+ 共享内存轮询。"""
         started = False
+        # 传进来的 date 可能是空（live 由日历解析）——统一落到已解析的 self._date，
+        # 避免 cmd 里的 db 目录与 self._date 不一致（曾踩过：库里日期差一天）。
+        date = date or self._date or self._today()
         # Always clear process-local factor state. If the factor host is
         # unavailable, stale frames from the previous live/replay run must not
         # feed ScoreEngine.
@@ -357,18 +502,7 @@ class SignalIngestManager:
 
         # 链路一：quote-ingest
         if self._binary_ready():
-            self._reset_segment(QUOTE_INGEST_SEGMENT)
-            # 段被删除后 quote-ingest 必然重建，send_seq 从 1 重新计数；因此
-            # shm_reader 游标必须无条件重置（旧游标会超前 → 跳过新区间的信号）。
-            self._reader.reset_cursor()
-            cmd = self._build_cmd(mode, date, speed)
-            logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s cmd=%s", mode, date, cmd)
-            self._proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            asyncio.create_task(self._drain_stderr(self._proc, "quote-ingest"))
+            await self._spawn_quote_ingest(mode, date, speed)
             started = True
         else:
             self._degraded = f"quote-ingest 不可用: {QUOTE_INGEST_BIN}"
@@ -393,31 +527,29 @@ class SignalIngestManager:
         # 链路三：进程内打分（只依赖 factor_store、本地模型包；独立跳过）。
         # Real model loading happens in a worker thread so a dependency or model
         # failure degrades only this link, not FastAPI startup.
-        if self._score_ready():
-            self._score_engine = build_default_score_engine(
-                QSG_SCORE_MODEL_DIR or None,
-                QSG_SCORE_DB,
-            )
-            self._model_load_task = asyncio.create_task(self._load_score_model())
+        if self._enable_score_link():
             started = True
-            logger.info(
-                "signal ingest: 进程内打分引擎已启用 trade_date=%s "
-                "model_dir=%s interval=%ss",
-                self._date,
-                QSG_SCORE_MODEL_DIR,
-                QSG_SCORE_INTERVAL,
-            )
-        else:
-            self._score_degraded = (
-                "进程内打分已关闭（QSG_SCORE_ENABLED=0）"
-                if not QSG_SCORE_ENABLED
-                else f"进程内打分不可用（model_dir={QSG_SCORE_MODEL_DIR}）"
-            )
-            logger.info("signal ingest: %s，打分链路跳过", self._score_degraded)
 
         self._active = started
         if started:
             self._poll_task = asyncio.create_task(self._poll_loop())
+
+    async def _spawn_quote_ingest(self, mode: str, date: str, speed: float) -> None:
+        """拉起链路一 quote-ingest（段与 shm 游标必须在 spawn 前重置）。"""
+        date = date or self._date or self._today()
+        self._reset_segment(QUOTE_INGEST_SEGMENT)
+        # 段被删除后 quote-ingest 必然重建，send_seq 从 1 重新计数；因此
+        # shm_reader 游标必须无条件重置（旧游标会超前 → 跳过新区间的信号）。
+        self._reader.reset_cursor()
+        self._proc_tail.clear()
+        cmd = self._build_cmd(mode, date, speed)
+        logger.info("signal ingest: 启动 quote-ingest mode=%s date=%s cmd=%s", mode, date, cmd)
+        self._proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        asyncio.create_task(self._drain_stderr(self._proc, "quote-ingest", self._proc_tail))
 
     async def _spawn_factor(self, mode: str) -> None:
         """拉起 qsg-signal-live（单进程因子链路；独立会话，便于整组回收）。
@@ -436,7 +568,7 @@ class SignalIngestManager:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,  # 独立会话，退出时整组回收
         )
-        asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live"))
+        asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live", self._factor_tail))
 
     async def _load_score_model(self) -> None:
         """Background-load the model; failure degrades only link three."""
@@ -457,8 +589,10 @@ class SignalIngestManager:
             self._score_degraded = f"模型加载失败: {exc}"
             logger.warning("signal ingest: %s", self._score_degraded)
 
-    async def _drain_stderr(self, proc: asyncio.subprocess.Process, tag: str) -> None:
-        """异步排空子进程 stderr（避免 pipe 满阻塞），转发到日志。"""
+    async def _drain_stderr(
+        self, proc: asyncio.subprocess.Process, tag: str, tail: StderrTail | None = None
+    ) -> None:
+        """异步排空子进程 stderr（避免 pipe 满阻塞），转发日志 + 留尾部供退出归因（Q8）。"""
         if proc is None or proc.stderr is None:
             return
         try:
@@ -468,6 +602,8 @@ class SignalIngestManager:
                     break
                 text = line.decode("utf-8", "replace").strip()
                 if text:
+                    if tail is not None:
+                        tail.add(text)
                     logger.info("[%s] %s", tag, text)
         except Exception:  # noqa: BLE001
             pass
@@ -481,6 +617,7 @@ class SignalIngestManager:
             await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
 
             while self._active:
+                await self._maybe_restart_quote_ingest()
                 await self._maybe_restart_factor()
                 await self._poll_quote_ingest()
                 await self._poll_factors()
@@ -669,6 +806,62 @@ class SignalIngestManager:
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 策略表快照更新失败 %s", exc)
 
+    # ── 链路一崩溃自动重启（与因子宿主同口径，见决定 4 / 决定 5）────
+    async def _maybe_restart_quote_ingest(self) -> None:
+        """quote-ingest 退出后的自动处置。
+
+        - rc==0：正常退出（回放读到底），不重启不降级
+        - 数据未就绪（dir not found / MDBX 恢复中）：退回门闩等待，不消耗预算
+        - 其他非 0：退避重启（10/30/120s，1h 内 5 次）+ 60s/10 次快速失败限流
+        """
+        proc = self._proc
+        if proc is None or proc.returncode is None:
+            return
+        if self._degraded:
+            # 已降级（二进制缺失 / 已判超限），不再自动重启
+            return
+        kind = classify_exit(proc.returncode, self._proc_tail.text())
+        if kind == CLEAN:
+            if not self._proc_closed:
+                self._proc_closed = True
+                logger.info("signal ingest: quote-ingest 正常退出（rc=0），不再自动重启")
+            return
+
+        now = time.monotonic()
+        if kind == NOT_READY:
+            if not self._proc_budget.due(now):
+                return
+            state = gate_status(self._date)
+            if state == GAVE_UP:
+                self._degraded = f"quote-ingest 当日行情未就绪（已过等待截止），等待人工处置"
+                logger.error("signal ingest: %s", self._degraded)
+                return
+            if state != OPEN:
+                self._proc_next_retry = now + GATE_RETRY_INTERVAL
+                logger.info(
+                    "signal ingest: quote-ingest 等待当日行情就绪（%s db=%s）",
+                    state, db_dir(self._date),
+                )
+                return
+            self._proc_next_retry = now + GATE_RETRY_INTERVAL
+
+        if not self._proc_budget.due(now):
+            return
+        self._proc_budget.record(now)
+        reason = self._proc_budget.exhausted_reason(now)
+        if reason:
+            self._degraded = f"quote-ingest {reason}，等待人工处置"
+            logger.error("signal ingest: %s", self._degraded)
+            return
+
+        delay = self._proc_budget.next_retry - now
+        logger.warning(
+            "signal ingest: quote-ingest 退出（rc=%s kind=%s），%.0fs 后重启（窗口内第 %d 次）",
+            proc.returncode, kind, delay, self._proc_budget.failures,
+        )
+        await self._spawn_quote_ingest(self._mode, self._date, self._speed)
+        await self._wait_open(self._reader, QUOTE_INGEST_SEGMENT, "quote-ingest")
+
     # ── 宿主崩溃自动重启（指数退避 + 上限）──────────────────────
     async def _maybe_restart_factor(self) -> None:
         if self._factor_proc is None or self._factor_proc.returncode is None:
@@ -719,6 +912,15 @@ class SignalIngestManager:
     async def stop(self) -> None:
         """停止轮询 + 终止两条链路的子进程。"""
         self._active = False
+        if self._startup_task is not None:
+            # 门闩等待任务（决定 2/3）：取消 = 本次 live 会话作废。
+            # 等它真正退完再终止子进程，避免取消点恰好在 spawn 中间留下孤儿进程。
+            self._startup_task.cancel()
+            try:
+                await self._startup_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            self._startup_task = None
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:

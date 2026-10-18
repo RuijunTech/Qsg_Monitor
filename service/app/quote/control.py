@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .csv_replay import CsvReplayQuoteSource, ReplayControl, parse_tick_time_ms
+from . import trade_calendar
 from .mdbx_source import MDBX_ROOT, MdbxQuoteSource, MdbxReplaySource
 from .prev_limit import load_prev_limit_up
 from .source import QuoteSource
@@ -183,17 +184,25 @@ class QuoteControl:
                 raise FileNotFoundError(f"回放数据不存在：{mdbx_dir}")
             self._replay_ctl = ReplayControl()
             return MdbxReplaySource(date=date, speed=speed, control=self._replay_ctl), mdbx_dir, "mdbx"
-        # live: 从 MDBX 落地库实时消费（替代 socket 51567，因其缺 bid/ask）
+        # live: 从 MDBX 落地库实时消费（替代 socket 51567，因其缺 bid/ask）。
+        # 当日库 09:15 才创建，source 内部先等门闩（见 mdbx_source / gate）。
         self._replay_ctl = None
-        today = self._today()
-        return MdbxQuoteSource(date=today), "", "live"
+        return MdbxQuoteSource(date=trade_calendar.today_str()), "", "live"
+
+    @staticmethod
+    def _live_trade_date_or_idle() -> Optional[str]:
+        """live 自动启动前的交易日判定。
+
+        - 交易日 → 返回日期
+        - 非交易日 → None（决定 1：不进入等待）
+        - 日历查询失败 → 整个进程退出（Q1 甲）
+        """
+        return trade_calendar.live_trade_date_or_die()
 
     @staticmethod
     def _today() -> str:
         """今日交易日日期（Asia/Shanghai），用于定位当日 MDBX 库。"""
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+        return trade_calendar.today_str()
 
     @staticmethod
     def _date_from_path(path: str) -> str:
@@ -258,6 +267,14 @@ class QuoteControl:
             if speed < 0:
                 raise ValueError(f"加速倍率非法：{speed}")
         async with self._lock:
+            if mode == "live":
+                # 决定 1：非交易日不进入门闩等待；Q1 甲：日历查询失败即退出进程
+                if self._live_trade_date_or_idle() is None:
+                    await self._stop_task()
+                    self._reset_cache()
+                    self._state = QuoteModeState(mode="live", data_type="non_trading_day")
+                    self._persist_state()
+                    return self.state
             source, csv_path, data_type = self._build_source(mode, date, speed)
             await self._stop_task()
             # 切换模式时重置快照缓存，避免上一次回放的最新 tick 时间/数据残留。
@@ -352,6 +369,11 @@ class QuoteControl:
                     mode="replay", date=replay_date, speed=speed, csv_path=csv_env, data_type="env"
                 )
             else:
+                # 决定 1：非交易日 live 链路不启动（replay 不受影响，见 Q2）
+                if self._live_trade_date_or_idle() is None:
+                    self._state = QuoteModeState(mode="live", data_type="non_trading_day")
+                    logger.info("quote control: 初始 live 但今日非交易日，tick 链路不启动")
+                    return
                 source, _, data_type = self._build_source("live", "", 0.0)
                 self._state = QuoteModeState(mode="live", data_type=data_type)
             self._source = source
