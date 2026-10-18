@@ -43,7 +43,10 @@ export default function TaskActions({
 
   const canFinish = task.status === 'VERIFYING';
   const canConfirm = task.status === 'READY_TO_SWITCH';
-  const canCancel = !terminal && task.status !== 'READY_TO_SWITCH';
+  // SWITCHING 是原子事务，后端会拒绝取消（409），这里直接禁用；
+  // READY_TO_SWITCH 允许“放弃候选”（后端 cancel 会停候选链 + purge 候选段，主链不动）。
+  const canCancel = !terminal && task.status !== 'SWITCHING';
+  const discarding = task.status === 'READY_TO_SWITCH';
   const canRetry = task.status === 'FAILED' || task.status === 'INTERRUPTED';
 
   return (
@@ -73,10 +76,16 @@ export default function TaskActions({
         <button
           disabled={!canCancel || busy !== null}
           onClick={() =>
-            run('取消任务', () => scoringApi.cancel(task.task_id), '取消当前任务？候选进程会被停止。')
+            run(
+              discarding ? '放弃候选' : '取消任务',
+              () => scoringApi.cancel(task.task_id),
+              discarding
+                ? '放弃该候选？候选进程会被停止，候选段会被清理，现役正式链不受影响。'
+                : '取消当前任务？候选进程会被停止。',
+            )
           }
         >
-          取消
+          {discarding ? '放弃候选' : '取消'}
         </button>
         <button
           disabled={!canRetry || busy !== null}
