@@ -27,6 +27,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Optional
 
+try:  # numpy 已在服务环境里（模型运行时依赖 pandas），但保持纯标准库可运行
+    import numpy as _np
+except ImportError:  # pragma: no cover - 退化为逐槽 struct 扫描
+    _np = None
+
 FACTOR_MAGIC = 0x46534131
 FACTOR_VERSION = 1
 HEADER_SIZE = 16
@@ -142,6 +147,25 @@ class FactorSnapshot:
         # 增量读缓存：slot_index → 已解码的 FactorValue（含其 ver）。
         # 因子宿主按槽原地覆盖、ver 每写一次 +2，因此“ver 未变的槽”无需重新解码。
         self._cache: dict[int, FactorValue] = {}
+        # key → 最新值（增量维护，避免每轮从 41k 条缓存重建字典）。
+        self._by_key: dict[tuple[str, str], FactorValue] = {}
+        # 全表 ver 的零拷贝 strided 视图（stride = slot_size）：整表比对从
+        # 65536 次 Python 循环降为一次 numpy 向量比较。
+        self._ver_view = None
+        self._seen = None
+        if _np is not None:
+            try:
+                self._ver_view = _np.ndarray(
+                    shape=(self.slot_count,),
+                    dtype="<u8",
+                    buffer=self._mm,
+                    offset=HEADER_SIZE,
+                    strides=(self.slot_size,),
+                )
+                self._seen = _np.zeros(self.slot_count, dtype="<u8")
+            except (TypeError, ValueError):  # pragma: no cover - 段不满足视图需求
+                self._ver_view = None
+                self._seen = None
 
     # ---- 基础读取 ----
 
@@ -150,6 +174,8 @@ class FactorSnapshot:
 
     def versions(self) -> tuple[int, ...]:
         assert self._mm is not None
+        if self._ver_view is not None:
+            return tuple(self._ver_view.tolist())
         step = self.slot_size
         return tuple(
             int.from_bytes(self._mm[off : off + 8], "little")
@@ -157,10 +183,28 @@ class FactorSnapshot:
         )
 
     def signature(self) -> bytes:
+        if self._ver_view is not None:
+            # 与 versions() + blake2b 逐字节等价：strided 视图 tobytes 即为每槽 LE u64 串联
+            return hashlib.blake2b(self._ver_view.tobytes(), digest_size=16).digest()
         versions = self.versions()
         digest = hashlib.blake2b(digest_size=16)
         digest.update(b"".join(v.to_bytes(8, "little") for v in versions))
         return digest.digest()
+
+    def _ver_snapshot(self):
+        """全表 ver 的时间点快照（numpy：~0.3ms；退化路径：逐槽读）。"""
+        if self._ver_view is not None:
+            return self._ver_view.copy()
+        assert self._mm is not None
+        return [
+            _ver_at(self._mm, self._slot_offset(i)) for i in range(self.slot_count)
+        ]
+
+    @staticmethod
+    def _same_vers(left, right) -> bool:
+        if _np is not None and isinstance(left, _np.ndarray):
+            return bool((left == right).all())
+        return left == right
 
     def _read_slot(self, index: int) -> Optional[FactorValue]:
         assert self._mm is not None
@@ -203,23 +247,43 @@ class FactorSnapshot:
         """
         mm = self._mm
         assert mm is not None
-        for index in range(self.slot_count):
-            base = self._slot_offset(index)
-            ver = _ver_at(mm, base)
+        view = self._ver_view
+        seen = self._seen
+        if view is not None:
+            indices = _np.nonzero(view != seen)[0].tolist()
+        else:
+            indices = range(self.slot_count)
+        for index in indices:
+            ver = int(view[index]) if view is not None else _ver_at(
+                mm, self._slot_offset(index)
+            )
             if ver == 0:
-                self._cache.pop(index, None)
+                self._drop(index)
+                if seen is not None:
+                    seen[index] = 0
                 continue
             if ver % 2 == 1:
-                continue
+                continue  # 写入中：不记 ver，下轮再试
             cached = self._cache.get(index)
             if cached is not None and cached.ver == ver:
+                if seen is not None:
+                    seen[index] = ver
                 continue
             value = self._read_slot(index)
-            if value is not None:
-                self._cache[index] = value
+            if value is None:
+                continue  # 读中变化/坏帧：不记 ver，下轮再试
+            self._cache[index] = value
+            self._by_key[value.key] = value
+            if seen is not None:
+                seen[index] = ver
+
+    def _drop(self, index: int) -> None:
+        old = self._cache.pop(index, None)
+        if old is not None and self._by_key.get(old.key) is old:
+            self._by_key.pop(old.key, None)
 
     def _values(self) -> dict[tuple[str, str], FactorValue]:
-        return {v.key: v for v in self._cache.values()}
+        return dict(self._by_key)
 
     # ---- 稳定快照 ----
 
@@ -230,20 +294,20 @@ class FactorSnapshot:
         与“每次全量扫表”语义等价（宿主原地覆盖，未变槽的值不变）。
         """
         for _ in range(retries + 1):
-            before = self.signature()
+            before = self._ver_snapshot()
             self._refresh_cache()
-            after = self.signature()
-            if before == after:
+            after = self._ver_snapshot()
+            if self._same_vers(before, after):
                 return FactorReading(
                     values=self._values(),
-                    signature=after,
+                    signature=self.signature(),
                     stable=True,
                     slot_count=self.slot_count,
                     slot_size=self.slot_size,
                 )
         return FactorReading(
             values=self._values(),
-            signature=after,
+            signature=self.signature(),
             stable=False,
             slot_count=self.slot_count,
             slot_size=self.slot_size,
@@ -254,6 +318,9 @@ class FactorSnapshot:
             self._mm.close()
             self._mm = None
         self._cache.clear()
+        self._by_key.clear()
+        self._ver_view = None
+        self._seen = None
         if not self._fh.closed:
             self._fh.close()
 

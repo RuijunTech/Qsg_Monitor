@@ -119,8 +119,9 @@ def test_bad_key_or_payload_ignored(tmp_path):
 def test_retry_marks_unstable(tmp_path, monkeypatch):
     seg = _segment(tmp_path, slots=4)
     with fs.FactorSnapshot(seg.path) as snap:
-        signatures = iter([b"a", b"b", b"c", b"d"])
-        monkeypatch.setattr(snap, "signature", lambda: next(signatures))
+        # 稳定性由“全表 ver 快照前后一致”判定；这里模拟写端持续变化
+        versions = iter([[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [4, 0, 0, 0]])
+        monkeypatch.setattr(snap, "_ver_snapshot", lambda: next(versions))
         reading = snap.read(retries=1)
         assert reading.stable is False
 
@@ -150,3 +151,33 @@ def test_read_is_incremental_and_picks_up_changes(tmp_path, monkeypatch):
         reading = snap.read()
         assert reading.values[("a", "X")].payload == {"value": 9}
         assert calls["n"] == first + 1  # 只重解变化的槽
+
+
+def test_cleared_slot_disappears_from_values(tmp_path):
+    """槽位被清零（ver=0）后，缓存与 key 索引都要清掉，不能返回幽灵值。"""
+    seg = _segment(tmp_path, slots=4)
+    _write_slot(seg.path, 0, _key("a", "X"), {"value": 1})
+    with fs.FactorSnapshot(seg.path) as snap:
+        assert ("a", "X") in snap.read().values
+        with seg.path.open("r+b") as fh:
+            fh.seek(16 + 0 * 1600)
+            fh.write(struct.pack("<Q", 0))
+        reading = snap.read()
+        assert len(reading) == 0
+        assert snap._cache == {}
+        assert snap._by_key == {}
+
+
+def test_numpy_and_fallback_paths_agree(tmp_path, monkeypatch):
+    """有/无 numpy 两条路径（strided 视图 vs 逐槽扫描）结果必须一致。"""
+    seg = _segment(tmp_path, slots=6)
+    for i in range(3):
+        _write_slot(seg.path, i, _key(f"s{i}", "X"), {"value": i})
+    with fs.FactorSnapshot(seg.path) as fast:
+        expected = {k: v.payload for k, v in fast.read().values.items()}
+        assert fast._ver_view is not None  # 环境里有 numpy 时走快路径
+    monkeypatch.setattr(fs, "_np", None)
+    with fs.FactorSnapshot(seg.path) as slow:
+        assert slow._ver_view is None
+        got = {k: v.payload for k, v in slow.read().values.items()}
+        assert got == expected
