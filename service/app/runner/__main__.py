@@ -131,7 +131,29 @@ class Runner:
         self.exit_reason = reason
         self.stop_event.set()
 
-    def run(self, *, max_iterations: Optional[int] = None) -> RunnerStats:
+    def _log_pipeline_stats(self) -> None:
+        stats = getattr(self.pipeline, "stats", None)
+        if stats is None:
+            return
+        logger.info(
+            "推理统计 计算轮=%s 跳过(输入未变)=%s 跳过(段不稳定)=%s 全量重建=%s "
+            "输入行=%s 输出行=%s 缺失率=%.4f 错误=%s",
+            stats.rounds,
+            stats.skipped_unchanged,
+            stats.skipped_unstable,
+            stats.rebuilds,
+            stats.input_rows,
+            stats.output_rows,
+            stats.last_missing_ratio,
+            stats.errors,
+        )
+
+    def run(
+        self,
+        *,
+        max_iterations: Optional[int] = None,
+        iterations_log: int = 0,
+    ) -> RunnerStats:
         logger.info(
             "runner 启动 task=%s release=%s role=%s strategy=%s",
             self.config.task_id,
@@ -164,6 +186,8 @@ class Runner:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("推理轮次失败：%s", exc, exc_info=True)
             self.stats.iterations += 1
+            if iterations_log and self.stats.iterations % iterations_log == 0:
+                self._log_pipeline_stats()
             if max_iterations is not None and self.stats.iterations >= max_iterations:
                 self.exit_reason = self.exit_reason or "max_iterations"
                 break
@@ -272,7 +296,11 @@ def main(argv: list[str] | None = None) -> int:
 
     code = 0
     try:
-        runner.run(max_iterations=args.max_iterations)
+        runner.run(
+            max_iterations=args.max_iterations,
+            # 每 5 分钟（2s 一轮 → 150 轮）打一次统计，便于线上确认增量/跳过是否生效
+            iterations_log=150,
+        )
     except (PipelineError, ModelRuntimeError) as exc:
         logger.error("推理不可恢复，退出：%s", exc)
         code = 4

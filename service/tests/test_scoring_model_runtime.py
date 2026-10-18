@@ -99,3 +99,42 @@ def test_close_clears_model(tmp_path):
     runtime.close()
     assert runtime.loaded is False
     assert isinstance(ScoreRow("x", 1.0, 0.5), ScoreRow)
+
+
+def test_score_columns_matches_score(tmp_path):
+    runtime = ModelRuntime(_expanded(tmp_path))
+    rows = [_row(ts_code="000001.SZ"), _row(ts_code="000002.SZ")]
+    by_rows = runtime.score(rows)
+    columns_map = {
+        "ts_code": [row["ts_code"] for row in rows],
+        "trade_date": [row["trade_date"] for row in rows],
+    }
+    for name in FACTOR_NAMES:
+        columns_map[name] = [row[name] for row in rows]
+    by_columns = runtime.score_columns(columns_map)
+    assert by_columns.ok, by_columns.errors
+    assert by_columns.input_count == by_rows.input_count
+    assert by_columns.missing_ratio == by_rows.missing_ratio == 0.0
+    assert by_columns.rows == by_rows.rows
+
+
+def test_score_columns_fills_missing_factor_with_zero(tmp_path):
+    runtime = ModelRuntime(_expanded(tmp_path))
+    columns_map = {
+        "ts_code": ["000001.SZ"],
+        "trade_date": [20261018],
+        FACTOR_NAMES[1]: [0.5],
+    }
+    result = runtime.score_columns(columns_map)
+    assert result.ok, result.errors
+    # 其余因子列整体缺失 → 每列都算缺失（D1 填 0）
+    assert result.missing_ratio == pytest.approx(
+        (len(FACTOR_NAMES) - 1) / len(FACTOR_NAMES)
+    )
+
+
+def test_score_columns_empty_short_circuits(tmp_path):
+    runtime = ModelRuntime(_expanded(tmp_path))
+    result = runtime.score_columns({})
+    assert result.rows == [] and result.input_count == 0
+    assert runtime.loaded is False

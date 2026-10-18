@@ -67,6 +67,9 @@ class FactorReading:
     stable: bool
     slot_count: int
     slot_size: int
+    # 自上次 `read()` 以来 key 发生变化（更新/删除）的 `(signal, symbol)` 列表；
+    # `None` 表示调用方不能据此做增量更新（必须全量重建）。
+    changed: Optional[tuple[tuple[str, str], ...]] = None
 
     def by_signal(self) -> dict[str, dict[str, FactorValue]]:
         grouped: dict[str, dict[str, FactorValue]] = {}
@@ -149,6 +152,11 @@ class FactorSnapshot:
         self._cache: dict[int, FactorValue] = {}
         # key → 最新值（增量维护，避免每轮从 41k 条缓存重建字典）。
         self._by_key: dict[tuple[str, str], FactorValue] = {}
+        # 本次 `read()` 内累积的变更 key（更新/删除），供调用方增量重建。
+        self._changed: list[tuple[str, str]] = []
+        # 上一次 `read()` 返回过不稳定快照：那次消费掉的变更调用方没看到，
+        # 下一次稳定快照必须让调用方全量重建（不能只给增量）。
+        self._unstable_seen = False
         # 全表 ver 的零拷贝 strided 视图（stride = slot_size）：整表比对从
         # 65536 次 Python 循环降为一次 numpy 向量比较。
         self._ver_view = None
@@ -258,7 +266,9 @@ class FactorSnapshot:
                 mm, self._slot_offset(index)
             )
             if ver == 0:
-                self._drop(index)
+                old = self._drop(index)
+                if old is not None:
+                    self._changed.append(old.key)
                 if seen is not None:
                     seen[index] = 0
                 continue
@@ -272,15 +282,23 @@ class FactorSnapshot:
             value = self._read_slot(index)
             if value is None:
                 continue  # 读中变化/坏帧：不记 ver，下轮再试
+            if cached is not None and cached.key != value.key:
+                # 槽被宿主复用给另一个 (signal, symbol)：旧 key 必须消失，
+                # 否则 `values` 会残留一条幽灵值。
+                if self._by_key.get(cached.key) is cached:
+                    self._by_key.pop(cached.key, None)
+                self._changed.append(cached.key)
             self._cache[index] = value
             self._by_key[value.key] = value
+            self._changed.append(value.key)
             if seen is not None:
                 seen[index] = ver
 
-    def _drop(self, index: int) -> None:
+    def _drop(self, index: int) -> Optional[FactorValue]:
         old = self._cache.pop(index, None)
         if old is not None and self._by_key.get(old.key) is old:
             self._by_key.pop(old.key, None)
+        return old
 
     def _values(self) -> dict[tuple[str, str], FactorValue]:
         return dict(self._by_key)
@@ -293,24 +311,33 @@ class FactorSnapshot:
         读的是增量缓存（只解码 ver 变化的槽），但 `values` 仍是**全表最新值**，
         与“每次全量扫表”语义等价（宿主原地覆盖，未变槽的值不变）。
         """
+        # 变更累积要跨重试保留：第 1 次 `_refresh_cache` 已把变更写进缓存，
+        # 第 2 次只会看到新变更，重置会丢掉第 1 次的
+        self._changed = []
         for _ in range(retries + 1):
             before = self._ver_snapshot()
             self._refresh_cache()
             after = self._ver_snapshot()
             if self._same_vers(before, after):
+                changed = None if self._unstable_seen else tuple(self._changed)
+                self._unstable_seen = False
                 return FactorReading(
                     values=self._values(),
                     signature=self.signature(),
                     stable=True,
                     slot_count=self.slot_count,
                     slot_size=self.slot_size,
+                    changed=changed,
                 )
+        self._unstable_seen = True
         return FactorReading(
             values=self._values(),
             signature=self.signature(),
             stable=False,
             slot_count=self.slot_count,
             slot_size=self.slot_size,
+            # 不稳定快照会被调用方整轮丢弃：这里的变更不可依赖，让它全量重建。
+            changed=None,
         )
 
     def close(self) -> None:

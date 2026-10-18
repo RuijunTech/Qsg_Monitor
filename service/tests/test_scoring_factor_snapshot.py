@@ -126,6 +126,24 @@ def test_retry_marks_unstable(tmp_path, monkeypatch):
         assert reading.stable is False
 
 
+def test_unstable_read_forces_full_resync(tmp_path, monkeypatch):
+    """不稳定快照消费掉的变更调用方看不到 → 下一轮稳定快照必须给 `changed=None`。"""
+    seg = _segment(tmp_path, slots=4)
+    _write_slot(seg.path, 0, _key("a", "X"), {"value": 1})
+    with fs.FactorSnapshot(seg.path) as snap:
+        # 冷启动：已有槽全部算“新出现”（调用方本来就得全量重建）
+        assert snap.read().changed == (("a", "X"),)
+        versions = iter([[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [4, 0, 0, 0]])
+        monkeypatch.setattr(snap, "_ver_snapshot", lambda: next(versions))
+        assert snap.read(retries=1).stable is False
+        monkeypatch.undo()
+        _write_slot(seg.path, 0, _key("a", "X"), {"value": 3}, ver=4)
+        assert snap.read().changed is None
+        # 之后恢复正常增量
+        _write_slot(seg.path, 0, _key("a", "X"), {"value": 4}, ver=6)
+        assert snap.read().changed == (("a", "X"),)
+
+
 def test_read_is_incremental_and_picks_up_changes(tmp_path, monkeypatch):
     """增量读：无变化不重解，槽 ver 变化后必须反映新值（缓存不腐坏）。"""
     seg = _segment(tmp_path, slots=4)

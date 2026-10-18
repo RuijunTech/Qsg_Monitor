@@ -248,6 +248,10 @@ class ScoreWriter:
             f"分数段槽位已满（capacity={capacity}，探测 {SLOT_PROBE_LIMIT} 格）"
         )
 
+    def touch(self) -> None:
+        """只把段 mtime 推到当前时刻（本轮输入未变、无需重写分数时用）。"""
+        self._touch()
+
     def _touch(self) -> None:
         """把 mtime 推到当前时刻，让"段新鲜度"不再依赖内核回写节奏。"""
         now = self._clock()

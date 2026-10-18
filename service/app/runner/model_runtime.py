@@ -190,6 +190,30 @@ class ModelRuntime:
             records.append(record)
         return pd.DataFrame(records), missing, total
 
+    def _build_frame_columns(
+        self, columns_map: dict[str, list[Any]]
+    ) -> tuple[Any, int, int]:
+        """列式输入建帧（与 `_build_frame` 等价，但省掉“每行一个 dict”）。"""
+        import pandas as pd
+
+        count = len(columns_map.get("ts_code") or ())
+        data: dict[str, list[Any]] = {}
+        missing = 0
+        for column in self.columns:
+            values = columns_map.get(column)
+            if values is None:
+                missing += count
+                data[column] = [0.0] * count
+                continue
+            # 缺值按 0 填充（D1）。
+            missing += sum(1 for value in values if value is None)
+            data[column] = [0.0 if value is None else value for value in values]
+        if columns_map.get("ts_code") is not None:
+            data["symbol"] = list(columns_map["ts_code"])
+        if columns_map.get("trade_date") is not None:
+            data["date"] = list(columns_map["trade_date"])
+        return pd.DataFrame(data), missing, count * len(self.columns)
+
     def score(self, rows: Iterable[dict[str, Any]]) -> BatchResult:
         rows = list(rows)
         if not rows:
@@ -198,6 +222,42 @@ class ModelRuntime:
         assert self._model is not None
 
         frame, missing, total = self._build_frame(rows)
+        return self._score_frame(
+            frame,
+            missing,
+            total,
+            [row.get("ts_code") for row in rows],
+            [row.get("trade_date") for row in rows],
+        )
+
+    def score_columns(self, columns_map: dict[str, list[Any]]) -> BatchResult:
+        """列式打分：`{列名: [值, ...]}`，行序须与 `ts_code` 列一致。"""
+        count = len(columns_map.get("ts_code") or ())
+        if count == 0:
+            return BatchResult([], 0, 0, 0.0, 0.0)
+        self.load()
+        assert self._model is not None
+
+        frame, missing, total = self._build_frame_columns(columns_map)
+        trade_dates = columns_map.get("trade_date") or [None] * count
+        return self._score_frame(
+            frame,
+            missing,
+            total,
+            list(columns_map["ts_code"]),
+            list(trade_dates),
+        )
+
+    def _score_frame(
+        self,
+        frame: Any,
+        missing: int,
+        total: int,
+        ts_codes: Sequence[Any],
+        trade_dates: Sequence[Any],
+    ) -> BatchResult:
+        assert self._model is not None
+        input_count = len(ts_codes)
         try:
             output = self._model.predict(frame, skip_invalid=PREDICT_SKIP_INVALID)
         except Exception as exc:
@@ -211,7 +271,7 @@ class ModelRuntime:
         if out_rows == 0:
             return BatchResult(
                 [],
-                len(rows),
+                input_count,
                 0,
                 missing_ratio,
                 1.0,
@@ -227,8 +287,8 @@ class ModelRuntime:
         result_rows: list[ScoreRow] = []
         invalid = 0
         for index, item in enumerate(output.itertuples(index=False)):
-            source = rows[index] if index < len(rows) else {}
-            ts_code = str(getattr(item, "symbol", "") or source.get("ts_code", ""))
+            source_ts_code = ts_codes[index] if index < input_count else None
+            ts_code = str(getattr(item, "symbol", "") or (source_ts_code or ""))
             try:
                 score = float(getattr(item, SCORE_COLUMN))
                 seal_prob = float(getattr(item, SEAL_PROB_COLUMN))
@@ -238,21 +298,22 @@ class ModelRuntime:
             if score != score or seal_prob != seal_prob:  # NaN
                 invalid += 1
                 continue
+            trade_date = trade_dates[index] if index < len(trade_dates) else None
             result_rows.append(
                 ScoreRow(
                     ts_code=ts_code,
                     score=score,
                     seal_prob=seal_prob,
-                    trade_date=int(source.get("trade_date") or 0),
+                    trade_date=int(trade_date or 0),
                 )
             )
 
         invalid_ratio = invalid / out_rows if out_rows else 1.0
-        if out_rows != len(rows):
-            errors.append(f"输出行数不一致：输入 {len(rows)}，输出 {out_rows}")
+        if out_rows != input_count:
+            errors.append(f"输出行数不一致：输入 {input_count}，输出 {out_rows}")
         return BatchResult(
             result_rows,
-            len(rows),
+            input_count,
             out_rows,
             missing_ratio,
             invalid_ratio,
