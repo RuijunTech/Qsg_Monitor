@@ -118,3 +118,75 @@ def test_writer_refreshes_mtime_so_freshness_is_observable(tmp_path):
     clock["t"] = 10.1
     writer.append(trade_date=20261020, ts_code="000002.SZ", score=0.4)
     assert os.stat(seg.path).st_mtime_ns == after
+
+
+def test_pack_frame_cached_is_byte_identical():
+    frame = segments.ScoreFrame(
+        seq=7,
+        flags=segments.FLAG_VALID,
+        trade_date=20261016,
+        ts_code="000001.SZ",
+        score=0.25,
+        seal_prob=0.5,
+        input_ts=1_700_000_000_000,
+        produced_at=1_700_000_001_000,
+        release_id=REL,
+        task_id=TASK,
+        strategy_id="limit_up",
+    )
+    cached = segments.pack_frame_cached(
+        frame,
+        release=segments.uuid_bytes(REL),
+        task=segments.uuid_bytes(TASK),
+        strategy=segments.encode_text("limit_up", 24),
+    )
+    assert cached == segments.pack_frame(frame)
+
+
+def test_append_many_matches_append_one_by_one(tmp_path):
+    """批量写与逐条 append 必须写出完全相同的段内容与 seq。"""
+    rows = [
+        dict(trade_date=20261016, ts_code=f"{i:06d}.SZ", score=0.5, seal_prob=0.1,
+             input_ts=0, produced_at=1_760_000_000_000)
+        for i in range(1, 6)
+    ]
+    seg_a, w_a = _writer(tmp_path, capacity=8, layout=segments.SCORE_LAYOUT_SLOT)
+    frames_a = w_a.append_many(rows)
+    w_a.close()
+
+    seg_b = sm.create_score_segment(
+        role="candidate", task_id="t2", seq=1, release_id=REL, capacity=8,
+        layout=segments.SCORE_LAYOUT_SLOT,
+    )
+    with ScoreWriter(
+        seg_b.path, release_id=REL, task_id=TASK, clock=lambda: 0.0,
+        now_ms=lambda: 1_760_000_000_000,
+    ) as w_b:
+        frames_b = [w_b.append(**row) for row in rows]
+
+    assert [f.seq for f in frames_a] == [f.seq for f in frames_b] == [1, 2, 3, 4, 5]
+    raw_a = seg_a.path.read_bytes()[64:]
+    raw_b = seg_b.path.read_bytes()[64:]
+    assert raw_a == raw_b
+    assert [f.ts_code for f in frames_a] == [row["ts_code"] for row in rows]
+
+
+def test_slot_cache_recovers_when_slot_is_rewritten(tmp_path):
+    """缓存只信任“本写者写的那个 seq”；槽被外部改动后必须重新探测而不是写错格。"""
+    seg, writer = _writer(tmp_path, capacity=8, layout=segments.SCORE_LAYOUT_SLOT)
+    with writer:
+        row = dict(trade_date=20261016, ts_code="000001.SZ", score=0.1, produced_at=1)
+        writer.append(**row)
+        index, _seq = writer._slots[(20261016, "000001.SZ")]
+
+        # 模拟外部（新写者）把该槽位清零后写进别的 key
+        with seg.path.open("r+b") as fh:
+            offset = 64 + index * 128
+            fh.seek(offset)
+            fh.write(b"\x00" * 128)
+
+        writer.append(**{**row, "score": 0.9})
+        again, _ = writer._slots[(20261016, "000001.SZ")]
+        assert again == index  # 空槽仍被选中，不会另开一格
+        raw = seg.path.read_bytes()[64 + index * 128 : 64 + (index + 1) * 128]
+        assert segments.unpack_frame(raw).ts_code == "000001.SZ"

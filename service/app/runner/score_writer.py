@@ -89,6 +89,14 @@ class ScoreWriter:
         # 消费者的水位会把新帧当成旧帧丢掉（槽位布局下会停更整个段周期）。
         self._seq = max(header.base_seq - 1, self._max_seq())
         self._latest: dict[tuple[int, str], segments.ScoreFrame] = {}
+        # 槽位缓存：(trade_date, ts_code) → (slot_index, 本写者写在该槽的 seq)。
+        # 槽位布局下同一个 key 永远落同一格，只要该格 seq 仍是我们写的那个就无需
+        # 再扫/再解码（5000 行/轮，每行一次探测就是热路径）。
+        self._slots: dict[tuple[int, str], tuple[int, int]] = {}
+        # 恒定不变的帧字段：预编码，避免每帧两次 uuid.UUID 解析。
+        self._release_bytes = segments.uuid_bytes(release_id)
+        self._task_bytes = segments.uuid_bytes(task_id)
+        self._strategy_bytes = segments.encode_text(strategy_id, 24)
         self._last_resend = self._clock()
         self._last_touch = self._clock()
         self.stats = ScoreWriterStats(last_seq=self._seq)
@@ -134,56 +142,106 @@ class ScoreWriter:
         )
         self._write(frame)
         self._latest[(trade_date, ts_code)] = frame
+        self._touch()
         self.stats.frames_written += 1
         self.stats.last_seq = self._seq
         return frame
 
+    def append_many(self, rows: list[dict]) -> list[segments.ScoreFrame]:
+        """一次写入一轮结果。
+
+        语义与对每行调一次 `append()` 完全一致（同 seq 递增、同 seqlock 写、
+        `_latest` 同祥更新），只是把恒定字段预编码并把 mtime touch 提一次。
+        """
+        frames: list[segments.ScoreFrame] = []
+        if not rows:
+            return frames
+        for row in rows:
+            produced_at = row.get("produced_at")
+            if produced_at is None:
+                produced_at = self._now_ms()
+            self._seq += 1
+            frame = segments.ScoreFrame(
+                seq=self._seq,
+                flags=row.get("flags", 1),
+                trade_date=row["trade_date"],
+                ts_code=row["ts_code"],
+                score=row["score"],
+                seal_prob=row.get("seal_prob", 0.0),
+                input_ts=row.get("input_ts", 0),
+                produced_at=produced_at,
+                release_id=self.release_id,
+                task_id=self.task_id,
+                strategy_id=self.strategy_id,
+            )
+            self._write(frame)
+            self._latest[(frame.trade_date, frame.ts_code)] = frame
+            frames.append(frame)
+        self._touch()
+        self.stats.frames_written += len(frames)
+        self.stats.last_seq = self._seq
+        return frames
+
     def extend(self, rows: list[dict]) -> list[segments.ScoreFrame]:
-        return [self.append(**row) for row in rows]
+        return self.append_many(rows)
 
     def _write(self, frame: segments.ScoreFrame) -> None:
         if self.header.slot_layout:
             self._write_slot(frame)
         else:
             self._write_append(frame)
-        self._touch()
+
+    def _pack(self, frame: segments.ScoreFrame) -> bytes:
+        return segments.pack_frame_cached(
+            frame,
+            release=self._release_bytes,
+            task=self._task_bytes,
+            strategy=self._strategy_bytes,
+        )
 
     def _write_append(self, frame: segments.ScoreFrame) -> None:
         index = (frame.seq - self.header.base_seq) % self.header.capacity
         offset = segments.frame_offset(index)
-        self._mm[offset : offset + segments.SCORE_FRAME_SIZE] = segments.pack_frame(frame)
+        self._mm[offset : offset + segments.SCORE_FRAME_SIZE] = self._pack(frame)
 
     def _write_slot(self, frame: segments.ScoreFrame) -> None:
-        offset = segments.frame_offset(self._locate_slot(frame))
-        raw = segments.pack_frame(frame)
+        index = self._locate_slot(frame)
+        offset = segments.frame_offset(index)
+        raw = self._pack(frame)
         # seqlock：先把槽位版本清零（读者视为空槽），写 payload，最后写 seq。
         # x86 TSO 下读者看到非零 seq 时 payload 已写完；半写的槽位会被跳过。
         self._mm[offset : offset + _SEQ.size] = b"\x00" * _SEQ.size
         self._mm[offset + _SEQ.size : offset + segments.SCORE_FRAME_SIZE] = raw[_SEQ.size :]
         self._mm[offset : offset + _SEQ.size] = raw[:_SEQ.size]
+        self._slots[(frame.trade_date, frame.ts_code)] = (index, frame.seq)
 
     def _locate_slot(self, frame: segments.ScoreFrame) -> int:
         """找到该 key 的槽位：同 key 原地覆盖，空槽/旧交易日槽可占用，否则线性探测。"""
+        key = (frame.trade_date, frame.ts_code)
+        cached = self._slots.get(key)
+        if cached is not None:
+            index, written_seq = cached
+            try:
+                seq = _SEQ.unpack_from(self._mm, segments.frame_offset(index))[0]
+            except struct.error:  # pragma: no cover - 段被外部截断
+                seq = 0
+            if seq == written_seq:  # 本写者最后写的那帧还在，槽位就是它
+                return index
+            self._slots.pop(key, None)
         capacity = self.header.capacity
         start = segments.slot_index(frame.ts_code, capacity)
         for step in range(min(capacity, SLOT_PROBE_LIMIT)):
             index = (start + step) % capacity
             offset = segments.frame_offset(index)
             try:
-                seq = _SEQ.unpack(self._mm[offset : offset + _SEQ.size])[0]
-            except struct.error:  # pragma: no cover - 段被外部截断
-                seq = 0
-            if seq == 0:
-                return index
-            try:
-                current = segments.unpack_frame(
-                    self._mm[offset : offset + segments.SCORE_FRAME_SIZE]
-                )
+                seq, trade_date, ts_code = segments.peek_frame_key(self._mm, offset)
             except segments.SegmentFormatError:
                 return index
-            if current.ts_code == frame.ts_code and current.trade_date == frame.trade_date:
+            if seq == 0:
                 return index
-            if current.trade_date != frame.trade_date:
+            if ts_code == frame.ts_code and trade_date == frame.trade_date:
+                return index
+            if trade_date != frame.trade_date:
                 # 旧交易日的槽位不再需要，直接复用（不再为跨日新增容量）。
                 return index
         raise ScoreWriterError(
@@ -217,6 +275,7 @@ class ScoreWriter:
             self._write(resent)
             self._latest[(resent.trade_date, resent.ts_code)] = resent
             count += 1
+        self._touch()
         self.stats.resends += 1
         self.stats.last_seq = self._seq
         return count

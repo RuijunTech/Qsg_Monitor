@@ -167,19 +167,22 @@ class InferencePipeline:
             self.stats.last_error = "；".join(result.errors)
             logger.warning("推理输出异常：%s", self.stats.last_error)
         now = self._now_ms()
-        for row in result.rows:
-            trade_date = row.trade_date or self.config.trade_date
-            if not trade_date:
-                trade_date = int(time.strftime("%Y%m%d"))
-            input_ts = 0
-            self.writer.append(
-                trade_date=trade_date,
-                ts_code=row.ts_code,
-                score=row.score,
-                seal_prob=row.seal_prob,
-                input_ts=input_ts,
-                produced_at=now,
-            )
+        # 一轮几千行：批量写（恒定字段预编码 + 槽位缓存 + mtime 只 touch 一次），
+        # 逐条 append 的语义完全一致。
+        self.writer.append_many(
+            [
+                {
+                    "trade_date": row.trade_date or self.config.trade_date
+                    or int(time.strftime("%Y%m%d")),
+                    "ts_code": row.ts_code,
+                    "score": row.score,
+                    "seal_prob": row.seal_prob,
+                    "input_ts": 0,
+                    "produced_at": now,
+                }
+                for row in result.rows
+            ]
+        )
         self.stats.output_rows += len(result.rows)
         return result
 

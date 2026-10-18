@@ -65,9 +65,12 @@ FLAG_VALID = 0x1
 
 _HEADER = struct.Struct("<4sIIIIQ16sQI8x")
 _FRAME = struct.Struct("<QII16sffqq16s16s24s16x")
+# 帧头前缀（seq/flags/trade_date/ts_code）——槽位探测只看这几项
+_FRAME_KEY = struct.Struct("<QII16s")
 
 assert _HEADER.size == SCORE_HEADER_SIZE
 assert _FRAME.size == SCORE_FRAME_SIZE
+assert _FRAME_KEY.size <= SCORE_FRAME_SIZE
 
 
 class SegmentFormatError(ValueError):
@@ -258,6 +261,42 @@ def pack_frame(frame: ScoreFrame) -> bytes:
         uuid_bytes(frame.task_id),
         encode_text(frame.strategy_id, 24),
     )
+
+
+def pack_frame_cached(
+    frame: ScoreFrame, *, release: bytes, task: bytes, strategy: bytes
+) -> bytes:
+    """与 `pack_frame` 逐字节相同，但 UUID/策略串由调用方预先编码。
+
+    写者每轮要写几千帧，其中 `release_id`/`task_id`/`strategy_id` 恒定不变；
+    每帧都 `uuid.UUID(...)` 解析两次是纯浪费（实测每轮 ~30ms）。
+    """
+    return _FRAME.pack(
+        frame.seq,
+        frame.flags,
+        frame.trade_date,
+        encode_text(frame.ts_code, 16),
+        frame.score,
+        frame.seal_prob,
+        frame.input_ts,
+        frame.produced_at,
+        release,
+        task,
+        strategy,
+    )
+
+
+def peek_frame_key(buffer, offset: int = 0) -> tuple[int, int, str]:
+    """只解析帧头的 `(seq, trade_date, ts_code)`，不解 UUID/浮点。
+
+    写者探测槽位时只需要这三项；`unpack_frame` 每格都建 `ScoreFrame` 并解析
+    两个 UUID，在几千行/轮的写入路径上是热点。
+    """
+    try:
+        seq, _flags, trade_date, ts_code = _FRAME_KEY.unpack_from(buffer, offset)
+    except struct.error as exc:  # pragma: no cover - 段被外部截断
+        raise SegmentFormatError("帧被截断") from exc
+    return seq, trade_date, decode_text(bytes(ts_code))
 
 
 def unpack_frame(buffer: bytes, offset: int = 0) -> ScoreFrame:
