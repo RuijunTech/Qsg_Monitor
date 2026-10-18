@@ -145,6 +145,7 @@ def cancel(
         # 先停链再改指针：停之前段还在被写，删了会丢帧
         purged = supervisor_ops.discard_candidate(task_id)
         runtime_state.clear_candidate(conn, keep_active_task=True)
+        runtime_state.restore_active_task_id(conn)
     _audit(
         conn,
         action="task.cancel",

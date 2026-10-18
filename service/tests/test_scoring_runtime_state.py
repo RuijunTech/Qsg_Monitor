@@ -35,12 +35,31 @@ def test_set_and_clear_candidate(control_conn):
     assert cleared.candidate_release_id is None
     assert cleared.active_task_id is None
     assert cleared.candidate_factor_segment is None
+    # 候选意图作废后 desired 必须回落到现役版本（否则 purge 保护会误判）
+    assert cleared.desired_release_id == cleared.actual_release_id
 
 
 def test_clear_candidate_keep_task(control_conn):
     rs.set_candidate(control_conn, task_id=TASK, release_id=REL2)
     cleared = rs.clear_candidate(control_conn, keep_active_task=True)
     assert cleared.active_task_id == TASK
+
+
+def test_clear_candidate_reverts_desired_to_actual(control_conn):
+    """取消/失败后 desired 回落到现役版本（否则 _is_active_success 失效）。"""
+    rs.set_candidate(
+        control_conn,
+        task_id=TASK,
+        release_id=REL1,
+        factor_segment="qsg_factors_main_task-11111111",
+        score_segment="qsg_score_main_task-11111111_1",
+    )
+    rs.activate(control_conn, release_id=REL1, task_id=TASK)
+    rs.set_candidate(control_conn, task_id=TASK, release_id=REL2)
+    cleared = rs.clear_candidate(control_conn, keep_active_task=True)
+    assert cleared.desired_release_id == REL1
+    assert cleared.actual_release_id == REL1
+    assert cleared.candidate_release_id is None
 
 
 def test_activate_promotes_candidate_and_bumps_sequences(control_conn):
@@ -145,3 +164,38 @@ def test_activate_without_candidate_for_initialization(control_conn):
     assert state.actual_release_id == REL1
     assert state.active_factor_segment == "qsg_factors_main_init"
     assert state.activation_seq == 1
+
+
+def test_restore_active_task_id_points_back_to_active_release(control_conn):
+    """取消候选后 active_task_id 必须回到现役 release 的归属任务。"""
+    control_conn.execute(
+        "INSERT INTO workflow_tasks (task_id, operation, base_release_id, target_release_id,"
+        " status, current_step, parent_task_id, created_by, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "task-live-0001",
+            "upgrade",
+            None,
+            REL1,
+            "SUCCEEDED",
+            None,
+            None,
+            "tester",
+            "2026-10-18T00:00:00Z",
+            "2026-10-18T00:00:01Z",
+        ),
+    )
+    control_conn.commit()
+    rs.activate_without_candidate(
+        control_conn,
+        release_id=REL1,
+        factor_segment="qsg_factors_main_task-live-0001",
+        score_segment="qsg_score_main_task-live-0001_1",
+    )
+    # 新候选任务会把 active_task_id 指过去
+    rs.set_candidate(control_conn, task_id=TASK, release_id=REL2)
+    rs.clear_candidate(control_conn, keep_active_task=True)
+    restored = rs.restore_active_task_id(control_conn)
+    assert restored == "task-live-0001"
+    assert rs.get_runtime_state(control_conn).active_task_id == "task-live-0001"
+    assert rs.get_runtime_state(control_conn).desired_release_id == REL1

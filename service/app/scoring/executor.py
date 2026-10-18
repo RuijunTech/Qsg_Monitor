@@ -127,6 +127,7 @@ def _purge_failed_runtime(conn, task_id: str) -> None:
         from . import runtime_state
 
         runtime_state.clear_candidate(conn, keep_active_task=True)
+        runtime_state.restore_active_task_id(conn)
     except Exception:  # noqa: BLE001
         logger.exception("评分任务 %s：清空候选指针失败", task_id)
     try:

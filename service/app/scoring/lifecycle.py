@@ -160,6 +160,7 @@ def _recover_interrupted_tasks(conn: sqlite3.Connection, result: ScoringStartup)
                 conn, row["task_id"], workflow.INTERRUPTED, current_step=None
             )
             runtime_state.clear_candidate(conn)
+            runtime_state.restore_active_task_id(conn)
             result.warnings.append(
                 f"任务 {row['task_id']} 在 {row['status']} 状态中断，已标记 INTERRUPTED"
             )

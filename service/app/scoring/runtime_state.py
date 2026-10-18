@@ -140,19 +140,58 @@ def set_candidate(
 
 
 def clear_candidate(conn: sqlite3.Connection, *, keep_active_task: bool = False) -> RuntimeState:
-    """清空候选指针（候选失败/取消/超时）。"""
+    """清空候选指针（候选失败/取消/超时）。
+
+    `desired_release_id` 一并回落为 `actual_release_id`：候选意图作废后，
+    期望版本必须重新等于现役版本，否则 `_is_active_success` 会把现役正式链
+    误判为“非期望链路”，purge 保护随之失效（见 chain_registry）。
+    """
     with transaction(conn):
         conn.execute(
             """UPDATE runtime_state
                SET candidate_release_id = NULL,
                    candidate_factor_segment = NULL,
                    candidate_score_segment = NULL,
+                   desired_release_id = actual_release_id,
                    active_task_id = CASE WHEN ? THEN active_task_id ELSE NULL END,
                    updated_at = ?
                WHERE singleton_id = ?""",
             (1 if keep_active_task else 0, _now(), SINGLETON_ID),
         )
     return get_runtime_state(conn)
+
+
+def restore_active_task_id(conn: sqlite3.Connection) -> Optional[str]:
+    """把 `active_task_id` 还原为现役 release 的归属任务（取消/失败收口后调用）。
+
+    `set_candidate` 会把 `active_task_id` 指向候选任务；候选作废后必须回退到
+    `actual_release_id` 对应的成功任务，否则：
+
+    - supervisor autostart 会拿废弃任务去起正式链（lifecycle：`state.active_task_id`）；
+    - `chain_registry._is_active_success` 会对现役链返回 False，purge 保护失效。
+
+    找不到归属任务（例如从未成功切换过）时置 NULL。
+    """
+    row = conn.execute(
+        "SELECT actual_release_id FROM runtime_state WHERE singleton_id = ?",
+        (SINGLETON_ID,),
+    ).fetchone()
+    actual = row[0] if row is not None else None
+    task_id: Optional[str] = None
+    if actual:
+        found = conn.execute(
+            "SELECT task_id FROM workflow_tasks "
+            "WHERE target_release_id = ? AND status = 'SUCCEEDED' "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (actual,),
+        ).fetchone()
+        task_id = found[0] if found is not None else None
+    with transaction(conn):
+        conn.execute(
+            "UPDATE runtime_state SET active_task_id = ?, updated_at = ? WHERE singleton_id = ?",
+            (task_id, _now(), SINGLETON_ID),
+        )
+    return task_id
 
 
 def activate(
