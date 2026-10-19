@@ -1,6 +1,7 @@
 /** 鉴权客户端：token 存取、静默续期、401 兜底跳登录（带 next）。 */
 
-export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8000';
+export { API_BASE } from './apiBase';
+import { API_BASE } from './apiBase';
 
 const ACCESS_KEY = 'access_token';
 const REFRESH_KEY = 'refresh_token';

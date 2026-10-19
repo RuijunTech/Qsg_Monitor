@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { SectorIndex, SectorLeader } from './types';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8000';
+import { API_BASE } from './apiBase';
 
 export function useSectorStream() {
   const [indices, setIndices]   = useState<SectorIndex[]>([]);

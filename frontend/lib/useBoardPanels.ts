@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import type { BoardPanels } from './boardTypes';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8000';
+import { API_BASE } from './apiBase';
 
 /**
  * 订阅看板 SSE 推流：GET /board/first-board-auction/stream，事件名 panels。
