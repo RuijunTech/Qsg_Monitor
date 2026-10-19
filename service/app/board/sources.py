@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import functools
+import itertools
 import logging
 import os
 import sqlite3
@@ -242,6 +243,10 @@ def _scope_cached(fn):
 READ_CACHE_TTL = float(os.getenv("BOARD_READ_CACHE_TTL", "30"))
 _read_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
 _read_cache_lock = threading.Lock()
+# 引擎实例身份：id -> (weakref, 递增 token)。见 `_sector_engine_key`。
+_engine_keys: dict[int, tuple[weakref.ref[Any], int]] = {}
+_engine_key_lock = threading.Lock()
+_engine_key_seq = itertools.count(1)
 
 
 def invalidate_board_reads() -> None:
@@ -286,17 +291,28 @@ def _read_cached(fn=None, *, extra=None):
     return deco(fn) if fn is not None else deco
 
 
-def _sector_engine_key() -> weakref.ReferenceType[Any] | None:
+def _sector_engine_key() -> int | None:
     """题材引擎实例身份：引擎被换掉（重建/切回放）时让市值/股本缓存自然失效。
 
-    用 ``weakref.ref`` 而不是 ``id()``：旧引擎释放后 CPython 可能把同一地址复用给
-    新引擎，``id()`` 会碰撞导致缓存命中旧数据；weakref 在前者已死时按对象身份比较，
-    不会误命中，且不阻止引擎回收。
+    返回递增 token 而不是 ``id(engine)``：旧引擎释放后 CPython 可能把同一地址复用给
+    新引擎，``id`` 会碰撞导致缓存命中旧数据。token 按弱引用关联，对象死了就换号。
+    （引擎本身 unhashable，不能直接把它／``weakref`` 放进缓存键。）
     """
     from ..sector import state as sector_state
 
     engine = getattr(sector_state, "sector_engine", None)
-    return weakref.ref(engine) if engine is not None else None
+    if engine is None:
+        return None
+    with _engine_key_lock:
+        entry = _engine_keys.get(id(engine))
+        if entry is not None and entry[0]() is engine:
+            return entry[1]
+        if len(_engine_keys) > 16:  # 清掉已回收的引擎，避免长跑累积
+            for stale in [k for k, v in _engine_keys.items() if v[0]() is None]:
+                del _engine_keys[stale]
+        token = next(_engine_key_seq)
+        _engine_keys[id(engine)] = (weakref.ref(engine), token)
+        return token
 
 
 def _number(value: Any) -> float | None:
