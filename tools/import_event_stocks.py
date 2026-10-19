@@ -42,6 +42,34 @@ WATER_FILE  = "水位.json"
 MERGE_THRESHOLD   = 0.80   # ≥ 此值：聚合
 SIMILAR_THRESHOLD = 0.65   # ≥ 此值且 < MERGE_THRESHOLD：打标签不合并
 
+#: 上游占位符：拿不到产业链层级时 layer 会写成 "** **" 之类的字面量。
+NULL_LAYER_TOKENS = {"", "-", "--", "—", "－", "/", "null", "none", "n/a", "na"}
+
+
+def normalize_layer(value: str | None) -> str | None:
+    """把占位符 layer 归一化成 NULL（只由星号/空白组成的值视为占位符）。"""
+    text = (value or "").strip()
+    if not text or text.lower() in NULL_LAYER_TOKENS:
+        return None
+    if not text.strip("*＊ \t\r\n"):
+        return None
+    return text
+
+
+def normalize_layer_column(con: sqlite3.Connection) -> int:
+    """回填历史行：把占位符 layer 改成 NULL，返回更新行数。"""
+    layers = con.execute(
+        "SELECT DISTINCT layer FROM event_stocks WHERE layer IS NOT NULL"
+    ).fetchall()
+    updated = 0
+    for (layer,) in layers:
+        if normalize_layer(layer) is None:
+            cur = con.execute(
+                "UPDATE event_stocks SET layer = NULL WHERE layer = ?", (layer,)
+            )
+            updated += cur.rowcount
+    return updated
+
 # ── DDL ───────────────────────────────────────────────────────────────
 DDL = """
 CREATE TABLE IF NOT EXISTS event_stocks (
@@ -267,7 +295,7 @@ def import_to_db(
                     r["name"], r["star_raw"],
                     float(r["star_score"]) if r["star_score"] else None,
                     r["assoc_note"], r["direct_core"],
-                    r["layer"], r["role_tag"], r["industry1"], r["industry2"],
+                    normalize_layer(r["layer"]), r["role_tag"], r["industry1"], r["industry2"],
                     r["market_value"], r["reason"], r["stock_calendar"],
                     r["source_links"],
                     int(prim), is_fup, similar_gid,
@@ -278,6 +306,9 @@ def import_to_db(
                 inserted += 1
             else:
                 skipped += 1
+
+        # 历史行回填：旧版本导入的 "** **" 等占位符也一并归一化成 NULL
+        normalize_layer_column(con)
 
         # 记录导入日志
         con.execute(
@@ -333,11 +364,24 @@ def main() -> None:
     parser.add_argument("--repo",     default=str(REPO_DIR),   help="git 仓库路径")
     parser.add_argument("--no-pull",  action="store_true",     help="跳过 git pull")
     parser.add_argument("--check",    action="store_true",     help="只检查状态，不导入")
+    parser.add_argument("--normalize-only", action="store_true",
+                        help="只把历史行的占位符 layer 归一化为 NULL，不导入")
     parser.add_argument("--dry-run",  action="store_true",     help="只打印聚类结果，不写库")
     args = parser.parse_args()
 
     repo_dir = Path(args.repo)
     db_path  = Path(args.db)
+
+    if args.normalize_only:
+        if not db_path.exists():
+            print(f"数据库不存在: {db_path}")
+            sys.exit(1)
+        con = sqlite3.connect(db_path)
+        with con:
+            normalized = normalize_layer_column(con)
+        con.close()
+        print(f"已把 {normalized} 行的占位符 layer 归一化为 NULL: {db_path}")
+        return
 
     if args.check:
         check_only(repo_dir, db_path)
