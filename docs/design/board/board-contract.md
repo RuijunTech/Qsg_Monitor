@@ -41,7 +41,7 @@
 | # | 列 | 字段 | 产出方（owner） | 载体 / 读取路径 | 更新时机 | 缺失行为 | 按表差异 |
 |---|---|---|---|---|---|---|---|
 | 1 | 时间 | `time` | 聚合层 `seal-signal` 封板状态机（首触/首封边沿 emit） | `immutable.db.stock_status.first_seal_time` / `first_touch_time`；竞价表用 `auction_limit.time` | 状态机 emit 事件信号时（**不是每 tick**；触板未封板标的不落库首触时间，见 §3 缺口） | `null` | **按表**：`time_source=auction` 的两张竞价表取 `auction_limit.time`；`time_source=seal` 的其余 4 表取 `first_seal_time` → `first_touch_time` |
-| 2 | 概念 | `topics` | 题材引擎 `SectorEngine.topic_window`（`kpl_concept_cons` 盘前构建） | 内存 `topic_window` 题材名（候选取前 5）→ 按 hot_num 取前 3 | 盘前构建 + 盘中 tick 标 active | 降级 `events.db.layer` → `service/data/manual_topics.csv`（手工补录，一行一只）；仍无 → `[]` | 6 表相同 |
+| 2 | 概念 | `topics` | 题材引擎 `SectorEngine.topic_window`（`kpl_concept_cons` 盘前构建） | 内存 `topic_window` 题材名（候选取前 5）→ 按 hot_num 取前 3 | 盘前构建 + 盘中 tick 标 active | 手工补录 `service/data/manual_topics.csv`（一行一只，覆盖 `events.db.layer`）→ 降级 `events.db.layer`（占位符如 `** **` 按 NULL，不占概念位、不阻断降级）→ 降级同花顺概念板块 `ths_member`（泛标签过滤，按 `events.reason` 相关度重排，最多 3 个；无概念时用行业）→ 仍无 → `[]` | 6 表相同 |
 | 3 | 异动原因 | `reason` | Tushare `limit_list_ths` 涨停池 / `kpl_list`（盘前落库） | `immutable.db.stock_basic.lu_desc`（启动时取当日，空则回退上一交易日；同日先 `limit_list_ths` 后 `kpl_list`） | 启动时一次 | 降级 `events.db.reason`；仍无 → `null` | 6 表相同 |
 | 4 | 代码 | `code` | 各来源主键派生（ts_code → 6 位） | 各来源 `ts_code` | — | 无代码则整行丢弃 | 6 表相同 |
 | 5 | 名称 | `name` | Tushare `stock_basic`（盘前落库） | `immutable.db.stock_basic.name` | 盘前加载 | 降级 `market_state.stock_names` → `daily_limit.name`；仍无 → 6 位代码 | 6 表相同 |
@@ -478,7 +478,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 | # | 列 | 字段 | 新端点来源 | 时点 |
 |---|---|---|---|---|
 | 1 | 时间 | `time` | 表 `time` = 首次入池时写入的 shm 槽 `tick_time_ns(130)`（之后冻结） | 首次入池 |
-| 2 | 概念 | `topics` | 题材引擎 → 降级 `events.db.layer` → 降级 `manual_topics.csv` | 非 tick |
+| 2 | 概念 | `topics` | 题材引擎 → 手工补录 `manual_topics.csv`（覆盖 events）→ 降级 `events.db.layer`（占位符按 NULL）→ 同花顺概念兜底 | 非 tick |
 | 3 | 异动原因 | `reason` | `stock_basic.lu_desc`（启动落库）→ 降级 `events.db.reason` | 非 tick |
 | 4 | 代码 | `code` | ts_code → 6 位 | — |
 | 5 | 名称 | `name` | `stock_basic` → `market_state` | 非 tick |

@@ -54,7 +54,7 @@
 | `immutable.db.auction_limit` | `time` / `pct_chg` / `amount` / `bid_p` / `upper_limit`（**唯一权威源**） |
 | `immutable.db.stock_basic` → `market_state.stock_names` | `name` |
 | `HistCache.float_mv`（Tushare `daily_basic`） | `float_mv` |
-| `topic_window`（降级 `events.db.layer`） | `topics` |
+| `topic_window`（降级 `events.db.layer` → 同花顺 `ths_member` 概念兜底） | `topics` |
 | `events.db` | `reason` / `news` |
 | `immutable.db.strategy_score`（`strategy_id = 'first_board_auction'`） | `score` / `seal_prob`（M9 前为 `null`） |
 | 聚合层 shm 快照 | `price` / `pct_chg` / `amount`（当日盘中列；见 §0.4） |
@@ -122,7 +122,7 @@
 | # | 列 | 字段 | 产出方（owner） | 载体 / 读取路径 | 更新时机 | 缺失行为 | 按表差异 |
 |---|---|---|---|---|---|---|---|
 | 1 | 时间 | `time` | 聚合层 `seal-signal` 封板状态机（首触/首封边沿 emit） | 当日：shm 快照 `first_seal_time`（封板票）；竞价表用 `auction_limit.time`。历史日期或快照段不可用：`immutable.db.stock_status.first_seal_time` / `first_touch_time` | 状态机 emit 事件信号时（**不是每 tick**；触板未封板标的无首触时间，见 A8 缺口） | `null` | **按表**：`time_source=auction` 的两张竞价表取 `auction_limit.time`；`time_source=seal` 的其余 4 表取 `first_seal_time` → `first_touch_time` |
-| 2 | 概念 | `topics` | 题材引擎 `SectorEngine.topic_window`（`kpl_concept_cons` 盘前构建） | 内存 `topic_window` 题材名（候选取前 5）→ 按 hot_num 取前 3 | 盘前构建 + 盘中 tick 标 active | 降级 `events.db.layer`；仍无 → `[]` | 6 表相同 |
+| 2 | 概念 | `topics` | 题材引擎 `SectorEngine.topic_window`（`kpl_concept_cons` 盘前构建） | 内存 `topic_window` 题材名（候选取前 5）→ 按 hot_num 取前 3 | 盘前构建 + 盘中 tick 标 active | 降级 `events.db.layer` → 同花顺概念兜底；仍无 → `[]` | 6 表相同 |
 | 3 | 异动原因 | `reason` | 外部事件库 `event-stocks-3d` | `events.db.reason`（`main_id = primary_main_id` 或 `main_id IS NULL`，按 `calendar_day` 降序取最新） | 事件库每日/每小时更新 | `null` | 6 表相同 |
 | 4 | 代码 | `code` | 各来源主键派生（ts_code → 6 位） | 各来源 `ts_code` | — | 无代码则整行丢弃 | 6 表相同 |
 | 5 | 名称 | `name` | Tushare `stock_basic`（盘前落库） | `immutable.db.stock_basic.name` | 盘前加载 | 降级 `market_state.stock_names` → `daily_limit.name`；仍无 → 6 位代码 | 6 表相同 |

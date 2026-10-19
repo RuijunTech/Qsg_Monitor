@@ -15,19 +15,22 @@ import functools
 import itertools
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 from ..score.types import STRATEGY_ID_LIMIT_UP_V1
 from ..scoring.cutover import runtime_mode
+from ..topics import normalize_topic
+from .concepts import load_fallback_topics
 
 logger = logging.getLogger(__name__)
 
@@ -470,6 +473,98 @@ def intraday_float_mv(
     return base_mv
 
 
+# ── 流值兜底：HistCache 缺席的票按 ts_code 直查 ─────────────────────────────
+#
+# HistCache 的股票全集由窗口内 `daily` 反推，停牌跨过「近 5 日」窗口、复牌首日
+# 的票会整只缺席（如 300773.SZ：20261008~20261016 停牌，20261019 复牌）。
+# 此时按 ts_code 直查 `daily_basic` 最近一条即可补出流值。
+#
+# 边界：**只补 circ_mv / float_share**（可回溯的慢变量），不回溯 daily 的
+# 涨跌幅/成交额序列（那是「近 N 日」语义，回溯会灌进陈旧涨幅）；也不回写
+# HistCache —— 题材打分（D12 等）的行为完全不变。
+
+_prev_float_memo: dict[tuple[str, str], tuple[float | None, float | None]] = {}
+_prev_float_lock = threading.Lock()
+_prev_float_client: Any = None
+_prev_float_client_lock = threading.Lock()
+
+
+def _get_tushare_client() -> Any:
+    """惰性复用单个 Tushare 客户端（3s 超时：兜底失败不能拖慢看板）。"""
+    global _prev_float_client
+    with _prev_float_client_lock:
+        if _prev_float_client is None:
+            from ..sector.tushare_client import TushareClient, load_token
+
+            _prev_float_client = TushareClient(load_token(), timeout=3.0)
+        return _prev_float_client
+
+
+def _query_prev_float(ts_code: str, day: str) -> tuple[float | None, float | None]:
+    """`daily_basic` 最近一条有效值 → (流通市值 元, 流通股本 股)。
+
+    失败（无 token / 网络 / 无数据）一律返回 (None, None)：兜底失败等价于没有兜底。
+    """
+    try:
+        start = (datetime.strptime(day, "%Y%m%d") - timedelta(days=60)).strftime("%Y%m%d")
+        rows = _get_tushare_client().fetch(
+            "daily_basic",
+            {"ts_code": ts_code, "start_date": start, "end_date": day},
+            "ts_code,trade_date,circ_mv,float_share",
+        )
+    except Exception as exc:  # noqa: BLE001 - 兜底链路不得影响看板
+        logger.warning("board: 兜底取 %s 流通市值失败（%s）", ts_code, exc)
+        return (None, None)
+    for row in sorted(rows, key=lambda r: str(r.get("trade_date") or ""), reverse=True):
+        circ_mv = _number(row.get("circ_mv"))
+        share = _number(row.get("float_share"))
+        if (circ_mv and circ_mv > 0) or (share and share > 0):
+            return (
+                circ_mv * WAN_YUAN if circ_mv and circ_mv > 0 else None,
+                share * WAN_YUAN if share and share > 0 else None,
+            )
+    return (None, None)
+
+
+def load_prev_float(
+    ts_code: str, day: str | None = None
+) -> tuple[float | None, float | None]:
+    """HistCache 无此票时的流值兜底，按 `(ts_code, 自然日)` 永久 memo。"""
+    day = day or today()
+    key = (ts_code, day)
+    with _prev_float_lock:
+        if key in _prev_float_memo:
+            return _prev_float_memo[key]
+    value = _query_prev_float(ts_code, day)
+    with _prev_float_lock:
+        _prev_float_memo[key] = value
+    return value
+
+
+def with_float_fallback(
+    float_mv: dict[str, float],
+    float_shares: dict[str, float],
+    codes: Iterable[str],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """给 HistCache 缺席的代码补 circ_mv / float_share（只服务看板「流值」列）。
+
+    两个入参是 `_read_cached` 的共享对象（调用方只读），只在确实缺票时复制。
+    """
+    if os.getenv("BOARD_FLOAT_FALLBACK", "1") == "0":
+        return float_mv, float_shares
+    missing = [c for c in codes if c not in float_mv and c not in float_shares]
+    if not missing:
+        return float_mv, float_shares
+    mv, shares = dict(float_mv), dict(float_shares)
+    for ts_code in dict.fromkeys(missing):  # 去重保序：同表内可能出现重复代码
+        base_mv, share = load_prev_float(ts_code)
+        if base_mv:
+            mv[ts_code] = base_mv
+        if share:
+            shares[ts_code] = share
+    return mv, shares
+
+
 @_scope_cached
 @_read_cached(extra=_sector_engine_key)
 def load_prev_amount() -> dict[str, float]:
@@ -654,7 +749,7 @@ def group_metrics(
 
 # ── 题材 / 事件 ───────────────────────────────────────────────────────────────
 
-# 手工补录（最后一级兜底）：仅当 topic_window 与 events.db 都没有概念时才读。
+# 手工补录：命中即覆盖 events.db.layer（题材窗口 topic_window 仍是第一优先）。
 # 文件格式 ``ts_code,topic``，一行一只；用 mtime/size 作缓存键，改完文件即失效。
 MANUAL_TOPICS_FILE = Path(
     os.getenv(
@@ -674,7 +769,7 @@ def _manual_topics_key() -> tuple[str, int, int]:
 
 @_read_cached(extra=_manual_topics_key)
 def load_manual_topics() -> dict[str, list[str]]:
-    """手工补录的概念（最后一级兜底）。返回 ``{ts_code: [topic]}``。"""
+    """手工补录的概念（覆盖 events.db.layer）。返回 ``{ts_code: [topic]}``。"""
     try:
         with MANUAL_TOPICS_FILE.open("r", encoding="utf-8-sig", newline="") as f:
             rows = list(csv.reader(f))
@@ -809,7 +904,7 @@ def load_event_contexts(ts_codes: Iterable[str]) -> dict[str, dict[str, Any]]:
         for data in code_rows:  # 按 calendar_day 降序，先到即最新
             if context["reason"] and context["news"] and len(context["topics"]) >= 3:
                 break  # 该标的字段已取满
-            layer = str(data.get("layer") or "").strip()
+            layer = normalize_topic(data.get("layer"))
             if layer and layer not in context["topics"] and len(context["topics"]) < 3:
                 context["topics"].append(layer)
             if context["reason"] is None and data.get("reason"):
@@ -886,6 +981,26 @@ def load_strategy_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
 # ── 汇总 ──────────────────────────────────────────────────────────────────────
 
 
+def rank_topics_by_reason(topics: list[str], reason: str | None) -> list[str]:
+    """按 events.reason 把命中的兜底概念排到前面（稳定排序，不增删概念）。
+
+    同花顺板块归属较宽（如 PCB 厂也会挂“商业航天”），而 events.reason 是当日
+    更贴近的题材描述。只在兜底来源上做重排，KPL/手工补录保持原顺序。
+    """
+    text = str(reason or "").strip()
+    if not text or not topics:
+        return topics
+    tokens = [t for t in re.split(r"[+/、,，;；:：\s]+", text) if len(t) >= 2]
+
+    def hit(name: str) -> bool:
+        base = name.replace("概念", "").replace("板块", "").replace("精选", "").strip()
+        return bool(base) and (
+            name in text or base in text or any(token in name for token in tokens)
+        )
+
+    return sorted(topics, key=lambda name: 0 if hit(name) else 1)
+
+
 def collect(trade_date: str) -> list[BoardFacts]:
     """汇总当日全部看板事实（关注集合内，逐列取数）。"""
     live = trade_date == today()
@@ -909,6 +1024,8 @@ def collect(trade_date: str) -> list[BoardFacts]:
 
     events = load_event_contexts(watch)
     manual_topics = load_manual_topics()
+    # 同花顺兜底是「当前」板块归属，历史日期不适用（避免把今天的题材贴到旧帧上）。
+    fallback_topics = load_fallback_topics(watch) if live else {}
     facts: list[BoardFacts] = []
     for ts_code in sorted(watch):
         if not ts_code:
@@ -927,6 +1044,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
                 scores,
                 events,
                 manual_topics,
+                fallback_topics,
             )
         )
     return facts
@@ -945,6 +1063,7 @@ def _build_facts(
     scores: dict[str, dict[str, float | None]],
     events: dict[str, dict[str, Any]],
     manual_topics: dict[str, list[str]] | None = None,
+    fallback_topics: dict[str, list[str]] | None = None,
 ) -> BoardFacts:
     """合并单只标的的各来源字段（降级链见 §3）。"""
     prev = prev_limit.get(ts_code, {})
@@ -986,6 +1105,15 @@ def _build_facts(
         """
         return _positive((day_prices.get(ts_code) or {}).get(key))
 
+    reason = lu_desc.get(ts_code) or event.get("reason")
+    topics = (
+        load_topics(ts_code)
+        or (manual_topics or {}).get(ts_code, [])
+        or list(event.get("topics") or [])
+    )
+    if not topics:
+        topics = rank_topics_by_reason((fallback_topics or {}).get(ts_code, []), reason)[:3]
+
     return BoardFacts(
         ts_code=ts_code,
         code=ts_code.split(".")[0],
@@ -1013,12 +1141,8 @@ def _build_facts(
         first_touch_time=first_touch,
         first_seal_time=str(seal.get("first_seal_time") or ""),
         zhaban_count=_int(seal.get("zhaban_count")),
-        topics=(
-            load_topics(ts_code)
-            or list(event.get("topics") or [])
-            or (manual_topics or {}).get(ts_code, [])
-        ),
-        reason=lu_desc.get(ts_code) or event.get("reason"),
+        topics=topics,
+        reason=reason,
         news=event.get("news"),
         strategy_scores=dict(scores.get(ts_code) or {}),
     )

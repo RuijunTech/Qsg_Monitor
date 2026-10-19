@@ -236,8 +236,8 @@ def test_load_manual_topics_missing_file(monkeypatch, tmp_path):
     assert sources.load_manual_topics() == {}
 
 
-def test_collect_topics_fall_back_to_manual_last(monkeypatch, tmp_path):
-    """概念列优先级：topic_window → events.db.layer → manual_topics.csv。"""
+def test_collect_topics_priority_window_manual_events(monkeypatch, tmp_path):
+    """概念列优先级：topic_window → manual_topics.csv（覆盖 events）→ events.db.layer。"""
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
     conn.execute(
@@ -252,14 +252,35 @@ def test_collect_topics_fall_back_to_manual_last(monkeypatch, tmp_path):
     monkeypatch.setattr(sources, "load_manual_topics", lambda: {"000001.SZ": ["手工题材"]})
 
     monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
-    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {"000001.SZ": {"topics": []}})
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {"000001.SZ": {"topics": ["事件题材"]}})
     assert sources.collect(sources.today())[0].topics == ["手工题材"]
 
-    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {"000001.SZ": {"topics": ["事件题材"]}})
-    assert sources.collect(sources.today())[0].topics == ["事件题材"]
-
+    # topic_window 仍是第一优先（手工补录只覆盖 events 降级源）
     monkeypatch.setattr(sources, "load_topics", lambda ts_code: ["KPL题材"])
     assert sources.collect(sources.today())[0].topics == ["KPL题材"]
+
+    # 手工补录缺失时才用 events.db.layer
+    monkeypatch.setattr(sources, "load_manual_topics", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    assert sources.collect(sources.today())[0].topics == ["事件题材"]
+
+
+def test_collect_topics_001232_manual_overrides_stale_event_layers(monkeypatch, tmp_path):
+    """001232：最新事件的 layer 是占位符、旧层是过期产业链层级 → 用手工补录的 PCB概念。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_prev_limit(path, "001232.SZ")
+    db = tmp_path / "events.db"
+    _events_db(db, [
+        ("001232.SZ", "PCB覆铜板电子布涨价链延续", "2026-09-28", "** **", None, None, "m1", "m1"),
+        ("001232.SZ", "旧题材", "2026-09-01", "中游制造", None, None, "m1", "m1"),
+    ])
+    monkeypatch.setattr(sources, "EVENTS_DB", db)
+    monkeypatch.setattr(sources, "load_market_snapshot", lambda: {})
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(sources, "load_manual_topics", lambda: {"001232.SZ": ["PCB概念"]})
+
+    assert _row_for("001232.SZ").topics == ["PCB概念"]
 
 
 def test_collect_prefers_snapshot_amount(monkeypatch, tmp_path):
@@ -338,6 +359,16 @@ def _stub_sources(monkeypatch, snapshot: dict) -> None:
 
 def _row_for(ts_code: str = "000001.SZ"):
     return next(item for item in sources.collect(sources.today()) if item.ts_code == ts_code)
+
+
+def test_collect_falls_back_to_ths_topics(monkeypatch, tmp_path):
+    """KPL / 手工 / events 都没有时，概念列用同花顺兜底。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_prev_limit(path)
+    _stub_sources(monkeypatch, {})
+    monkeypatch.setattr(sources, "load_fallback_topics", lambda codes: {"000001.SZ": ["PCB概念"]})
+
+    assert _row_for().topics == ["PCB概念"]
 
 
 def test_unusable_snapshot_price_does_not_shadow_stock_status(monkeypatch, tmp_path):
@@ -527,6 +558,89 @@ def test_load_float_shares_ignores_non_positive(monkeypatch):
     assert sources.load_float_shares() == {"A.SZ": pytest.approx(1e6)}
 
 
+# ── 流值兜底：HistCache 缺席的票（停牌跨窗口 / 复牌首日）按 ts_code 直查 ──────
+
+
+def test_with_float_fallback_fills_missing_code(monkeypatch):
+    """300773 类票（HistCache 整只缺席）读时补出市值/股本，且不写入共享缓存对象。"""
+    monkeypatch.setenv("BOARD_FLOAT_FALLBACK", "1")
+    mv = {"000001.SZ": 2.24e11}
+    shares = {"000001.SZ": 1.94e10}
+    calls: list[str] = []
+
+    def fake_load(ts_code, day=None):
+        calls.append(ts_code)
+        return (1.479e11, 1.0286e10)
+
+    monkeypatch.setattr(sources, "load_prev_float", fake_load)
+    out_mv, out_shares = sources.with_float_fallback(
+        mv, shares, ["000001.SZ", "300773.SZ", "300773.SZ"]
+    )
+    assert calls == ["300773.SZ"]                       # 只查缺的，且去重
+    assert out_mv["300773.SZ"] == pytest.approx(1.479e11)
+    assert out_shares["300773.SZ"] == pytest.approx(1.0286e10)
+    assert out_mv["000001.SZ"] == pytest.approx(2.24e11)  # 已有值不被覆盖
+    assert "300773.SZ" not in mv                        # 共享缓存对象只读
+    assert "300773.SZ" not in shares
+
+
+def test_with_float_fallback_noop_when_nothing_missing():
+    """全部命中时不复制字典（保持 _read_cached 的共享对象身份）。"""
+    mv = {"000001.SZ": 1.0}
+    shares = {"000001.SZ": 2.0}
+    out_mv, out_shares = sources.with_float_fallback(mv, shares, ["000001.SZ"])
+    assert out_mv is mv and out_shares is shares
+
+
+def test_with_float_fallback_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("BOARD_FLOAT_FALLBACK", "0")
+    monkeypatch.setattr(sources, "load_prev_float", lambda *a, **k: (1.0, 2.0))
+    mv, shares = {}, {}
+    out_mv, out_shares = sources.with_float_fallback(mv, shares, ["300773.SZ"])
+    assert out_mv is mv and out_shares is shares
+
+
+def test_query_prev_float_takes_latest_positive(monkeypatch):
+    """Tushare 万元/万股 → 元/股，且取最近一条有值的行。"""
+    class _Client:
+        def fetch(self, api, params, fields):
+            assert api == "daily_basic"
+            assert params["ts_code"] == "300773.SZ"
+            return [
+                {"trade_date": "20260929", "circ_mv": 1488399.68, "float_share": 102861.07},
+                {"trade_date": "20260930", "circ_mv": 1479142.19, "float_share": 102861.07},
+            ]
+
+    monkeypatch.setattr(sources, "_get_tushare_client", lambda: _Client())
+    mv, shares = sources._query_prev_float("300773.SZ", "20261019")
+    assert mv == pytest.approx(1479142.19 * 1e4)
+    assert shares == pytest.approx(102861.07 * 1e4)
+
+
+def test_query_prev_float_swallows_errors(monkeypatch):
+    """Tushare 失败 → (None, None)，不抛给看板。"""
+    class _Boom:
+        def fetch(self, *a, **k):
+            raise RuntimeError("tushare down")
+
+    monkeypatch.setattr(sources, "_get_tushare_client", lambda: _Boom())
+    assert sources._query_prev_float("300773.SZ", "20261019") == (None, None)
+
+
+def test_load_prev_float_memoizes_per_day(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    def fake_query(ts_code, day):
+        calls.append((ts_code, day))
+        return (1.0, 2.0)
+
+    monkeypatch.setattr(sources, "_query_prev_float", fake_query)
+    monkeypatch.setattr(sources, "_prev_float_memo", {})
+    assert sources.load_prev_float("300773.SZ", "20261019") == (1.0, 2.0)
+    assert sources.load_prev_float("300773.SZ", "20261019") == (1.0, 2.0)
+    assert calls == [("300773.SZ", "20261019")]
+
+
 def test_collect_accepts_strategy_score_rows(monkeypatch, tmp_path):
     """回归：strategy_score 有当日行时 collect() 不得崩。
 
@@ -636,6 +750,17 @@ def test_events_keeps_codes_with_empty_fields(monkeypatch, tmp_path):
     assert sources.load_event_contexts(["000001.SZ"])["000001.SZ"] == {
         "topics": [], "reason": None, "news": None
     }
+
+
+def test_events_placeholder_layer_is_treated_as_missing(monkeypatch, tmp_path):
+    """上游 layer 占位符（** **）按 NULL 处理，不占用概念位。"""
+    db = tmp_path / "events.db"
+    _events_db(db, [
+        ("001232.SZ", "PCB覆铜板电子布涨价链延续", "2026-09-28", "** **", None, "标题", "m1", "m1"),
+        ("001232.SZ", "旧题材", "2026-09-01", "中游制造", None, None, "m1", "m1"),
+    ])
+    monkeypatch.setattr(sources, "EVENTS_DB", db)
+    assert sources.load_event_contexts(["001232.SZ"])["001232.SZ"]["topics"] == ["中游制造"]
 
 
 def test_events_prefers_newest_by_calendar_day(monkeypatch, tmp_path):
@@ -911,3 +1036,16 @@ def test_read_scope_is_per_thread_and_reentrant(monkeypatch):
         sources.load_names("20261016")
 
     assert calls == ["stock_basic", "stock_basic", "stock_basic"]
+
+
+def test_rank_topics_by_reason_boosts_matching_names():
+    topics = ["商业航天", "毫米波雷达", "CPO", "PCB概念", "汽车电子"]
+    assert sources.rank_topics_by_reason(topics, "PCB+AI服务器电源+汽车电子") == [
+        "PCB概念",
+        "汽车电子",
+        "商业航天",
+        "毫米波雷达",
+        "CPO",
+    ]
+    # 无 reason 时保持原顺序
+    assert sources.rank_topics_by_reason(topics, None) == topics

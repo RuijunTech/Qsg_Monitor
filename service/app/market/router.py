@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from . import state as mkt
 from ..sector import state as sector_state
 from ..persistence.snapshot_reader import MarketSnapshotReader
+from ..topics import normalize_topic
 
 router = APIRouter(prefix="/market", tags=["market"])
 
@@ -152,14 +153,49 @@ def _get_name(ts_code: str) -> str:
     return mkt.stock_names.get(ts_code, "") or mkt.prev_limit_up.get(ts_code, {}).get("name", "")
 
 
+def _get_manual_topics(ts_code: str) -> list[str]:
+    """手工补录概念（覆盖 events.db.layer）；读不到时按无补录处理。"""
+    try:
+        from ..board.sources import load_manual_topics
+
+        return load_manual_topics().get(ts_code, [])
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _get_fallback_topics(ts_code: str, reason: str = "") -> list[str]:
+    """同花顺概念兜底（KPL / 手工 / events 都没有时）。"""
+    try:
+        from ..board.concepts import load_fallback_topics
+        from ..board.sources import rank_topics_by_reason
+
+        topics = load_fallback_topics([ts_code]).get(ts_code, [])
+        return rank_topics_by_reason(topics, reason)[:3]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _resolve_topics(
+    ts_code: str, manual: list[str], topics: list[str], reason: str = ""
+) -> list[str]:
+    """概念优先级：手工补录 → events layer → 同花顺兜底。"""
+    if manual:
+        return manual
+    if topics:
+        return topics
+    return _get_fallback_topics(ts_code, reason)
+
+
 def _get_topics_and_news(ts_code: str) -> tuple[list[str], str]:
     """
     从 events.db 查询股票对应的题材和最新新闻。
-    题材：取最近N条中不重复的 layer（产业链层级）
+    题材：优先手工补录（manual_topics.csv），其次 events layer，最后同花顺兜底；
+    占位符（如 "** **"）按 NULL 处理。
     新闻：最近一条高相关度的 topic_name
     """
+    manual = _get_manual_topics(ts_code)
     if not EVENTS_DB.exists():
-        return [], ""
+        return _resolve_topics(ts_code, manual, []), ""
     try:
         con = sqlite3.connect(EVENTS_DB)
         rows = con.execute("""
@@ -171,12 +207,12 @@ def _get_topics_and_news(ts_code: str) -> tuple[list[str], str]:
         """, (ts_code,)).fetchall()
         con.close()
         if not rows:
-            return [], ""
+            return _resolve_topics(ts_code, manual, []), ""
         # 题材：取层级去重，最多3个
         seen: set[str] = set()
         topics: list[str] = []
         for r in rows:
-            layer = (r[4] or "").strip()
+            layer = normalize_topic(r[4])
             if layer and layer not in seen:
                 seen.add(layer)
                 topics.append(layer)
@@ -187,9 +223,10 @@ def _get_topics_and_news(ts_code: str) -> tuple[list[str], str]:
         days = _days_ago(best[1])
         tag  = f"({days}天前)" if days > 3 else ""
         news = f"{best[0][:28]}{tag}"
-        return topics, news
+        # 概念兜底时用同一条事件标题做相关性重排（如 "PCB..." → PCB概念优先）。
+        return _resolve_topics(ts_code, manual, topics, str(best[0] or "")), news
     except Exception:  # noqa: BLE001
-        return [], ""
+        return _resolve_topics(ts_code, manual, []), ""
 
 
 # 兼容旧接口，只取新闻部分
@@ -448,6 +485,14 @@ def list_stocks() -> dict:
     for sym, s in snapshot_map.items():
         if s.get("is_sealed") or s.get("is_one_word") or s.get("seal_state"):
             watch.add(sym)
+
+    # 预热概念兜底（并行查询，避免逐行串行调用本地 API）
+    try:
+        from ..board.concepts import load_fallback_topics
+
+        load_fallback_topics(watch)
+    except Exception:  # noqa: BLE001
+        pass
 
     stocks = [
         _build_stock_row(ts, cache.get(ts), rt_all.get(ts), status_map.get(ts), snapshot_map.get(ts))

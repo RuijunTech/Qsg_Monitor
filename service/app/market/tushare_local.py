@@ -32,6 +32,7 @@ def query_local(
     api_name: str,
     params: dict[str, Any],
     fields: list[str] | None = None,
+    timeout: float | None = None,
 ) -> list[dict]:
     """
     查询 tushare_db 本地 API。
@@ -47,6 +48,8 @@ def query_local(
         查询参数，如 {"trade_date": "20260911", "limit": "U"}
     fields : list[str] | None
         指定返回字段，None 返回全部字段
+    timeout : float | None
+        单次请求超时（秒）；None 用客户端默认值 10s。
 
     Returns
     -------
@@ -58,7 +61,7 @@ def query_local(
     #     body["fields"] = fields
 
     try:
-        resp = _client.post(f"/v1/query/{api_name}", json=body)
+        resp = _client.post(f"/v1/query/{api_name}", json=body, timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
         source = data.get("source", "?")

@@ -15,6 +15,13 @@ import pytest
 from app.scoring import control_db
 
 
+@pytest.fixture(autouse=True)
+def _no_board_fallbacks(monkeypatch):
+    """测试默认关闭看板流值/概念兜底（不触网）；相关用例自行置 `1`。"""
+    monkeypatch.setenv("BOARD_FLOAT_FALLBACK", "0")
+    monkeypatch.setenv("BOARD_TOPIC_FALLBACK", "0")
+
+
 @pytest.fixture()
 def control_conn(tmp_path, monkeypatch):
     """临时控制库 + 临时 runtime 目录（不碰 /nas）。"""

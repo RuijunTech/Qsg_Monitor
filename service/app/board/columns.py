@@ -59,7 +59,7 @@ class ColumnSpec:
 
 COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec("time", "时间", SEAL_SIGNAL, "immutable.db.stock_status.first_seal_time/first_touch_time（竞价表用 auction_limit.time）；触板未封板标的不落库首触时间", per_table=PER_TABLE_TIME),
-    ColumnSpec("topics", "概念", TOPIC_ENGINE, "topic_window 题材名（候选取前 5，按 hot_num 取前 3）", "降级 events.db.layer → service/data/manual_topics.csv（手工补录，一行一只）；仍无 → []（前端显示 -）"),
+    ColumnSpec("topics", "概念", TOPIC_ENGINE, "topic_window 题材名（候选取前 5，按 hot_num 取前 3）", "手工补录 service/data/manual_topics.csv（一行一只，覆盖 events.db.layer）→ 降级 events.db.layer（占位符按 NULL）→ 降级同花顺概念（ths_member，泛标签过滤，按 events.reason 相关度重排，最多 3 个；无概念时用行业）→ 仍无 → []（前端显示 -）"),
     ColumnSpec("reason", "异动原因", LU_DESC, "immutable.db.stock_basic.lu_desc（Tushare limit_list_ths 涨停池 → kpl_list，盘前落库）", "降级 events.db.reason；仍无 → null（前端显示 -）"),
     ColumnSpec("code", "代码", DERIVED_FROM_SOURCE, "各来源 ts_code → 6 位代码", "无代码则整行丢弃"),
     ColumnSpec("name", "名称", STOCK_BASIC, "immutable.db.stock_basic.name", "降级 market_state.stock_names → daily_limit.name；仍无 → 6 位代码"),

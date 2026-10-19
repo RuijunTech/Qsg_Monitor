@@ -689,8 +689,15 @@ def build_rows(
     # 竞价类表不关 auction_limit；其余表才读它
     auction = {} if own_auction else sources.load_auction(trade_date)
     codes = [str(row["ts_code"]) for row in rows]
+    # HistCache 按窗口内 daily 反推全集：停牌跨窗口/复牌首日会整只缺席 → 读时按
+    # ts_code 补一次 daily_basic（只补市值/股本，不回写 HistCache，不影响打分）。
+    float_mv, float_shares = sources.with_float_fallback(float_mv, float_shares, codes)
     events = sources.load_event_contexts(codes)
     manual_topics = sources.load_manual_topics()
+    # 同花顺兜底是「当前」板块归属，历史日期不适用（避免把今天的题材贴到旧帧上）。
+    fallback_topics = (
+        sources.load_fallback_topics(codes) if trade_date == sources.today() else {}
+    )
     # 已入板记档：门槛只决定「能不能新进」，已展示过的不再因跌破门槛而消失
     latch = table not in SEAL_PROB_EXEMPT_TABLES
     admitted = admitted_codes(table, trade_date) if latch else frozenset()
@@ -718,16 +725,20 @@ def build_rows(
         if own_auction and row_pct_chg is None:
             # 竞价窗口内 shm last_price=0 → #6 实时涨幅缺失；按契约 §2 #6 降级用同源的竞价涨幅。
             row_pct_chg = auction_pct
+        reason = lu_desc.get(ts_code) or event.get("reason")
+        topics = (
+            sources.load_topics(ts_code)
+            or manual_topics.get(ts_code, [])
+            or list(event.get("topics") or [])
+        )
+        if not topics:
+            topics = sources.rank_topics_by_reason(fallback_topics.get(ts_code, []), reason)[:3]
         result.append(
             {
                 "row_id": ts_code,
                 "time": row["time"],
-                "topics": (
-                    sources.load_topics(ts_code)
-                    or list(event.get("topics") or [])
-                    or manual_topics.get(ts_code, [])
-                ),
-                "reason": lu_desc.get(ts_code) or event.get("reason"),
+                "topics": topics,
+                "reason": reason,
                 "news": event.get("news"),
                 "code": ts_code.split(".")[0],
                 "name": names.get(ts_code) or ts_code.split(".")[0],
