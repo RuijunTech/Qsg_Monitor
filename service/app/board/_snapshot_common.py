@@ -9,10 +9,12 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
 import threading
+from pathlib import Path
 from typing import Any
 
 from . import groups, sources
@@ -39,6 +41,22 @@ READ_COLUMNS = "ts_code, time, pct_chg, amount, price, auction_pct, auction_amou
 # 翘板模式除外——其池规则是「触板未封」，与封板概率门槛天然冲突（见 SEAL_PROB_EXEMPT_TABLES）。
 MIN_SEAL_PROB = float(os.getenv("BOARD_MIN_SEAL_PROB", "0.75"))
 SEAL_PROB_EXEMPT_TABLES: frozenset[str] = frozenset({"tipping_mode_snapshot"})
+# 已入板记档（latch，2026-10-19）：门槛只决定「能不能**新进**看板」，
+# 一旦某 (表, ts_code) 上过看板，**不再因概率跌破门槛/缺失而从看板消失**
+# （已展示的数据不能删）。按交易日隔离，默认落盘到 immutable 库同目录。
+ADMITTED_LATCH_ENABLED = os.getenv("BOARD_SEAL_PROB_LATCH", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+# 覆盖记档文件路径（可用 {date} 占位）；空 = `<immutable_db 目录>/board_admitted_<date>.json`
+ADMITTED_PATH = os.getenv("BOARD_ADMITTED_PATH", "").strip()
+
+_admitted_lock = threading.RLock()
+# date -> {table -> {ts_code, ...}}
+_admitted: dict[str, dict[str, set[str]]] = {}
+_ADMITTED_MAX_DATES = 3
 
 
 def is_bj(symbol: str) -> bool:
@@ -556,6 +574,91 @@ def existing_codes(conn: sqlite3.Connection, table: str, trade_date: str) -> set
     return {str(row[0]) for row in conn.execute(f"SELECT ts_code FROM {table} WHERE trade_date = ?", (trade_date,))}
 
 
+# ── 已入板记档（latch）──────────────────────────────────────────────────────
+
+def _admitted_file(trade_date: str) -> Path:
+    if ADMITTED_PATH:
+        return Path(ADMITTED_PATH.format(date=trade_date))
+    return Path(sources.immutable_db_path()).parent / f"board_admitted_{trade_date}.json"
+
+
+def _load_admitted(trade_date: str) -> dict[str, set[str]]:
+    """读该交易日的记档（缺失/损坏都当作空，不影响展示）。"""
+    path = _admitted_file(trade_date)
+    try:
+        with path.open(encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("已入板记档: 读取 %s 失败: %s", path, exc)
+        return {}
+    out: dict[str, set[str]] = {}
+    if isinstance(raw, dict):
+        for table, codes in raw.items():
+            if isinstance(codes, list):
+                out[str(table)] = {str(c) for c in codes}
+    return out
+
+
+def _save_admitted(trade_date: str, data: dict[str, set[str]]) -> None:
+    """落盘（原子替换）；失败只告警——记档是展示优化，不能拖垮看板。"""
+    path = _admitted_file(trade_date)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(
+            json.dumps({t: sorted(c) for t, c in data.items()}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("已入板记档: 写入 %s 失败: %s", path, exc)
+
+
+def _admitted_for(trade_date: str) -> dict[str, set[str]]:
+    """该交易日的记档（惰性加载，进程内缓存；按日隔离，末日淘汰）。"""
+    with _admitted_lock:
+        got = _admitted.get(trade_date)
+        if got is not None:
+            return got
+        data = _load_admitted(trade_date)
+        if len(_admitted) >= _ADMITTED_MAX_DATES:
+            _admitted.pop(next(iter(_admitted)), None)
+        _admitted[trade_date] = data
+        return data
+
+
+def admitted_codes(table: str, trade_date: str) -> frozenset[str]:
+    """该表当日**已经上过看板**的代码（门槛只拦新进，不删已展示）。"""
+    if not ADMITTED_LATCH_ENABLED:
+        return frozenset()
+    data = _admitted_for(trade_date)
+    with _admitted_lock:
+        return frozenset(data.get(table, ()))
+
+
+def admit(table: str, trade_date: str, codes: Any) -> None:
+    """把本次进板的代码记入 latch（有变化才落盘）。"""
+    if not ADMITTED_LATCH_ENABLED:
+        return
+    with _admitted_lock:
+        data = _admitted_for(trade_date)
+        bucket = data.setdefault(table, set())
+        before = len(bucket)
+        bucket.update(str(c) for c in codes)
+        changed = len(bucket) != before
+        snapshot = {t: set(c) for t, c in data.items()} if changed else None
+    if snapshot is not None:
+        _save_admitted(trade_date, snapshot)
+
+
+def reset_admitted_cache() -> None:
+    """清空进程内缓存（测试/日期切换用；不删盘上文件）。"""
+    with _admitted_lock:
+        _admitted.clear()
+
+
 def build_rows(
     table: str,
     trade_date: str,
@@ -588,6 +691,10 @@ def build_rows(
     codes = [str(row["ts_code"]) for row in rows]
     events = sources.load_event_contexts(codes)
     manual_topics = sources.load_manual_topics()
+    # 已入板记档：门槛只决定「能不能新进」，已展示过的不再因跌破门槛而消失
+    latch = table not in SEAL_PROB_EXEMPT_TABLES
+    admitted = admitted_codes(table, trade_date) if latch else frozenset()
+    newly_admitted: list[str] = []
 
     result: list[dict[str, Any]] = []
     for row in rows:
@@ -595,11 +702,11 @@ def build_rows(
         event = events.get(ts_code, {})
         score = scores.get(ts_code, {})
         seal_prob = number(score.get("seal_prob"))
-        if table not in SEAL_PROB_EXEMPT_TABLES and (
-            seal_prob is None or seal_prob < MIN_SEAL_PROB
-        ):
-            # 无封板概率（尚未出分）或低于门槛：不出现在看板。
+        if latch and (seal_prob is None or seal_prob < MIN_SEAL_PROB) and ts_code not in admitted:
+            # 无封板概率（尚未出分）或低于门槛，且从未上过看板 → 不出现在看板。
             continue
+        if latch and ts_code not in admitted:
+            newly_admitted.append(ts_code)
         if own_auction:
             auction_pct = number(row["auction_pct"])
             auction_amount = number(row["auction_amount"])
@@ -641,6 +748,8 @@ def build_rows(
                 "hidden": False,
             }
         )
+    if newly_admitted:
+        admit(table, trade_date, newly_admitted)
     return result
 
 
