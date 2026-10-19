@@ -23,6 +23,19 @@ def _seed_daily_limit(path: str, trade_date: str, limit_times: dict[str, int]) -
     conn.close()
 
 
+def _seed_seal_prob(path: str, trade_date: str, codes: list[str], prob: float = 0.9) -> None:
+    """看板展示门槛（>=75%）测试前置：给指定标的写入封板概率。"""
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO strategy_score "
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES (?,?,?,?,?,?)",
+        [(trade_date, code, "limit_up_v1", 50.0, prob, "2026-09-15T10:00:00+08:00") for code in codes],
+    )
+    conn.commit()
+    conn.close()
+
+
 def _ns(hour: int, minute: int, second: int = 0) -> int:
     return (hour * 3600 + minute * 60 + second) * 1_000_000_000
 
@@ -182,6 +195,7 @@ def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_pa
         "20260915",
         {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
     )
+    _seed_seal_prob(path, "20260915", ["600488.SH"])
     row = first_board_auction.build_rows("20260915")[0]
     assert row["pct_chg"] == 10.07
     assert row["auction_pct"] == 10.07
@@ -286,6 +300,7 @@ def test_build_panels_reuses_board_panels_shape(monkeypatch, tmp_path):
         "20260915",
         {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
     )
+    _seed_seal_prob(path, "20260915", ["600488.SH"])
     result = first_board_auction.build_panels("20260915")
 
     assert result["date"] == "20260915"
@@ -314,6 +329,7 @@ def test_auction_table_uses_own_realtime_auction_columns(monkeypatch, tmp_path):
         "20260915",
         {"600488.SH": _snap(_ns(9, 25), price=5.9, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)},
     )
+    _seed_seal_prob(path, "20260915", ["600488.SH"])
     conn = sqlite3.connect(path)
     conn.execute(
         "INSERT INTO auction_limit (trade_date, ts_code, bid_p, bid_v, upper_limit, time, pre_close, pct_chg, amount) "
@@ -330,7 +346,7 @@ def test_auction_table_uses_own_realtime_auction_columns(monkeypatch, tmp_path):
 
 def test_build_panels_merges_auction_and_intraday(monkeypatch, tmp_path):
     """全量构建合并两个 builder：首板竞价01 + 首板盘中03 同时返回，其余表空。"""
-    _db(monkeypatch, tmp_path)
+    path = _db(monkeypatch, tmp_path)
     monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
 
     from app.board import first_board_intraday
@@ -343,6 +359,7 @@ def test_build_panels_merges_auction_and_intraday(monkeypatch, tmp_path):
         "20260915",
         {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.5e8, bid_p1=11.0, upper_limit=11.0)},
     )
+    _seed_seal_prob(path, "20260915", ["600488.SH", "600001.SH"])
 
     payload = broadcast.build_panels()
     assert payload["date"] == "20260915"
@@ -392,6 +409,7 @@ def test_envelope_group_metrics_use_day_prices_and_row_price(monkeypatch, tmp_pa
         "20260915",
         {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.5e8, bid_p1=11.0, upper_limit=11.0)},
     )
+    _seed_seal_prob(path, "20260915", ["600488.SH", "600001.SH"])
 
     first_group = broadcast.build_panels()["groups"][0]
     metrics = first_group["metrics"]

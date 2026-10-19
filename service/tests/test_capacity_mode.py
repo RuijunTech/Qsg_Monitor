@@ -40,6 +40,19 @@ def _mock_hist(monkeypatch, float_mv: dict, prev_amount: dict) -> None:
     monkeypatch.setattr(sources, "load_prev_amount", lambda: prev_amount)
 
 
+def _seed_seal_prob(path: str, trade_date: str, codes: list[str], prob: float = 0.9) -> None:
+    """看板展示门槛（>=75%）测试前置：给指定标的写入封板概率。"""
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO strategy_score "
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES (?,?,?,?,?,?)",
+        [(trade_date, code, "limit_up_v1", 50.0, prob, "2026-09-15T10:00:00+08:00") for code in codes],
+    )
+    conn.commit()
+    conn.close()
+
+
 def test_schema_creates_capacity_mode_snapshot(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
@@ -86,10 +99,11 @@ def test_writer_ignores_pre_auction_slot(monkeypatch, tmp_path):
 
 
 def test_build_panels_merges_capacity_mode(monkeypatch, tmp_path):
-    _db(monkeypatch, tmp_path)
+    path = _db(monkeypatch, tmp_path)
     _mock_hist(monkeypatch, {"600001.SH": 6e9}, {"600001.SH": 6e8})
     monkeypatch.setattr(sources, "panels_trade_date", lambda: "20260915")
     capacity_mode.update_snapshot("20260915", {"600001.SH": _snap(_ns(10, 0), price=10.7)})
+    _seed_seal_prob(path, "20260915", ["600001.SH"])
 
     payload = broadcast.build_panels()
     tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}

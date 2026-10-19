@@ -35,6 +35,19 @@ def _clear_st():
     _snapshot_common.set_st_codes("", [])
 
 
+def _seed_seal_prob(path: str, trade_date: str, codes: list[str], prob: float = 0.9) -> None:
+    """看板展示门槛（>=75%）测试前置：给指定标的写入封板概率。"""
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO strategy_score "
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES (?,?,?,?,?,?)",
+        [(trade_date, code, "limit_up_v1", 50.0, prob, "2026-09-15T10:00:00+08:00") for code in codes],
+    )
+    conn.commit()
+    conn.close()
+
+
 def test_is_bj():
     assert _snapshot_common.is_bj("830001.BJ")
     assert _snapshot_common.is_bj("430047.BJ")
@@ -101,6 +114,7 @@ def test_build_rows_excludes_bj_and_st(monkeypatch, tmp_path):
     conn.commit()
     conn.close()
     _snapshot_common.set_st_codes("20260915", ["600488.SH"])
+    _seed_seal_prob(path, "20260915", ["600000.SH"])
     rows = first_board_auction.build_rows("20260915")
     assert [r["row_id"] for r in rows] == ["600000.SH"]
     _clear_st()

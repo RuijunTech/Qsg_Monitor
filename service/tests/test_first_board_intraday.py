@@ -23,6 +23,19 @@ def _seed_daily_limit(path: str, trade_date: str, limit_times: dict[str, int]) -
     conn.close()
 
 
+def _seed_seal_prob(path: str, trade_date: str, codes: list[str], prob: float = 0.9) -> None:
+    """看板展示门槛（>=75%）测试前置：给指定标的写入封板概率。"""
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO strategy_score "
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES (?,?,?,?,?,?)",
+        [(trade_date, code, "limit_up_v1", 50.0, prob, "2026-09-15T10:00:00+08:00") for code in codes],
+    )
+    conn.commit()
+    conn.close()
+
+
 def _ns(hour: int, minute: int, second: int = 0) -> int:
     return (hour * 3600 + minute * 60 + second) * 1_000_000_000
 
@@ -109,6 +122,7 @@ def test_build_panels_only_fills_intraday_table(monkeypatch, tmp_path):
         "20260915",
         {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.5e8, upper_limit=11.0)},
     )
+    _seed_seal_prob(path, "20260915", ["600001.SH"])
     result = first_board_intraday.build_panels("20260915")
     assert "market_time" not in result and "session" not in result
     assert [group["id"] for group in result["groups"]] == ["first", "consecutive", "capacity", "news"]
@@ -139,6 +153,7 @@ def test_intraday_rows_take_auction_columns_from_auction_limit(monkeypatch, tmp_
     )
     conn.commit()
     conn.close()
+    _seed_seal_prob(path, "20260915", ["600001.SH"])
 
     result = first_board_intraday.build_panels("20260915")
     rows = {t["id"]: t for group in result["groups"][:3] for t in group["tables"]}["first_board_intraday"]["rows"]

@@ -23,6 +23,19 @@ def _seed_daily_limit(path: str, trade_date: str, limit_times: dict[str, int]) -
     conn.close()
 
 
+def _seed_seal_prob(path: str, trade_date: str, codes: list[str], prob: float = 0.9) -> None:
+    """看板展示门槛（>=75%）测试前置：给指定标的写入封板概率。"""
+    conn = sqlite3.connect(path)
+    conn.executemany(
+        "INSERT INTO strategy_score "
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES (?,?,?,?,?,?)",
+        [(trade_date, code, "limit_up_v1", 50.0, prob, "2026-09-15T10:00:00+08:00") for code in codes],
+    )
+    conn.commit()
+    conn.close()
+
+
 def _ns(hour: int, minute: int, second: int = 0) -> int:
     return (hour * 3600 + minute * 60 + second) * 1_000_000_000
 
@@ -105,6 +118,7 @@ def test_build_panels_merges_consecutive_intraday(monkeypatch, tmp_path):
         "20260915",
         {"600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0)},
     )
+    _seed_seal_prob(path, "20260915", ["600001.SH"])
 
     payload = broadcast.build_panels()
     tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}

@@ -34,6 +34,11 @@ AUCTION_RANGES_SEC = (
 # 快照表的列（各表一致）
 READ_COLUMNS = "ts_code, time, pct_chg, amount, price, auction_pct, auction_amount"
 
+# 展示门槛：只有封板概率（seal_prob，[0,1]）>= 该值的行才进看板。
+# 翘板模式除外——其池规则是「触板未封」，与封板概率门槛天然冲突（见 SEAL_PROB_EXEMPT_TABLES）。
+MIN_SEAL_PROB = float(os.getenv("BOARD_MIN_SEAL_PROB", "0.75"))
+SEAL_PROB_EXEMPT_TABLES: frozenset[str] = frozenset({"tipping_mode_snapshot"})
+
 
 def is_bj(symbol: str) -> bool:
     """北交所标的（ts_code 后缀 ``.BJ``）。board 页不展示北交所，统一用此判据剔除。"""
@@ -365,6 +370,12 @@ def build_rows(
         ts_code = str(row["ts_code"])
         event = events.get(ts_code, {})
         score = scores.get(ts_code, {})
+        seal_prob = number(score.get("seal_prob"))
+        if table not in SEAL_PROB_EXEMPT_TABLES and (
+            seal_prob is None or seal_prob < MIN_SEAL_PROB
+        ):
+            # 无封板概率（尚未出分）或低于门槛：不出现在看板。
+            continue
         if own_auction:
             auction_pct = number(row["auction_pct"])
             auction_amount = number(row["auction_amount"])
@@ -387,7 +398,7 @@ def build_rows(
                 "name": names.get(ts_code) or ts_code.split(".")[0],
                 "pct_chg": row_pct_chg,
                 "score": score.get("score"),
-                "seal_prob": score.get("seal_prob"),
+                "seal_prob": seal_prob,
                 "amount": number(row["amount"]),
                 "float_mv": (
                     sources.intraday_float_mv(
