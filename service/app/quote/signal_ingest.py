@@ -157,6 +157,24 @@ QSG_SCORE_DB = os.getenv(
     "QSG_SCORE_DB", os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
 )
 
+
+def _resolve_factor_poll() -> bool:
+    """因子表轮询开关：``auto`` = 跟随进程内打分开关。
+
+    ``factor_store`` 的唯一消费者是链路三（进程内打分，见 ``_run_score``）。打分关闭时
+    整条链路无人读，轮询（65k 槽扫描 + 每拍解码十几 MB JSON）纯属白工——回放期间还会
+    把 0.5s 心跳卡住几百毫秒。``QSG_FACTOR_POLL=1`` 可强制开启（排查因子落地时用）。
+    """
+    raw = (os.getenv("QSG_FACTOR_POLL") or "auto").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return QSG_SCORE_ENABLED
+
+
+QSG_FACTOR_POLL = _resolve_factor_poll()
+
 # 宿主崩溃自动重启：退避序列（秒）/ 计数窗口 / 窗口内最大次数。
 # 口径与 gate.RESTART_* 一致（决定 4）：链路一（quote-ingest）用同一套预算。
 _FACTOR_RESTART_BACKOFF = RESTART_BACKOFF
@@ -615,6 +633,11 @@ class SignalIngestManager:
             # 等两条段就绪（各自独立，缺一条不阻塞另一条）
             await self._wait_open(self._reader, QUOTE_INGEST_SEGMENT, "quote-ingest")
             await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
+            if not QSG_FACTOR_POLL:
+                logger.info(
+                    "signal ingest: 因子表轮询已关闭（进程内打分未启用），"
+                    "QSG_FACTOR_POLL=1 可强制开启"
+                )
 
             while self._active:
                 await self._maybe_restart_quote_ingest()
@@ -653,6 +676,8 @@ class SignalIngestManager:
             logger.warning("signal ingest: 读信号失败 %s", exc)
 
     async def _poll_factors(self) -> None:
+        if not QSG_FACTOR_POLL:
+            return  # 无消费者（打分关闭）：不扫表、不解码
         self._factor_sync_ok = False
         try:
             # Merge changed slots into factor_store. That store retains the
@@ -762,6 +787,8 @@ class SignalIngestManager:
             pass
 
     async def _drain_factors_once(self) -> None:
+        if not QSG_FACTOR_POLL:
+            return
         try:
             # 收尾同样用增量：未变化的槽已在 _latest 里，无需重读全表。
             table = await asyncio.to_thread(self._factor_reader.read_changed)
@@ -785,7 +812,7 @@ class SignalIngestManager:
             )
             from ..board import state as board_state
             from ..board import sources as board_sources
-            from ..board._snapshot_common import market_tick_count, read_snapshots
+            from ..board._snapshot_common import begin_batch, market_tick_count
 
             tick = await asyncio.to_thread(market_tick_count)
             if tick >= 0 and tick == self._last_board_tick:
@@ -793,24 +820,31 @@ class SignalIngestManager:
             if tick >= 0:
                 self._last_board_tick = tick
 
-            snapshots = await asyncio.to_thread(read_snapshots)
-            if snapshots:
-                updaters = (
-                    first_board_auction.update_snapshot,
-                    first_board_intraday.update_snapshot,
-                    consecutive_auction.update_snapshot,
-                    consecutive_intraday.update_snapshot,
-                    capacity_mode.update_snapshot,
-                )
-                date = self._date
+            updaters = (
+                first_board_auction.update_snapshot,
+                first_board_intraday.update_snapshot,
+                consecutive_auction.update_snapshot,
+                consecutive_intraday.update_snapshot,
+                capacity_mode.update_snapshot,
+            )
+            date = self._date
 
-                def _update_tables() -> None:
-                    # 5 张表共用一次取数（名称/昨涨停/得分等，见 sources.read_scope）
-                    with board_sources.read_scope():
+            def _update_tables() -> int:
+                # 一轮 5 张表共用：列式读 shm（不组装逐槽 dict）+ 共享列只算一次 +
+                # 一个连接、一次 commit（见 begin_batch）。返回写入行数。
+                with board_sources.read_scope():
+                    batch = begin_batch(date)
+                    try:
+                        if not batch.rows:
+                            return 0
                         for updater in updaters:
-                            updater(date, snapshots)
+                            updater(date, batch)
+                        batch.commit()
+                        return len(batch.rows)
+                    finally:
+                        batch.close()
 
-                await asyncio.to_thread(_update_tables)
+            if await asyncio.to_thread(_update_tables):
                 board_state.bump()  # 通知广播：看板数据已变
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 策略表快照更新失败 %s", exc)

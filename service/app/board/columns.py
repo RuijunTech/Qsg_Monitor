@@ -25,15 +25,15 @@ PREV_LIMIT = "Tushare limit_list_d（盘前落库）"
 STOCK_BASIC = "Tushare stock_basic（盘前落库）"
 DAILY_BASIC = "Tushare daily_basic 日频"
 AUCTION_SNAPSHOT = "09:25 竞价快照（auction_limit）"
-STRATEGY_TASK = "策略计算任务（当前 limit_up_v1）→ ScoreEngine"
+STRATEGY_TASK = "策略计算任务（runner / 旧进程内 limit_up_v1）"
 DERIVED_FROM_SOURCE = "各来源主键派生（ts_code → 6 位）"
 
 # 按表差异标注（与 docs/design/board/board-contract.md §2「按表差异」列一致）
 SAME_FOR_ALL_TABLES = "6 表相同"
 PER_TABLE_TIME = "按表：time_source=auction 的竞价表取 auction_limit.time；time_source=seal 的其余 4 表取 first_seal_time → first_touch_time"
 PER_TABLE_PCT_CHG = "按表：仅 time_source=auction 的竞价表在盘中值缺失时降级用 auction_pct；盘中表保持 null"
-PER_TABLE_SCORE = "6 表共用：读取 strategy_id=limit_up_v1 的同一策略打分"
-PER_TABLE_SEAL_PROB = "6 表共用：与 score 同一 limit_up_v1 行"
+PER_TABLE_SCORE = "6 表共用：runner 模式读 release_id 非空行（取最新 activation_seq）；in_process 模式读 strategy_id=limit_up_v1"
+PER_TABLE_SEAL_PROB = "6 表共用：与 score 同一来源行"
 
 
 @dataclass(frozen=True)
@@ -59,13 +59,13 @@ class ColumnSpec:
 
 COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec("time", "时间", SEAL_SIGNAL, "immutable.db.stock_status.first_seal_time/first_touch_time（竞价表用 auction_limit.time）；触板未封板标的不落库首触时间", per_table=PER_TABLE_TIME),
-    ColumnSpec("topics", "概念", TOPIC_ENGINE, "topic_window 题材名（候选取前 5，按 hot_num 取前 3）", "降级 events.db.layer；仍无 → []（前端显示 -）"),
+    ColumnSpec("topics", "概念", TOPIC_ENGINE, "topic_window 题材名（候选取前 5，按 hot_num 取前 3）", "降级 events.db.layer → service/data/manual_topics.csv（手工补录，一行一只）；仍无 → []（前端显示 -）"),
     ColumnSpec("reason", "异动原因", LU_DESC, "immutable.db.stock_basic.lu_desc（Tushare limit_list_ths 涨停池 → kpl_list，盘前落库）", "降级 events.db.reason；仍无 → null（前端显示 -）"),
     ColumnSpec("code", "代码", DERIVED_FROM_SOURCE, "各来源 ts_code → 6 位代码", "无代码则整行丢弃"),
     ColumnSpec("name", "名称", STOCK_BASIC, "immutable.db.stock_basic.name", "降级 market_state.stock_names → daily_limit.name；仍无 → 6 位代码"),
     ColumnSpec("pct_chg", "涨幅", AGGREGATION_INTRADAY, "shm 快照 pct_chg（仅当日、每 tick）；无快照或无可用价时回落 immutable.db.stock_status.pct_chg（封板事件时点值）", "竞价表降级同源的竞价涨幅；否则 null", PER_TABLE_PCT_CHG),
-    ColumnSpec("score", "得分", STRATEGY_TASK, "immutable.db.strategy_score.score（strategy_id=limit_up_v1）", per_table=PER_TABLE_SCORE),
-    ColumnSpec("seal_prob", "封板概率", STRATEGY_TASK, "immutable.db.strategy_score.seal_prob（strategy_id=limit_up_v1）", per_table=PER_TABLE_SEAL_PROB),
+    ColumnSpec("score", "得分", STRATEGY_TASK, "immutable.db.strategy_score.score（runner：release_id 非空；in_process：strategy_id=limit_up_v1）", per_table=PER_TABLE_SCORE),
+    ColumnSpec("seal_prob", "封板概率", STRATEGY_TASK, "immutable.db.strategy_score.seal_prob（与 score 同一来源行）", per_table=PER_TABLE_SEAL_PROB),
     ColumnSpec("amount", "金额", MARKET_SNAPSHOT, "shm 快照槽 amount（tick acc_turover，元，仅当日）", "null（历史日期无快照 → null）"),
     ColumnSpec("float_mv", "流值", DAILY_BASIC,
                "当日：daily_basic.float_share × 最新价 现算（circ_mv 盘中未发布）；无股本/无现价回落基准日 circ_mv；历史日期用当日 circ_mv（万元 → 元）"),

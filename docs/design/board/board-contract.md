@@ -41,13 +41,13 @@
 | # | 列 | 字段 | 产出方（owner） | 载体 / 读取路径 | 更新时机 | 缺失行为 | 按表差异 |
 |---|---|---|---|---|---|---|---|
 | 1 | 时间 | `time` | 聚合层 `seal-signal` 封板状态机（首触/首封边沿 emit） | `immutable.db.stock_status.first_seal_time` / `first_touch_time`；竞价表用 `auction_limit.time` | 状态机 emit 事件信号时（**不是每 tick**；触板未封板标的不落库首触时间，见 §3 缺口） | `null` | **按表**：`time_source=auction` 的两张竞价表取 `auction_limit.time`；`time_source=seal` 的其余 4 表取 `first_seal_time` → `first_touch_time` |
-| 2 | 概念 | `topics` | 题材引擎 `SectorEngine.topic_window`（`kpl_concept_cons` 盘前构建） | 内存 `topic_window` 题材名（候选取前 5）→ 按 hot_num 取前 3 | 盘前构建 + 盘中 tick 标 active | 降级 `events.db.layer`；仍无 → `[]` | 6 表相同 |
+| 2 | 概念 | `topics` | 题材引擎 `SectorEngine.topic_window`（`kpl_concept_cons` 盘前构建） | 内存 `topic_window` 题材名（候选取前 5）→ 按 hot_num 取前 3 | 盘前构建 + 盘中 tick 标 active | 降级 `events.db.layer` → `service/data/manual_topics.csv`（手工补录，一行一只）；仍无 → `[]` | 6 表相同 |
 | 3 | 异动原因 | `reason` | Tushare `limit_list_ths` 涨停池 / `kpl_list`（盘前落库） | `immutable.db.stock_basic.lu_desc`（启动时取当日，空则回退上一交易日；同日先 `limit_list_ths` 后 `kpl_list`） | 启动时一次 | 降级 `events.db.reason`；仍无 → `null` | 6 表相同 |
 | 4 | 代码 | `code` | 各来源主键派生（ts_code → 6 位） | 各来源 `ts_code` | — | 无代码则整行丢弃 | 6 表相同 |
 | 5 | 名称 | `name` | Tushare `stock_basic`（盘前落库） | `immutable.db.stock_basic.name` | 盘前加载 | 降级 `market_state.stock_names` → `daily_limit.name`；仍无 → 6 位代码 | 6 表相同 |
 | 6 | 涨幅 | `pct_chg` | 聚合层（shm 快照实时值 / `seal-signal` 事件时点值） | shm 快照 `pct_chg`（仅当日、每 tick）；无快照或无可用价时回落 `immutable.db.stock_status.pct_chg` | 每 tick（快照）/ 状态机 emit（事件时点值） | 竞价表降级用同源的 `auction_pct`；否则 `null` | **按表**：仅 `time_source=auction` 的两张竞价表降级用 `auction_pct`；`time_source=seal` 的 4 张盘中表保持 `null`（不编造） |
-| 7 | 得分 | `score` | **策略计算任务**（当前 `limit_up_v1`） | `ScoreEngine` → `immutable.db.strategy_score.score` | 每 `QSG_SCORE_INTERVAL` 一轮 | `null`（**不编造**） | **6 表共用**：均读取 `strategy_id='limit_up_v1'` 的同一策略分数 |
-| 8 | 封板概率 | `seal_prob` | **策略计算任务**（当前 `limit_up_v1`） | `ScoreEngine` → `immutable.db.strategy_score.seal_prob` | 同上 | `null`（**不编造**） | **6 表共用**：与 `score` 同一 `limit_up_v1` 行 |
+| 7 | 得分 | `score` | **策略计算任务**（runner / 旧进程内 `limit_up_v1`） | `immutable.db.strategy_score.score`（runner：`release_id` 非空；in_process：`strategy_id='limit_up_v1'`） | 每轮打分产出 | `null`（**不编造**） | **6 表共用**：同一生效链路的结果；runner 模式同一代码多行时取 `activation_seq` 最新 |
+| 8 | 封板概率 | `seal_prob` | **策略计算任务**（同上） | `immutable.db.strategy_score.seal_prob`（与 `score` 同一来源行） | 同上 | `null`（**不编造**） | **6 表共用**：与 `score` 同一行 |
 | 9 | 金额 | `amount` | 行情 tick `acc_turover`（累计成交额） | 聚合层 `MarketSnapshotStore` 快照槽 `amount` → `snapshot_reader` | 每 tick（仅当日有快照） | `null`（历史日期无快照） | 6 表相同 |
 | 10 | 流值 | `float_mv` | Tushare `daily_basic`（HTTP API，盘前拉取；`circ_mv` 万元 / `float_share` 万股） | **当日**：`HistCache.data[*].float_share` × 最新价（`circ_mv` 盘中未发布）；无股本/无现价回落基准日 `circ_mv`；**历史日期**：当日 `circ_mv`（均换算为元） | 盘前加载（回放按回放日重建） | 无股本且无 `circ_mv` → `null` | 6 表相同 |
 | 11 | 最新价 | `price` | 聚合层（shm 快照实时值 / `seal-signal` 事件时点值） | shm 快照 `price`（仅当日、每 tick）；无快照或无可用价时回落 `immutable.db.stock_status.price` | 每 tick（快照）/ 状态机 emit（事件时点值） | 非正价格按缺失处理 → `null` | 6 表相同 |
@@ -115,9 +115,11 @@
 
 ## 3. 6 张策略表的归属口径
 
-6 张表是 **6 个展示 / 归属池**，不再等价于 6 个打分策略。2026-10-10 决策：当前只有一个策略
-`limit_up_v1`，6 张表的 `score / seal_prob` 共用该策略结果，不伪造表级 `strategy_id`。标的池仍由
-`board/groups.py` 的规则产出；未来出现真实多策略时，再为每张表引入独立策略输出。
+6 张表是 **6 个展示 / 归属池**，不再等价于 6 个打分策略。2026-10-10 决策：当前只有一个策略，6 张表的 `score / seal_prob` 共用该策略结果，不伪造表级
+`strategy_id`。读取口径随打分运行时切换：`in_process` 读 `strategy_id='limit_up_v1'`；`runner`
+（旧链路已下线）读 `release_id` 非空的新链路行——`strategy_id` 只是双跑期的命名空间
+（`limit_up_runner` / `limit_up`），不作为看板读取条件。标的池仍由 `board/groups.py` 的规则产出；
+未来出现真实多策略时，再为每张表引入独立策略输出。
 
 | 表 id | 表名 | 分组 | 池规则（替身口径） |
 |---|---|---|---|
@@ -469,7 +471,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 | # | 列 | 字段 | 新端点来源 | 时点 |
 |---|---|---|---|---|
 | 1 | 时间 | `time` | 表 `time` = 首次入池时写入的 shm 槽 `tick_time_ns(130)`（之后冻结） | 首次入池 |
-| 2 | 概念 | `topics` | 题材引擎 → 降级 `events.db.layer` | 非 tick |
+| 2 | 概念 | `topics` | 题材引擎 → 降级 `events.db.layer` → 降级 `manual_topics.csv` | 非 tick |
 | 3 | 异动原因 | `reason` | `stock_basic.lu_desc`（启动落库）→ 降级 `events.db.reason` | 非 tick |
 | 4 | 代码 | `code` | ts_code → 6 位 | — |
 | 5 | 名称 | `name` | `stock_basic` → `market_state` | 非 tick |

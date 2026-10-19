@@ -11,6 +11,11 @@
 `read_all()` 扫全表 → `{(signal, symbol): SignalData dict}`（同 key 只应有一槽）。
 
 为什么不是游标：宿主按 `(signal,symbol)` **原地覆盖**，表即"最新状态"，没有增量序列。
+
+扫描加速：``ver`` 是等步长（`slot_size`）分布的 u64，用 numpy 的 strided view 一次
+`!=` 比较即可挑出变化的槽（65k 槽 ~0.5ms，纯 Python 逐槽 ``struct.unpack`` 要 ~11ms）。
+seqlock 语义不变：依旧「先快照 ver → 拷贝 key/payload → 再向量化复查 ver」，只有前后
+``ver`` 完全没变（写入落在快照前或拷贝后）的槽才提交。numpy 缺失时自动回退纯 Python 扫描。
 """
 
 from __future__ import annotations
@@ -20,10 +25,14 @@ import logging
 import mmap
 import struct
 import threading
-from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+try:  # numpy 随 pandas 一起进环境；单测/精简环境缺它时退回纯 Python 扫描
+    import numpy as _np
+except ImportError:  # pragma: no cover - 取决于部署环境
+    _np = None
 
 MAGIC = 0x46534131
 HEADER_SIZE = 16
@@ -43,7 +52,9 @@ class FactorTableReader:
         # 增量读取缓存：slot_index -> 上次**成功解码**的偶数 ver。
         # 段重建（宿主重启）会让 ver 归零，因此 open()/close() 必须清空，
         # 否则新表里 ver 恰好相同的槽会被误判为「未变」而漏读。
+        # numpy 可用时用同一语义的 u64 数组（512KB / 65k 槽），扫描走 C 循环。
         self._seen_ver: dict[int, int] = {}
+        self._seen_vers_np: Any = None
         self._lock = threading.Lock()
 
     def open(self) -> bool:
@@ -61,7 +72,11 @@ class FactorTableReader:
                 self._mm = None
                 return False
             self._slot_count, self._slot_size = slot_count, slot_size
-            self._seen_ver.clear()  # 新段/重开：ver 可能归零，缓存失效
+            # 新段/重开：ver 可能归零，缓存必须失效
+            self._seen_ver.clear()
+            self._seen_vers_np = (
+                _np.zeros(slot_count, dtype=_np.uint64) if _np is not None else None
+            )
             return True
         except (FileNotFoundError, OSError, ValueError, struct.error) as exc:
             logger.debug("factor table: 打开失败 %s (%s)", self.segment_name, exc)
@@ -73,6 +88,7 @@ class FactorTableReader:
             self._mm.close()
             self._mm = None
         self._seen_ver.clear()
+        self._seen_vers_np = None
 
     def read_all(self) -> dict[tuple[str, str], dict[str, Any]]:
         """扫全表，返回 `{(signal, symbol): SignalData dict}`。"""
@@ -122,35 +138,96 @@ class FactorTableReader:
         mm = self._mm
         if mm is None:
             return {}
-        out: dict[tuple[str, str], dict[str, Any]] = {}
         with self._lock:
-            seen = self._seen_ver
-            for i in range(self._slot_count):
-                b = HEADER_SIZE + i * self._slot_size
-                v1 = struct.unpack_from("<Q", mm, b)[0]
-                if v1 == 0 or v1 % 2 == 1:
-                    continue  # 空槽 / 写入中
-                if seen.get(i) == v1:
-                    continue  # 该槽自上次以来未变，跳过解码
-                key_len = mm[b + 8]
-                payload_len = struct.unpack_from("<I", mm, b + 9)[0]
-                if key_len == 0 or payload_len == 0:
-                    continue
-                key = mm[b + KEY_OFF : b + KEY_OFF + key_len]
-                payload = mm[b + PAYLOAD_OFF : b + PAYLOAD_OFF + payload_len]
-                # seqlock 复查：读期间 ver 变了 → 丢弃本槽（下拍重来）
-                if struct.unpack_from("<Q", mm, b)[0] != v1:
-                    continue
-                try:
-                    frame = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue  # 坏帧不缓存，下拍重试
-                text = key.decode("utf-8", "replace")
-                if "\0" not in text:
-                    continue
-                name, symbol = text.split("\0", 1)
-                out[(name, symbol)] = frame
-                seen[i] = v1  # 仅成功解码后记录
+            if self._seen_vers_np is not None:
+                return self._read_changed_np(mm)
+            return self._read_changed_py(mm)
+
+    def _read_changed_np(self, mm: mmap.mmap) -> dict[tuple[str, str], dict[str, Any]]:
+        """``read_changed`` 的 numpy 实现：一次 strided 比较挑出候选槽。
+
+        seqlock 语义与 ``_read_changed_py`` 完全一致：
+        1. ``v0`` = 整表 ver 快照（C 循环，~0.5ms/65k 槽）；
+        2. 只对「偶数非 0 且 != seen」的候选槽**拷贝** key/payload；
+        3. 拷贝全部完成后一次性向量化复查 ``ver == v0``，变了就丢弃（下拍重试）；
+        4. 解码成功才提交 ``seen``。
+        """
+        slot_size = self._slot_size
+        vers = _np.ndarray(
+            (self._slot_count,), dtype=_np.uint64, buffer=mm,
+            offset=HEADER_SIZE, strides=(slot_size,),
+        )
+        v0 = vers.copy()
+        seen = self._seen_vers_np
+        cand = _np.nonzero((v0 != seen) & (v0 != 0) & ((v0 & 1) == 0))[0]
+        if cand.size == 0:
+            return {}
+
+        # 先拷贝（mm[slice] 返回 bytes，天然是时间点快照），再复查 ver。
+        raw: list[tuple[int, int, bytes, bytes]] = []  # (pos, slot, key, payload)
+        for pos, i in enumerate(cand.tolist()):
+            b = HEADER_SIZE + i * slot_size
+            key_len = mm[b + 8]
+            payload_len = struct.unpack_from("<I", mm, b + 9)[0]
+            if key_len == 0 or payload_len == 0:
+                continue
+            key = mm[b + KEY_OFF : b + KEY_OFF + key_len]
+            payload = mm[b + PAYLOAD_OFF : b + PAYLOAD_OFF + payload_len]
+            raw.append((pos, i, key, payload))
+        if not raw:
+            return {}
+
+        stable = (vers[cand] == v0[cand]).tolist()  # 拷贝期间被写 → False
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        committed: list[int] = []
+        for pos, i, key, payload in raw:
+            if not stable[pos]:
+                continue  # 读期间被写：下拍重试
+            text = key.decode("utf-8", "replace")
+            if "\0" not in text:
+                continue
+            try:
+                frame = json.loads(payload)
+            except json.JSONDecodeError:
+                continue  # 坏帧不缓存，下拍重试
+            name, symbol = text.split("\0", 1)
+            out[(name, symbol)] = frame
+            committed.append(i)
+        if committed:
+            idx = _np.asarray(committed, dtype=_np.int64)
+            seen[idx] = v0[idx]  # 仅成功解码后记录
+        return out
+
+    def _read_changed_py(self, mm: mmap.mmap) -> dict[tuple[str, str], dict[str, Any]]:
+        """``read_changed`` 的纯 Python 实现（numpy 缺失时的回退）。"""
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        seen = self._seen_ver
+        for i in range(self._slot_count):
+            b = HEADER_SIZE + i * self._slot_size
+            v1 = struct.unpack_from("<Q", mm, b)[0]
+            if v1 == 0 or v1 % 2 == 1:
+                continue  # 空槽 / 写入中
+            if seen.get(i) == v1:
+                continue  # 该槽自上次以来未变，跳过解码
+            key_len = mm[b + 8]
+            payload_len = struct.unpack_from("<I", mm, b + 9)[0]
+            if key_len == 0 or payload_len == 0:
+                continue
+            key = mm[b + KEY_OFF : b + KEY_OFF + key_len]
+            payload = mm[b + PAYLOAD_OFF : b + PAYLOAD_OFF + payload_len]
+            # seqlock 复查：读期间 ver 变了 → 丢弃本槽（下拍重来）
+            if struct.unpack_from("<Q", mm, b)[0] != v1:
+                continue
+            try:
+                frame = json.loads(payload)
+            except json.JSONDecodeError:
+                continue  # 坏帧不缓存，下拍重试
+            text = key.decode("utf-8", "replace")
+            if "\0" not in text:
+                continue
+            name, symbol = text.split("\0", 1)
+            out[(name, symbol)] = frame
+            seen[i] = v1  # 仅成功解码后记录
         return out
 
     def signature(self) -> int:
@@ -162,9 +239,15 @@ class FactorTableReader:
         mm = self._mm
         if mm is None:
             return -1
-        total = 0
         slot_size = self._slot_size
         with self._lock:
+            if _np is not None:
+                vers = _np.ndarray(
+                    (self._slot_count,), dtype=_np.uint64, buffer=mm,
+                    offset=HEADER_SIZE, strides=(slot_size,),
+                )
+                return int(vers.sum(dtype=_np.uint64))
+            total = 0
             for i in range(self._slot_count):
                 total += struct.unpack_from("<Q", mm, HEADER_SIZE + i * slot_size)[0]
         return total

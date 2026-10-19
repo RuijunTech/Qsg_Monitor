@@ -1,8 +1,8 @@
 """6 张策略表的标的池规则与行组装。
 
-6 张表是展示 / 归属池，不再等价于 6 个打分策略；当前 score / seal_prob 共用
-``limit_up_v1``。本模块负责池规则，规则集中在此处、常量可配、且不产出任何数值列。
-见 docs/design/board/board-contract.md §3。
+6 张表是展示 / 归属池，不再等价于 6 个打分策略；当前 score / seal_prob 读取
+当前生效打分链路（runner / in_process）。本模块负责池规则，规则集中在此处、常量可配、
+且不产出任何数值列。见 docs/design/board/board-contract.md §3。
 """
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def build_tables(facts: list[BoardFacts]) -> list[StrategyTable]:
 
 def build_row(facts: BoardFacts, spec: StrategyTableSpec) -> dict[str, Any]:
     """把事实装配成一行 13 列（每列来源见 columns.py）。"""
-    # 打分按 (trade_date, ts_code, limit_up_v1) 匹配，6 张表共用。
+    # 打分按 (trade_date, ts_code) + 当前生效链路匹配，6 张表共用。
     score = facts.strategy_scores
     # 竞价表在盘中数据到达前用同源的竞价涨幅（09:25 竞价快照产出，非推算）
     pct_chg = facts.pct_chg if facts.pct_chg is not None else (facts.auction_pct if spec.time_source == "auction" else None)

@@ -139,6 +139,13 @@ def reset_auction_state(trade_date: str = "") -> None:
             conn.close()
     except sqlite3.Error as exc:
         logger.warning("auction: 清空 auction_limit(%s) 失败: %s", trade_date, exc)
+    # 整表已删：必须让看板跨轮次缓存失效，否则竞价涨幅/金额会继续用旧值（见 board/sources.py）
+    try:
+        from ..board.sources import invalidate_board_reads
+
+        invalidate_board_reads()
+    except Exception:  # noqa: BLE001
+        logger.debug("auction: 清看板缓存失败", exc_info=True)
 
 
 def get_auction_limit_list() -> list[dict]:

@@ -16,6 +16,7 @@ import threading
 from typing import Any
 
 from . import groups, sources
+from ..persistence import snapshot_reader
 from ..persistence.snapshot_reader import MarketSnapshotReader
 
 logger = logging.getLogger(__name__)
@@ -107,10 +108,251 @@ def market_tick_count() -> int:
         reader.close()
 
 
+# 一轮更新的「共享列」= 定长 tuple，字段顺序见 ROW_FIELDS。
+# 用普通 tuple 而非 NamedTuple/dataclass：5000+ 行 × 每轮构造一次，构造开销差 3~4 倍。
+ROW_FIELDS = (
+    "ts_code",      # 0
+    "tick_ns",      # 1  tick 时间戳（ns）
+    "price",        # 2  shm last_price（原始）
+    "pre_close",    # 3
+    "amount",       # 4  shm 累计成交额
+    "bid_p1",       # 5  买一价
+    "bid_v1",       # 6  买一量（竞价虚拟撮合金额用）
+    "upper_limit",  # 7  涨停价
+    "pct",          # 8  #6 涨幅（用原始 price）
+)
+Row = tuple[Any, ...]
+
+
+def _make_row(ts_code: str, snap: dict[str, Any]) -> Row:
+    price = number(snap.get("price"))
+    pre_close = number(snap.get("pre_close"))
+    return (
+        ts_code,
+        int(number(snap.get("tick_time_ns")) or 0),
+        price,
+        pre_close,
+        number(snap.get("amount")),
+        number(snap.get("bid_p1")),
+        number(snap.get("bid_v1")),
+        number(snap.get("upper_limit")),
+        pct_chg(price, pre_close),
+    )
+
+
+def auction_fields(
+    tick_ns: int,
+    price: float | None,
+    pre_close: float | None,
+    bid_p1: float | None,
+    bid_v1: float | None,
+    amount: float | None,
+) -> tuple[float | None, float | None, float | None]:
+    """竞价口径三件套：`(有效价, 竞价涨幅, 金额)`。
+
+    有效价：`<09:25` 无撮合价 → 虚拟撮合价 `bid_p1`；`[09:25, ...)` 用撮合价 `price`
+    （缺失回落 `bid_p1`）。竞价涨幅用有效价算（竞价窗口内 shm `last_price` 恒 0）。
+    金额：`<09:25` 尚未撮合、累计成交额恒 0 → 取虚拟撮合金额 `bid_p1 × bid_v1`
+    （`bid_v1` 缺失 → NULL，契约 §2.1 不得 0.0 兜底；0 为合法值）；`>=09:25` 用真实累计成交额。
+    """
+    if tick_ns < AUCTION_MATCH_NS:
+        return (
+            bid_p1,
+            pct_chg(bid_p1, pre_close),
+            bid_p1 * bid_v1 if (bid_p1 is not None and bid_v1 is not None) else None,
+        )
+    eff_price = price if (price or 0) > 0 else bid_p1
+    return eff_price, pct_chg(eff_price, pre_close), amount
+
+
+def aligned_price_of(tick_ns: int, price: float | None, bid_p1: float | None) -> float | None:
+    """竞价窗口内取 `bid_p1`（没有连续成交），其余取 `last_price`；`<=0` → None。"""
+    if is_auction_ns(tick_ns):
+        value = bid_p1 if (bid_p1 or 0) > 0 else price
+    else:
+        value = price if (price or 0) > 0 else bid_p1
+    return value if (value or 0) > 0 else None
+
+
+class SnapshotBatch:
+    """一轮快照更新的共享上下文：共享列 + 单连接 + 各表已入表代码集。
+
+    5 张表在同一轮里**共用一次取数与 ST 过滤、一个 SQLite 连接、一次 commit**（原先
+    每张表各开一个连接、各 commit 一次 → WAL 下多次 fsync）。
+    """
+
+    __slots__ = (
+        "trade_date",
+        "rows",
+        "_conn",
+        "_prev_limit",
+        "_existing",
+        "_float_mv",
+        "_prev_amount",
+    )
+
+    def __init__(self, trade_date: str, rows: list[Row]) -> None:
+        self.trade_date = trade_date
+        self.rows = rows
+        self._conn: sqlite3.Connection | None = None
+        self._prev_limit: dict[str, Any] | None = None
+        self._existing: dict[str, set[str]] = {}
+        self._float_mv: dict[str, float] | None = None
+        self._prev_amount: dict[str, float] | None = None
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._conn = connect()
+        return self._conn
+
+    @property
+    def prev_limit(self) -> dict[str, Any]:
+        """昨日涨停（`limit_times`）—— 5 张表共用，只查一次。"""
+        if self._prev_limit is None:
+            self._prev_limit = sources.load_prev_limit(self.trade_date)
+        return self._prev_limit
+
+    @property
+    def float_mv(self) -> dict[str, float]:
+        if self._float_mv is None:
+            self._float_mv = sources.load_float_mv()
+        return self._float_mv
+
+    @property
+    def prev_amount(self) -> dict[str, float]:
+        if self._prev_amount is None:
+            self._prev_amount = sources.load_prev_amount()
+        return self._prev_amount
+
+    def existing(self, table: str) -> set[str]:
+        codes = self._existing.get(table)
+        if codes is None:
+            codes = self._existing[table] = existing_codes(self.conn, table, self.trade_date)
+        return codes
+
+    def commit(self) -> None:
+        if self._conn is not None:
+            self._conn.commit()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+
+def begin_batch(
+    trade_date: str, snapshots: dict[str, dict[str, Any]] | None = None
+) -> SnapshotBatch:
+    """读一次 shm 快照并算好共享列（剔除北交所/ST 与无 tick 的空槽）。
+
+    ``snapshots=None`` → 自己**列式**读共享内存（numpy 掩码 + 列切片，不组装 5226 个
+    dict）；显式传快照字典 → 走字典路径（测试 / 单表直调 / 无 numpy 时）。两条路径
+    产出的共享列逐字段一致（见 ``tests/test_snapshot_batch.py``）。
+    """
+    if snapshots is None:
+        rows = _rows_from_shm(trade_date)
+        if rows is not None:
+            return SnapshotBatch(trade_date, rows)
+        snapshots = read_snapshots()  # 列读不可用（无 numpy / 段打不开）→ 退回字典路径
+    st = st_codes(trade_date)
+    rows = []
+    append = rows.append
+    for ts_code, snap in snapshots.items():
+        if not ts_code or is_excluded(ts_code, trade_date, st):
+            continue
+        row = _make_row(ts_code, snap)
+        if row[1] <= 0:
+            continue  # 槽已登记 symbol 但本 tick 未写入，5 张表都会跳过
+        append(row)
+    return SnapshotBatch(trade_date, rows)
+
+
+# 保留槽掩码（北交所/ST/空槽）按「段 + 交易日 + ST 名单」缓存：symbols 在段生命周期内不变，
+# 每轮重算这 5000+ 次字符串判断是纯浪费。
+_KEEP_MASK_CACHE: dict[tuple[Any, ...], Any] = {}
+_KEEP_MASK_CACHE_MAX = 8
+
+
+def _rows_from_shm(trade_date: str) -> list[Row] | None:
+    """列式读 shm → 共享列行；不可用（无 numpy / 段打不开 / 尺寸异常）返回 None 让调用方回退。"""
+    if not snapshot_reader.numpy_available():
+        return None
+    reader = MarketSnapshotReader(SNAPSHOT_SEGMENT)
+    if not reader.open():
+        return None
+    try:
+        codes, cols = reader.read_columns()
+        if not codes:
+            return []
+        return _rows_from_columns(trade_date, reader.unique_id, codes, cols)
+    except Exception as exc:  # noqa: BLE001 - 段尺寸/映射异常 → 回退字典路径
+        logger.warning("快照列读失败，回退逐槽 dict 路径: %s", exc)
+        return None
+    finally:
+        reader.close()
+
+
+def _rows_from_columns(trade_date: str, segment_id: str, codes: list[str], cols: dict) -> list[Row]:
+    """ndarray 列 → 共享列行元组列表（掩码 + 列切片 + 一次 zip，全程 C 循环）。"""
+    np = snapshot_reader._np  # noqa: SLF001 - 同一加速路径内部使用
+    keep = cols["tick_time_ns"] > 0
+    keep &= _keep_mask(trade_date, segment_id, codes)
+
+    price = cols["price"][keep]
+    pre_close = cols["pre_close"][keep]
+    # #9 涨幅：与 pct_chg() 同口径（非正价格 → None）。除法交给 numpy（同一 IEEE754
+    # 双精度运算，与 Python 逐元素结果逐位相同），**取整留给 Python round()**——避免
+    # np.round 的 ×100→rint→÷100 二次取整与 CPython 正确舍入在边界值上分叉。
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratios = (price - pre_close) / pre_close * 100.0
+    ratios = np.where((price > 0) & (pre_close > 0), ratios, np.nan).tolist()
+    return list(
+        zip(
+            [code for code, ok in zip(codes, keep.tolist()) if ok],
+            cols["tick_time_ns"][keep].tolist(),
+            price.tolist(),
+            pre_close.tolist(),
+            cols["amount"][keep].tolist(),
+            cols["bid_p1"][keep].tolist(),
+            cols["bid_v1"][keep].tolist(),
+            cols["upper_limit"][keep].tolist(),
+            [round(r, 2) if r == r else None for r in ratios],
+        )
+    )
+
+
+def _keep_mask(trade_date: str, segment_id: str, codes: list[str]) -> Any:
+    """非空且非北交所、非 ST 的槽掩码（按段/交易日/ST 名单缓存，段重建即换键）。"""
+    st = st_codes(trade_date)
+    key = (segment_id, len(codes), trade_date, st)
+    mask = _KEEP_MASK_CACHE.get(key)
+    if mask is None:
+        np = snapshot_reader._np  # noqa: SLF001
+        mask = np.array(
+            [bool(code) and not is_bj(code) and code not in st for code in codes], dtype=bool
+        )
+        if len(_KEEP_MASK_CACHE) >= _KEEP_MASK_CACHE_MAX:
+            _KEEP_MASK_CACHE.clear()
+        _KEEP_MASK_CACHE[key] = mask
+    return mask
+
+
+def coerce_batch(trade_date: str, src: Any) -> tuple[SnapshotBatch, bool]:
+    """统一成 Batch：返回 (batch, 是否本轮新建)。
+
+    ``src`` 可以是快照字典（测试 / 单表直接调用，写完自行 commit+close），
+    也可以是调用方建好的 ``SnapshotBatch``（一轮 5 表共用）。
+    """
+    if isinstance(src, SnapshotBatch):
+        return src, False
+    return begin_batch(trade_date, src), True
+
+
 def write_auction_snapshot(
     table: str,
     trade_date: str,
-    snapshots: dict[str, dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]] | SnapshotBatch,
     eligible: Any,
     align_price: bool = False,
 ) -> int:
@@ -119,7 +361,6 @@ def write_auction_snapshot(
     ``eligible(limit_times) -> bool`` 是各表自己的"昨日"池判据（首板 `== 0` / 连板 `>= 1`）。
     统一判定窗口 `[09:15, 09:30)`，有效价：`<09:25` 用虚拟撮合价 `bid_p1`（无撮合价），
     `[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）；取到一次 `>= 涨停价` 即入池。
-    入池后**不再删除**；未满足判据时继续更新实时列 `pct_chg/amount/price`（`time` 冻结在首次入池）。
 
     - `09:15–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
       累计成交额恒 0）；
@@ -131,62 +372,39 @@ def write_auction_snapshot(
     ``align_price=True`` 时，``#11 最新价`` 按竞价价对齐（仅首板组两张表）；``#12 竞价涨幅``
     无论是否对齐都取竞价价：竞价窗口内 shm `last_price` 恒 0（没有连续成交），
     只有 `bid_p1`/撮合价有效，不能用原始 last_price 算（否则恒 null）。
+
+    共享列由 ``begin_batch`` 一次算好；``snapshots`` 也可直接传快照字典（测试/单表调用）。
     """
-    prev_limit = sources.load_prev_limit(trade_date)
-    conn = connect()
+    batch, owned = coerce_batch(trade_date, snapshots)
     written = 0
     try:
-        existing = existing_codes(conn, table, trade_date)
-        st = st_codes(trade_date)
-        for ts_code, snap in snapshots.items():
-            if not ts_code or is_excluded(ts_code, trade_date, st):
-                continue
-            tick_ns = int(number(snap.get("tick_time_ns")) or 0)
-            if tick_ns <= 0:
-                continue  # 槽已登记 symbol 但本 tick 未写入，跳过以免用空值覆盖已入表行
-            raw_price = number(snap.get("price"))
-            pre_close = number(snap.get("pre_close"))
-            amount = number(snap.get("amount"))
-            time_text = ns_to_hms(tick_ns)
-            value = pct_chg(raw_price, pre_close)  # #6 涨幅：tick 当前价（竞价窗口为 0 → null，读时降级）
-            aligned = market_aligned_price(snap, tick_ns)  # 竞价窗口内 bid_p1，其余 last_price
-            price = aligned if align_price else raw_price  # #11 最新价
-            bid_p = number(snap.get("bid_p1"))
-            bid_v = number(snap.get("bid_v1"))
-            # 有效价（统一口径）：09:25 撮合前无 price，用虚拟撮合价 bid_p1；
-            # 撮合后用撮合价（缺失回落 bid_p1）。
-            if tick_ns < AUCTION_MATCH_NS:
-                eff_price = bid_p
+        prev_limit = batch.prev_limit
+        conn = batch.conn
+        existing = batch.existing(table)
+        end_ns = AUCTION_END_NS
+        for ts_code, tick_ns, price, pre_close, amount, bid_p1, bid_v1, upper_limit, pct in batch.rows:
+            known = ts_code in existing
+            if not known and tick_ns >= end_ns:
+                continue  # >=09:30 名单冻结：名单外的票一律不新增
+            if tick_ns < end_ns:
+                eff_price, auction_pct, row_amount = auction_fields(
+                    tick_ns, price, pre_close, bid_p1, bid_v1, amount
+                )
             else:
-                eff_price = raw_price if (raw_price or 0) > 0 else bid_p
-            # #12 竞价涨幅：用有效价算（竞价窗口内 shm last_price=0，不能用它）
-            auction_value = pct_chg(eff_price, pre_close)
-            # #9 金额 / #13 竞价金额：<09:25 尚未撮合，shm 累计成交额恒 0，取虚拟撮合金额
-            #   `bid_p1 × bid_v1`（bid_v1 缺失 → NULL，契约 §2.1 不得 0.0 兜底；0 为合法值）；
-            # >=09:25 恢复真实累计成交额。
-            if tick_ns < AUCTION_MATCH_NS:
-                row_amount = bid_p * bid_v if (bid_p is not None and bid_v is not None) else None
-            else:
-                row_amount = amount
-            frozen_amount = row_amount
-
-            upper_limit = number(snap.get("upper_limit"))
-            eligible_here = eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
-            qualifies = (
-                eligible_here
-                and upper_limit is not None
+                eff_price, auction_pct, row_amount = None, None, amount
+            if not known and not (
+                upper_limit
                 and upper_limit > 0
-                and eff_price is not None
+                and eff_price
                 and eff_price > 0
                 and eff_price >= upper_limit
-            )
-
-            if ts_code not in existing:
-                # 只增不删：仅「触到涨停」的票入池；>=09:30 名单冻结，不再新增行。
-                if tick_ns >= AUCTION_END_NS or not qualifies:
-                    continue
-
-            if tick_ns < AUCTION_END_NS:
+                and eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
+            ):
+                continue  # 只增不删：仅「触到涨停」的票入池
+            shown_price = (
+                aligned_price_of(tick_ns, price, bid_p1) if align_price else price
+            )  # #11 最新价
+            if tick_ns < end_ns:
                 # 09:15–09:30：写入/更新实时列 + 冻结列（冻结列 09:25 后定稿为撮合口径）
                 conn.execute(
                     f"INSERT INTO {table} "
@@ -195,27 +413,37 @@ def write_auction_snapshot(
                     "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
                     "pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price, "
                     "auction_pct=excluded.auction_pct, auction_amount=excluded.auction_amount",
-                    (trade_date, ts_code, time_text, value, row_amount, price, auction_value, frozen_amount),
+                    (
+                        trade_date,
+                        ts_code,
+                        ns_to_hms(tick_ns),
+                        pct,
+                        row_amount,
+                        shown_price,
+                        auction_pct,
+                        row_amount,
+                    ),
                 )
             else:
                 # >=09:30 名单冻结——只更新已入表行的实时列，冻结列不动
                 conn.execute(
                     f"UPDATE {table} SET pct_chg=?, amount=?, price=? "
                     "WHERE trade_date=? AND ts_code=?",
-                    (value, row_amount, price, trade_date, ts_code),
+                    (pct, row_amount, shown_price, trade_date, ts_code),
                 )
             existing.add(ts_code)
             written += 1
-        conn.commit()
+        return written
     finally:
-        conn.close()
-    return written
+        if owned:
+            batch.commit()
+            batch.close()
 
 
 def write_intraday_snapshot(
     table: str,
     trade_date: str,
-    snapshots: dict[str, dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]] | SnapshotBatch,
     eligible: Any,
     align_price: bool = False,
 ) -> int:
@@ -223,55 +451,54 @@ def write_intraday_snapshot(
 
     入池判据仍用**原始** `price`；``align_price=True`` 时只把存入的 ``price``（#11）按 `/market` 口径对齐。
     未满足判据时**不删除**，只继续更新实时列 `pct_chg/amount/price`（`time` 冻结在首次入池；仅在有有效价时更新）。
+    共享列由 ``begin_batch`` 一次算好；``snapshots`` 也可直接传快照字典（测试/单表调用）。
     """
-    prev_limit = sources.load_prev_limit(trade_date)
-    conn = connect()
+    batch, owned = coerce_batch(trade_date, snapshots)
     written = 0
     try:
-        existing = existing_codes(conn, table, trade_date)
-        st = st_codes(trade_date)
-        for ts_code, snap in snapshots.items():
-            if not ts_code or is_excluded(ts_code, trade_date, st):
-                continue
-            tick_ns = int(number(snap.get("tick_time_ns")) or 0)
-            if tick_ns < AUCTION_END_NS:
-                continue  # <09:30 是竞价表的窗口，本表一个字节都不动（含 tick_ns<=0）
-            raw_price = number(snap.get("price"))
-            if raw_price is None or raw_price <= 0:
+        prev_limit = batch.prev_limit
+        conn = batch.conn
+        existing = batch.existing(table)
+        end_ns = AUCTION_END_NS
+        for ts_code, tick_ns, price, pre_close, amount, bid_p1, _bid_v1, upper_limit, pct in batch.rows:
+            if tick_ns < end_ns:
+                continue  # <09:30 是竞价表的窗口，本表一个字节都不动
+            if price is None or price <= 0:
                 continue  # 无有效价，不动已入表行
-            upper_limit = number(snap.get("upper_limit"))
-            time_text = ns_to_hms(tick_ns)
-            value = pct_chg(raw_price, number(snap.get("pre_close")))
-            amount = number(snap.get("amount"))
-            price = market_aligned_price(snap, tick_ns) if align_price else raw_price  # #11
-            qualifies = (
-                eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
-                and upper_limit is not None
+            known = ts_code in existing
+            qualifies = bool(
+                upper_limit
                 and upper_limit > 0
-                and raw_price >= upper_limit
+                and price >= upper_limit
+                and eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
             )
+            if not known and not qualifies:
+                # 名单外：只有「此刻价 ≥ 涨停价」才可能入池（榜单外绝大多数票在此丢弃）
+                continue
+            shown_price = aligned_price_of(tick_ns, price, bid_p1) if align_price else price  # #11
             if qualifies:
                 conn.execute(
                     f"INSERT INTO {table} "
                     "(trade_date, ts_code, time, pct_chg, amount, price) VALUES (?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
                     "pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
-                    (trade_date, ts_code, time_text, value, amount, price),
+                    (trade_date, ts_code, ns_to_hms(tick_ns), pct, amount, shown_price),
                 )
                 existing.add(ts_code)
                 written += 1
-            elif ts_code in existing:
+            elif known:
                 # 只增不删：跌出涨停/炸板不再删除，继续更新实时列
                 conn.execute(
                     f"UPDATE {table} SET pct_chg=?, amount=?, price=? "
                     "WHERE trade_date=? AND ts_code=?",
-                    (value, amount, price, trade_date, ts_code),
+                    (pct, amount, shown_price, trade_date, ts_code),
                 )
                 written += 1
-        conn.commit()
+        return written
     finally:
-        conn.close()
-    return written
+        if owned:
+            batch.commit()
+            batch.close()
 
 
 def number(value: Any) -> float | None:
@@ -298,13 +525,9 @@ def market_aligned_price(snap: dict[str, Any], tick_ns: int) -> float | None:
     竞价窗口内用 `bid_p1`（无则 `price`），其余用 `price`（无则 `bid_p1`）；`≤0 → None`
     （非正价格不是合法成交价，按缺失处理）。
     """
-    raw = number(snap.get("price"))
-    bid = number(snap.get("bid_p1"))
-    if is_auction_ns(tick_ns):
-        price = bid if (bid or 0) > 0 else raw
-    else:
-        price = raw if (raw or 0) > 0 else bid
-    return price if (price or 0) > 0 else None
+    return aligned_price_of(
+        tick_ns, number(snap.get("price")), number(snap.get("bid_p1"))
+    )
 
 
 def ns_to_hms(ns: int) -> str:
@@ -364,6 +587,7 @@ def build_rows(
     auction = {} if own_auction else sources.load_auction(trade_date)
     codes = [str(row["ts_code"]) for row in rows]
     events = sources.load_event_contexts(codes)
+    manual_topics = sources.load_manual_topics()
 
     result: list[dict[str, Any]] = []
     for row in rows:
@@ -391,7 +615,11 @@ def build_rows(
             {
                 "row_id": ts_code,
                 "time": row["time"],
-                "topics": sources.load_topics(ts_code) or list(event.get("topics") or []),
+                "topics": (
+                    sources.load_topics(ts_code)
+                    or list(event.get("topics") or [])
+                    or manual_topics.get(ts_code, [])
+                ),
                 "reason": lu_desc.get(ts_code) or event.get("reason"),
                 "news": event.get("news"),
                 "code": ts_code.split(".")[0],

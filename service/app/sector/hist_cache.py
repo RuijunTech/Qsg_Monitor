@@ -92,7 +92,16 @@ class HistCache:
         daily_by_date = _fetch_daily(client, dates)
         basic_by_date = _fetch_basic(client, dates)
         limit_map = _fetch_limit(client, limit_date)
-        return cls(data=_assemble(dates, daily_by_date, basic_by_date, limit_map, limit_date))
+        cache = cls(data=_assemble(dates, daily_by_date, basic_by_date, limit_map, limit_date))
+        # 流通市值/股本/昨成交额的来源已整体换新：清掉看板跨轮次缓存
+        # （app/board/sources.py::_read_cached 缓存了 load_float_mv/shares/prev_amount）。
+        try:
+            from ..board.sources import invalidate_board_reads
+
+            invalidate_board_reads()
+        except Exception:  # noqa: BLE001 - 缓存失效失败不影响构建
+            pass
+        return cache
 
     def get(self, ts_code: str) -> StockHist | None:
         """按 ts_code 查询，不存在时返回 None。"""

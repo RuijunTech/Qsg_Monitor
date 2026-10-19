@@ -10,27 +10,13 @@
 """
 from __future__ import annotations
 
-import logging
 import os
 from typing import Any
 
-from . import sources
 from ._snapshot_common import (
     build_rows as _build_rows,
 )
-from ._snapshot_common import (
-    connect,
-    envelope,
-    existing_codes,
-    is_excluded,
-    ns_to_hms,
-    number,
-    pct_chg,
-    read_snapshots,
-    st_codes,
-)
-
-logger = logging.getLogger(__name__)
+from ._snapshot_common import coerce_batch, envelope, ns_to_hms, read_snapshots
 
 TABLE = "capacity_mode_snapshot"
 TABLE_ID = "capacity_mode"
@@ -40,28 +26,25 @@ PREV_AMOUNT_MIN = float(os.getenv("BOARD_CAPACITY_AMOUNT", "5e8"))  # 昨日成�
 PCT_CHG_MIN = float(os.getenv("BOARD_CAPACITY_PCT_CHG", "7"))  # 今日涨幅 ≥ 7%
 
 
-def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None = None) -> int:
-    """扫 shm 全市场快照，按三条件维护容量表（只增不删：满足即 UPSERT，已入表者不满足时继续更新实时列；`time` 冻结在首次入池）。"""
+def update_snapshot(trade_date: str, snapshots: dict[str, Any] | None = None) -> int:
+    """扫 shm 全市场快照，按三条件维护容量表（只增不删：满足即 UPSERT，已入表者不满足时继续更新实时列；`time` 冻结在首次入池）。
+
+    ``snapshots`` 可以是快照字典（测试/单表调用），也可以是 ``_snapshot_common.SnapshotBatch``
+    ——后者由一轮 5 表共用，共享列/连接/commit 都只做一次。
+    """
     if snapshots is None:
         snapshots = read_snapshots()
     if not snapshots:
         return 0
 
-    float_mv = sources.load_float_mv()  # 元
-    prev_amount = sources.load_prev_amount()  # 元（昨日成交额）
-    conn = connect()
+    batch, owned = coerce_batch(trade_date, snapshots)
     written = 0
     try:
-        existing = existing_codes(conn, TABLE, trade_date)
-        st = st_codes(trade_date)
-        for ts_code, snap in snapshots.items():
-            if not ts_code or is_excluded(ts_code, trade_date, st):
-                continue
-            tick_ns = int(number(snap.get("tick_time_ns")) or 0)
-            if tick_ns <= 0:
-                continue
-            price = number(snap.get("price"))
-            value = pct_chg(price, number(snap.get("pre_close")))
+        float_mv = batch.float_mv  # 元
+        prev_amount = batch.prev_amount  # 元（昨日成交额）
+        conn = batch.conn
+        existing = batch.existing(TABLE)
+        for ts_code, tick_ns, price, _pre_close, amount, _bid_p1, _bid_v1, _upper, value in batch.rows:
             qualifies = (
                 (float_mv.get(ts_code) or 0.0) >= FLOAT_MV_MIN
                 and (prev_amount.get(ts_code) or 0.0) >= PREV_AMOUNT_MIN
@@ -74,7 +57,7 @@ def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None
                     "VALUES (?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(trade_date, ts_code) DO UPDATE SET "
                     "pct_chg=excluded.pct_chg, amount=excluded.amount, price=excluded.price",
-                    (trade_date, ts_code, ns_to_hms(tick_ns), value, number(snap.get("amount")), price),
+                    (trade_date, ts_code, ns_to_hms(tick_ns), value, amount, price),
                 )
                 existing.add(ts_code)
                 written += 1
@@ -83,13 +66,14 @@ def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None
                 conn.execute(
                     f"UPDATE {TABLE} SET pct_chg=?, amount=?, price=? "
                     "WHERE trade_date=? AND ts_code=?",
-                    (value, number(snap.get("amount")), price, trade_date, ts_code),
+                    (value, amount, price, trade_date, ts_code),
                 )
                 written += 1
-        conn.commit()
+        return written
     finally:
-        conn.close()
-    return written
+        if owned:
+            batch.commit()
+            batch.close()
 
 
 def build_rows(trade_date: str) -> list[dict[str, Any]]:

@@ -103,6 +103,7 @@ def test_load_seal_status_reads_stock_status(monkeypatch, tmp_path):
 
 
 def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
+    monkeypatch.setenv("QSG_SCORING_RUNTIME", "in_process")
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
     conn.execute(
@@ -117,11 +118,46 @@ def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
         "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
         "VALUES ('20260915', '000001.SZ', 'first_board_intraday', 3.0, 4.0, '2026-09-15T10:00:00')"
     )
+    # 双跑期新链路行：in_process 模式不得混读
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id, activation_seq) "
+        "VALUES ('20260915', '000001.SZ', 'limit_up_runner', 55.0, 66.0, '2026-09-15T10:00:00', 'r1', 1)"
+    )
     conn.commit()
     conn.close()
 
     assert sources.load_strategy_scores("20260915") == {
         "000001.SZ": {"score": 88.0, "seal_prob": 76.5}
+    }
+
+
+def test_load_strategy_scores_reads_active_runner_rows(monkeypatch, tmp_path):
+    """runner 模式按 release_id 认新链路，按 activation_seq 取最新激活。"""
+    monkeypatch.setenv("QSG_SCORING_RUNTIME", "runner")
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES ('20260915', '000001.SZ', 'limit_up_v1', 88.0, 76.5, '2026-09-15T10:00:00')"
+    )
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id, activation_seq) "
+        "VALUES ('20260915', '000001.SZ', 'limit_up_runner', 50.0, 60.0, '2026-09-15T10:00:00', 'r1', 5)"
+    )
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id, activation_seq) "
+        "VALUES ('20260915', '000001.SZ', 'limit_up', 56.84, 0.7329, '2026-09-15T10:01:00', 'r2', 6)"
+    )
+    # 只有旧链路行、没有新链路行的代码不应出现在结果中
+    conn.execute(
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
+        "VALUES ('20260915', '000002.SZ', 'limit_up_v1', 77.0, 55.0, '2026-09-15T10:00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    assert sources.load_strategy_scores("20260915") == {
+        "000001.SZ": {"score": 56.84, "seal_prob": 0.7329}
     }
 
 
@@ -181,6 +217,49 @@ def test_collect_keeps_unavailable_columns_null(monkeypatch, tmp_path):
     assert row.strategy_scores == {}
     assert row.pct_chg == 10.0
     assert row.prev_limit_times == 1
+
+
+def test_load_manual_topics_parses_csv(monkeypatch, tmp_path):
+    """手工补录：一行一只，跳过表头/空行。"""
+    manual = tmp_path / "manual_topics.csv"
+    manual.write_text("ts_code,topic\n000001.SZ,半导体\n\n000002.SZ,算力\n", encoding="utf-8")
+    monkeypatch.setattr(sources, "MANUAL_TOPICS_FILE", manual)
+    sources.invalidate_board_reads()
+
+    assert sources.load_manual_topics() == {"000001.SZ": ["半导体"], "000002.SZ": ["算力"]}
+
+
+def test_load_manual_topics_missing_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(sources, "MANUAL_TOPICS_FILE", tmp_path / "missing.csv")
+    sources.invalidate_board_reads()
+
+    assert sources.load_manual_topics() == {}
+
+
+def test_collect_topics_fall_back_to_manual_last(monkeypatch, tmp_path):
+    """概念列优先级：topic_window → events.db.layer → manual_topics.csv。"""
+    path = _db(monkeypatch, tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO daily_limit (trade_date, ts_code, limit_type, limit_times, close, name) "
+        "VALUES (?, '000001.SZ', 'U', 1, 10.0, '平安银行')",
+        (sources.today(),),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(sources, "load_market_snapshot", lambda: {})
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {})
+    monkeypatch.setattr(sources, "load_manual_topics", lambda: {"000001.SZ": ["手工题材"]})
+
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: [])
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {"000001.SZ": {"topics": []}})
+    assert sources.collect(sources.today())[0].topics == ["手工题材"]
+
+    monkeypatch.setattr(sources, "load_event_contexts", lambda codes: {"000001.SZ": {"topics": ["事件题材"]}})
+    assert sources.collect(sources.today())[0].topics == ["事件题材"]
+
+    monkeypatch.setattr(sources, "load_topics", lambda ts_code: ["KPL题材"])
+    assert sources.collect(sources.today())[0].topics == ["KPL题材"]
 
 
 def test_collect_prefers_snapshot_amount(monkeypatch, tmp_path):
@@ -456,6 +535,7 @@ def test_collect_accepts_strategy_score_rows(monkeypatch, tmp_path):
     该 bug 只在「当日有分」时触发（09:38 分之前 strategy_score 为空，所以一直没暴露），
     导致旧的 ``GET /board/panels``（已删除）500；SSE 路径不经过 ``collect()`` 故不受影响。
     """
+    monkeypatch.setenv("QSG_SCORING_RUNTIME", "in_process")
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
     conn.execute(
@@ -679,7 +759,10 @@ def test_collect_reason_falls_back_to_events(monkeypatch, tmp_path):
 
 
 def test_read_scope_dedupes_only_inside_scope(monkeypatch):
-    """同一帧内同一 `load_*` 只查一次库；离开作用域立刻失效（无陈旧窗口）。"""
+    """同一帧内同一 `load_*` 只查一次库；离开作用域即丢弃帧内缓存。
+
+    跨轮次复用由 ``_read_cached`` 负责（见下方用例），本用例关闭它。
+    """
     calls: list[str] = []
 
     def fake_select(table, columns, where, params):
@@ -688,6 +771,8 @@ def test_read_scope_dedupes_only_inside_scope(monkeypatch):
 
     monkeypatch.setattr(sources, "_select", fake_select)
     monkeypatch.setattr(sources, "today", lambda: "20261016")
+    monkeypatch.setattr(sources, "READ_CACHE_TTL", 0)
+    monkeypatch.setattr(sources, "_read_cache", {})
 
     # 作用域外：直通，每次都查
     sources.load_names("20261016")
@@ -702,14 +787,103 @@ def test_read_scope_dedupes_only_inside_scope(monkeypatch):
         sources.load_prev_limit("20261016")
     assert calls == ["stock_basic", "daily_limit"]
 
-    # 作用域结束后必须重新读（下一帧看到最新写入）
+    # 作用域结束后帧内缓存丢弃
     calls.clear()
     sources.load_names("20261016")
     assert calls == ["stock_basic"]
 
 
+def test_cross_frame_cache_reused_until_invalidated(monkeypatch):
+    """静态表跨轮次缓存：第一轮查库，后续各轮直接复用；写库失效后重查。"""
+    calls: list[str] = []
+
+    def fake_select(table, columns, where, params):
+        calls.append(table)
+        return []
+
+    monkeypatch.setattr(sources, "_select", fake_select)
+    monkeypatch.setattr(sources, "READ_CACHE_TTL", 30.0)
+    monkeypatch.setitem(sources.__dict__, "_read_cache", {})
+    sources.invalidate_board_reads()
+
+    # 两轮独立取数（= 每 0.5s 的两条链路）：只有第一轮真的查库
+    for _ in range(3):
+        with sources.read_scope():
+            sources.load_names("20261016")
+            sources.load_auction("20261016")
+    assert calls == ["stock_basic", "auction_limit"]
+
+    # 写库后失效：下一轮重新查
+    sources.invalidate_board_reads()
+    with sources.read_scope():
+        sources.load_names("20261016")
+        sources.load_auction("20261016")
+    assert calls == ["stock_basic", "auction_limit", "stock_basic", "auction_limit"]
+
+    # 键包含 immutable.db 路径：换库不会命中旧值
+    calls.clear()
+    monkeypatch.setenv("IMMUTABLE_DB", "/tmp/other-immutable.db")
+    sources.load_names("20261016")
+    assert calls == ["stock_basic"]
+
+
+def test_cross_frame_cache_ttl_expires(monkeypatch):
+    """TTL 到点后自动重查（跨进程写库/漏挂钩子时的兜底）。"""
+    calls: list[str] = []
+
+    def fake_select(table, columns, where, params):
+        calls.append(table)
+        return []
+
+    monkeypatch.setattr(sources, "_select", fake_select)
+    monkeypatch.setattr(sources, "READ_CACHE_TTL", 0.05)
+    monkeypatch.setitem(sources.__dict__, "_read_cache", {})
+
+    sources.load_names("20261016")
+    sources.load_names("20261016")
+    assert calls == ["stock_basic"]
+
+    import time as _time
+
+    _time.sleep(0.08)
+    sources.load_names("20261016")
+    assert calls == ["stock_basic", "stock_basic"]
+
+
+def test_live_memory_fallback_is_not_cached(monkeypatch):
+    """库空时降级读内存实时态：不能被跨轮次缓存冻住（09:25 竞价/昨涨停仍在变）。"""
+    monkeypatch.setattr(sources, "_select", lambda *a, **k: [])
+    monkeypatch.setattr(sources, "today", lambda: "20261016")
+    monkeypatch.setenv("IMMUTABLE_DB", "/tmp/empty-immutable.db")
+    monkeypatch.setattr(sources, "READ_CACHE_TTL", 30.0)
+    monkeypatch.setitem(sources.__dict__, "_read_cache", {})
+
+    from app.market import state as market_state
+
+    monkeypatch.setattr(market_state, "auction_snapshot", {"000001.SZ": {"bid_p": 10.0}}, raising=False)
+    monkeypatch.setattr(market_state, "stock_names", {"000001.SZ": "旧名"}, raising=False)
+    assert sources.load_auction("20261016")["000001.SZ"]["bid_p"] == 10.0
+    assert sources.load_names("20261016")["000001.SZ"] == "旧名"
+
+    # 内存态变了：立即看到新值（说明降级分支没被缓存）
+    monkeypatch.setattr(market_state, "auction_snapshot", {"000001.SZ": {"bid_p": 11.0}}, raising=False)
+    monkeypatch.setattr(market_state, "stock_names", {"000001.SZ": "新名"}, raising=False)
+    assert sources.load_auction("20261016")["000001.SZ"]["bid_p"] == 11.0
+    assert sources.load_names("20261016")["000001.SZ"] == "新名"
+
+    # 而库读部分仍然被缓存（空结果也缓存：避免每轮都扫空表）
+    calls: list[str] = []
+    monkeypatch.setattr(sources, "_select", lambda t, *a, **k: calls.append(t) or [])
+    sources.load_names("20261016")
+    sources.load_names("20261016")
+    assert calls == []  # 命中缓存（空结果）
+
+
 def test_read_scope_is_per_thread_and_reentrant(monkeypatch):
-    """缓存不跨线程（看板构建在 to_thread 里跑），且可嵌套。"""
+    """帧内缓存不跨线程（看板构建在 to_thread 里跑），且可嵌套。
+
+    关闭跨轮次缓存后测纯粹的作用域语义。
+    """
     import threading
 
     calls: list[str] = []
@@ -719,6 +893,8 @@ def test_read_scope_is_per_thread_and_reentrant(monkeypatch):
         return []
 
     monkeypatch.setattr(sources, "_select", fake_select)
+    monkeypatch.setattr(sources, "READ_CACHE_TTL", 0)
+    monkeypatch.setattr(sources, "_read_cache", {})
 
     with sources.read_scope():
         sources.load_names("20261016")

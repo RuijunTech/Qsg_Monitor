@@ -10,12 +10,14 @@
 """
 from __future__ import annotations
 
+import csv
 import functools
 import logging
 import os
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,6 +26,7 @@ from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 from ..score.types import STRATEGY_ID_LIMIT_UP_V1
+from ..scoring.cutover import runtime_mode
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +156,7 @@ class BoardFacts:
     topics: list[str] = field(default_factory=list)
     reason: str | None = None
     news: str | None = None
-    # 打分产出（{score, seal_prob}）；按 trade_date + ts_code + limit_up_v1 匹配
+    # 打分产出（{score, seal_prob}）；按 trade_date + ts_code + 当前生效打分链路匹配
     strategy_scores: dict[str, float | None] = field(default_factory=dict)
 
 
@@ -183,8 +186,8 @@ def _select(table: str, columns: str, where: str, params: tuple[Any, ...]) -> li
 #
 # 看板一帧要构建 6 张表，每张表各自读一遍名称/竞价/得分/日线（同一批静态表），
 # 2Hz 推送下 35 次 `_select` 里有 27 次是重复查询（实测一帧 85ms，占总 CPU ~20%）。
-# `read_scope()` 只在**同一帧/同一轮**内去重：不跨轮次，所以没有陈旧窗口，
-# 测试里写库后立刻读仍看到最新值。
+# `read_scope()` 负责**同一帧/同一轮**内去重；跨轮次的复用由 `_read_cached` 负责
+# （带写库失效，见下方「跨轮次缓存」）。
 
 _SCOPE = threading.local()
 
@@ -222,6 +225,80 @@ def _scope_cached(fn):
     return wrapper
 
 
+# ── 跨轮次缓存（静态来源） ──────────────────────────────────────────────────
+#
+# `read_scope` 只在**同一轮**内去重；而看板每 0.5s 有两轮独立取数
+# （broadcast.build_panels 推 SSE、signal_ingest._update_tables 写快照表），
+# 静态来源（stock_basic / daily_limit / auction_limit / HistCache）一天只变
+# 一两次，重复读纯属浪费（实测 22ms/轮，其中 auction_limit 11.7ms、
+# stock_basic 6.4ms）。所以再叠一层**跨轮次**缓存：
+#
+#   * 写库处调用 `invalidate_board_reads()` 立即失效（即时准确）；
+#   * TTL `BOARD_READ_CACHE_TTL`（默认 30s）兜底：跨进程写库或漏挂钩子时
+#     最多陈旧这么久；设 0 关闭缓存。
+#
+# 约定：缓存值是**共享对象，调用方只读**（现有调用点均为 `.get()` 取数）。
+
+READ_CACHE_TTL = float(os.getenv("BOARD_READ_CACHE_TTL", "30"))
+_read_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
+_read_cache_lock = threading.Lock()
+
+
+def invalidate_board_reads() -> None:
+    """清空跨轮次缓存。**写库后必须调用**（bootstrap/竞价落库/题材重建等）。"""
+    with _read_cache_lock:
+        _read_cache.clear()
+
+
+def _read_cached(fn=None, *, extra=None):
+    """跨轮次缓存（按 `函数名 + 参数 + immutable.db 路径` 作键）。
+
+    必须在 `_scope_cached` **内层**（先帧内去重，再跨轮次命中）。
+    ``extra`` 用于把“另一份来源的身份”也纳入键（如 `sector_engine` 实例 id）。
+    """
+
+    def deco(f):
+        @functools.wraps(f)
+        def wrapper(*args, **kwargs):
+            if READ_CACHE_TTL <= 0:  # 关闭缓存（排查/测试用）
+                return f(*args, **kwargs)
+            key = (
+                f.__name__,
+                args,
+                tuple(sorted(kwargs.items())),
+                immutable_db_path(),
+                extra() if extra is not None else None,
+            )
+            now = time.monotonic()
+            with _read_cache_lock:
+                hit = _read_cache.get(key)
+            if hit is not None and hit[0] > now:
+                return hit[1]
+            value = f(*args, **kwargs)  # 取数放在锁外：sqlite 读不阻塞其它线程
+            with _read_cache_lock:
+                if len(_read_cache) > 64:  # 日期/参数变化时不无限堆积
+                    _read_cache.clear()
+                _read_cache[key] = (now + READ_CACHE_TTL, value)
+            return value
+
+        return wrapper
+
+    return deco(fn) if fn is not None else deco
+
+
+def _sector_engine_key() -> weakref.ReferenceType[Any] | None:
+    """题材引擎实例身份：引擎被换掉（重建/切回放）时让市值/股本缓存自然失效。
+
+    用 ``weakref.ref`` 而不是 ``id()``：旧引擎释放后 CPython 可能把同一地址复用给
+    新引擎，``id()`` 会碰撞导致缓存命中旧数据；weakref 在前者已死时按对象身份比较，
+    不会误命中，且不阻止引擎回收。
+    """
+    from ..sector import state as sector_state
+
+    engine = getattr(sector_state, "sector_engine", None)
+    return weakref.ref(engine) if engine is not None else None
+
+
 def _number(value: Any) -> float | None:
     try:
         return float(value) if value is not None and value != "" else None
@@ -250,18 +327,17 @@ def _positive(value: Any) -> float | None:
 
 
 # ── 盘前来源 ──────────────────────────────────────────────────────────────────
+#
+# 只缓存**库读部分**（`_*_from_db`）；内存降级源（`market_state.*`）是盘中实时态，
+# 不能跨轮次缓存（否则 09:25 前后的竞价/昨日涨停会冻住 TTL 秒）。
 
 
-@_scope_cached
-def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
-    """昨日涨跌停（Tushare limit_list_d 盘前落库）。
-
-    权威源：immutable.db.daily_limit；降级：market_state.prev_limit_up（仅当日实时）。
-    """
+@_read_cached
+def _prev_limit_from_db(trade_date: str) -> dict[str, dict[str, Any]]:
     rows = _select(
         "daily_limit", "ts_code, limit_type, limit_times, close, name", "trade_date = ?", (trade_date,)
     )
-    result = {
+    return {
         str(row["ts_code"]): {
             "limit_type": str(row["limit_type"] or ""),
             "limit_times": _int(row["limit_times"]),
@@ -270,6 +346,15 @@ def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
         }
         for row in rows
     }
+
+
+@_scope_cached
+def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
+    """昨日涨跌停（Tushare limit_list_d 盘前落库）。
+
+    权威源：immutable.db.daily_limit；降级：market_state.prev_limit_up（仅当日实时）。
+    """
+    result = _prev_limit_from_db(trade_date)
     if result or trade_date != today():
         return result
     from ..market import state as market_state
@@ -285,11 +370,16 @@ def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
     }
 
 
+@_read_cached
+def _names_from_db() -> dict[str, str]:
+    rows = _select("stock_basic", "ts_code, name", "name IS NOT NULL AND name != ''", ())
+    return {str(row["ts_code"]): str(row["name"]) for row in rows}
+
+
 @_scope_cached
 def load_names(trade_date: str) -> dict[str, str]:
     """股票名称（Tushare stock_basic 盘前落库；降级 market_state.stock_names）。"""
-    rows = _select("stock_basic", "ts_code, name", "name IS NOT NULL AND name != ''", ())
-    names = {str(row["ts_code"]): str(row["name"]) for row in rows}
+    names = _names_from_db()
     if names:
         return names
     from ..market import state as market_state
@@ -298,11 +388,12 @@ def load_names(trade_date: str) -> dict[str, str]:
 
 
 @_scope_cached
+@_read_cached
 def load_lu_desc() -> dict[str, str]:
     """异动原因（Tushare ``limit_list_ths`` 涨停池 → ``kpl_list`` 盘前落库）。
 
     读 ``stock_basic.lu_desc``；为空的行不返回，调用方回落 ``events.db.reason``。
-    与 ``load_names`` 一样按 ts_code 索引（库表小、不缓存）。
+    与 ``load_names`` 一样按 ts_code 索引（无内存降级源，整函数可跨轮次缓存）。
     """
     rows = _select(
         "stock_basic", "ts_code, lu_desc", "lu_desc IS NOT NULL AND lu_desc != ''", ()
@@ -311,6 +402,7 @@ def load_lu_desc() -> dict[str, str]:
 
 
 @_scope_cached
+@_read_cached(extra=_sector_engine_key)
 def load_float_mv() -> dict[str, float]:
     """流通市值（元）。产出方：Tushare daily_basic.circ_mv，由 HistCache 盘前构建（单位万元）。"""
     from ..sector import state as sector_state
@@ -328,6 +420,7 @@ def load_float_mv() -> dict[str, float]:
 
 
 @_scope_cached
+@_read_cached(extra=_sector_engine_key)
 def load_float_shares() -> dict[str, float]:
     """流通股本（股）。来源同 `load_float_mv`：Tushare `daily_basic.float_share`（万股）。"""
     from ..sector import state as sector_state
@@ -362,6 +455,7 @@ def intraday_float_mv(
 
 
 @_scope_cached
+@_read_cached(extra=_sector_engine_key)
 def load_prev_amount() -> dict[str, float]:
     """昨交易日成交额（元）。来源：HistCache.data[*].prev_amount（万元，按 limit_date 精确取）。"""
     from ..sector import state as sector_state
@@ -381,17 +475,23 @@ def load_prev_amount() -> dict[str, float]:
 # ── 竞价快照（09:25） ─────────────────────────────────────────────────────────
 
 
-@_scope_cached
-def load_auction(trade_date: str) -> dict[str, dict[str, Any]]:
-    """09:25 竞价快照。权威源：immutable.db.auction_limit；降级：内存竞价快照。"""
+@_read_cached
+def _auction_from_db(trade_date: str) -> dict[str, dict[str, Any]]:
     rows = _select(
         "auction_limit",
         "ts_code, bid_p, upper_limit, time, pre_close, pct_chg, amount",
         "trade_date = ?",
         (trade_date,),
     )
+    return {str(row["ts_code"]): dict(row) for row in rows}
+
+
+@_scope_cached
+def load_auction(trade_date: str) -> dict[str, dict[str, Any]]:
+    """09:25 竞价快照。权威源：immutable.db.auction_limit；降级：内存竞价快照。"""
+    rows = _auction_from_db(trade_date)
     if rows:
-        return {str(row["ts_code"]): dict(row) for row in rows}
+        return rows
     if trade_date != today():
         return {}
     from ..market import state as market_state
@@ -537,6 +637,43 @@ def group_metrics(
 
 
 # ── 题材 / 事件 ───────────────────────────────────────────────────────────────
+
+# 手工补录（最后一级兜底）：仅当 topic_window 与 events.db 都没有概念时才读。
+# 文件格式 ``ts_code,topic``，一行一只；用 mtime/size 作缓存键，改完文件即失效。
+MANUAL_TOPICS_FILE = Path(
+    os.getenv(
+        "MANUAL_TOPICS_FILE",
+        str(Path(__file__).resolve().parents[2] / "data" / "manual_topics.csv"),
+    )
+)
+
+
+def _manual_topics_key() -> tuple[str, int, int]:
+    try:
+        st = MANUAL_TOPICS_FILE.stat()
+        return (str(MANUAL_TOPICS_FILE), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(MANUAL_TOPICS_FILE), 0, 0)
+
+
+@_read_cached(extra=_manual_topics_key)
+def load_manual_topics() -> dict[str, list[str]]:
+    """手工补录的概念（最后一级兜底）。返回 ``{ts_code: [topic]}``。"""
+    try:
+        with MANUAL_TOPICS_FILE.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+    except OSError:
+        return {}
+    result: dict[str, list[str]] = {}
+    for index, row in enumerate(rows):
+        ts_code = row[0].strip() if row else ""
+        topic = row[1].strip() if len(row) > 1 else ""
+        if index == 0 and ts_code.lower() == "ts_code":
+            continue
+        if not ts_code or not topic or ts_code in result:
+            continue
+        result[ts_code] = [topic]
+    return result
 
 
 def load_topics(ts_code: str) -> list[str]:
@@ -685,14 +822,40 @@ def _format_news(title: str, calendar_day: Any) -> str:
 
 @_scope_cached
 def load_strategy_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
-    """Read score and seal probability from the current limit_up_v1 strategy.
+    """Read score and seal probability from the active scoring chain.
 
-    Historical rows with an empty strategy_id are intentionally not read.
+    ``runtime_mode() == "runner"``（旧进程内链路已下线）：读新链路落库行，
+    即 ``release_id`` 非空的行。``strategy_id`` 只是双跑期的命名空间
+    （``limit_up_runner`` / ``limit_up``），不作为读取条件；同一代码若有多行，
+    按 ``activation_seq`` 取最新一次激活的结果。
+
+    ``in_process``（双跑/回退期）：仍读旧链路的 ``strategy_id='limit_up_v1'``，
+    并显式排除带 ``release_id`` 的新链路行，避免两套口径混读。
+    历史空 ``strategy_id`` 行不读。
     """
+    if runtime_mode() == "runner":
+        rows = _select(
+            "strategy_score",
+            "ts_code, score, seal_prob",
+            "trade_date = ? AND release_id IS NOT NULL AND release_id != '' "
+            "ORDER BY activation_seq DESC, updated_at DESC",
+            (trade_date,),
+        )
+        out: dict[str, dict[str, float | None]] = {}
+        for row in rows:
+            code = str(row["ts_code"])
+            if code in out:  # 已按 activation_seq 倒序，首行为最新
+                continue
+            out[code] = {
+                "score": _number(row["score"]),
+                "seal_prob": _number(row["seal_prob"]),
+            }
+        return out
+
     rows = _select(
         "strategy_score",
         "ts_code, score, seal_prob",
-        "trade_date = ? AND strategy_id = ?",
+        "trade_date = ? AND strategy_id = ? AND COALESCE(release_id, '') = ''",
         (trade_date, STRATEGY_ID_LIMIT_UP_V1),
     )
     return {
@@ -729,11 +892,27 @@ def collect(trade_date: str) -> list[BoardFacts]:
             watch.add(ts)
 
     events = load_event_contexts(watch)
+    manual_topics = load_manual_topics()
     facts: list[BoardFacts] = []
     for ts_code in sorted(watch):
         if not ts_code:
             continue
-        facts.append(_build_facts(ts_code, prev_limit, names, lu_desc, auction, status, day, snapshot, float_mv, scores, events))
+        facts.append(
+            _build_facts(
+                ts_code,
+                prev_limit,
+                names,
+                lu_desc,
+                auction,
+                status,
+                day,
+                snapshot,
+                float_mv,
+                scores,
+                events,
+                manual_topics,
+            )
+        )
     return facts
 
 
@@ -749,6 +928,7 @@ def _build_facts(
     float_mv: dict[str, float],
     scores: dict[str, dict[str, float | None]],
     events: dict[str, dict[str, Any]],
+    manual_topics: dict[str, list[str]] | None = None,
 ) -> BoardFacts:
     """合并单只标的的各来源字段（降级链见 §3）。"""
     prev = prev_limit.get(ts_code, {})
@@ -817,7 +997,11 @@ def _build_facts(
         first_touch_time=first_touch,
         first_seal_time=str(seal.get("first_seal_time") or ""),
         zhaban_count=_int(seal.get("zhaban_count")),
-        topics=load_topics(ts_code) or list(event.get("topics") or []),
+        topics=(
+            load_topics(ts_code)
+            or list(event.get("topics") or [])
+            or (manual_topics or {}).get(ts_code, [])
+        ),
         reason=lu_desc.get(ts_code) or event.get("reason"),
         news=event.get("news"),
         strategy_scores=dict(scores.get(ts_code) or {}),

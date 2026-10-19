@@ -37,6 +37,19 @@ def _connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _invalidate_board_reads() -> None:
+    """写库后清空看板跨轮次缓存（`app/board/sources.py::invalidate_board_reads`）。
+
+    否则看板会继续用缓存里的旧名称/旧竞价（缓存默认 30s 兜底）。失败不影响落库。
+    """
+    try:
+        from ..board.sources import invalidate_board_reads
+
+        invalidate_board_reads()
+    except Exception:  # noqa: BLE001
+        logger.debug("persist_bootstrap: 清看板缓存失败", exc_info=True)
+
+
 def persist_daily_limit(
     rows: Iterable[dict[str, Any]],
     trade_date: str,
@@ -76,6 +89,7 @@ def persist_daily_limit(
     finally:
         conn.close()
     logger.info("persist_bootstrap: daily_limit=%d (%s)", count, trade_date)
+    _invalidate_board_reads()
     return count
 
 
@@ -109,6 +123,7 @@ def persist_stock_basic(
     finally:
         conn.close()
     logger.info("persist_bootstrap: stock_basic=%d", count)
+    _invalidate_board_reads()
     return count
 
 
@@ -137,6 +152,7 @@ def persist_lu_desc(
     finally:
         conn.close()
     logger.info("persist_bootstrap: stock_basic.lu_desc=%d", count)
+    _invalidate_board_reads()
     return count
 
 
@@ -173,4 +189,5 @@ def persist_auction_snapshot(
     finally:
         conn.close()
     logger.info("persist_bootstrap: auction_limit=%d (%s)", count, trade_date)
+    _invalidate_board_reads()
     return count

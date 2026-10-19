@@ -199,7 +199,7 @@ class MdbxQuoteSource(QuoteSource):
                     raw = await proc.stdout.readline()
                     if not raw:
                         break
-                    tick = parse_mdbx_line(raw.decode("utf-8", "replace"))
+                    tick = parse_mdbx_line(raw)  # bytes 直传：jiter 免一次 decode
                     if tick is None:
                         continue
                     cursor = tick.recv_idx + 1
@@ -309,7 +309,7 @@ class MdbxReplaySource(QuoteSource):
                 raw = await proc.stdout.readline()
                 if not raw:
                     break
-                tick = parse_mdbx_line(raw.decode("utf-8", "replace"))
+                tick = parse_mdbx_line(raw)  # bytes 直传：jiter 免一次 decode
                 if tick is None:
                     continue
                 cur_ms = parse_tick_time_ms(tick.time)
