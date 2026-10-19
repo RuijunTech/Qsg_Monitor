@@ -50,10 +50,14 @@ const amount = (value: number | null) => {
 };
 
 // ── 13 列定义：展示顺序/列宽都由此驱动（顺序、宽度可拖拽，见下方 shared store）──
+// 列宽按「内容刚好放得下 + 不横滚」定：单元格内边距只留 px-1(8px)，12 个固定列
+// 合计 758px，文字刚好不被截断（宽度缩 4px 同时内边距也缩 4px，文字可用宽不变）。
+// 「异动原因」是**弹性列**（colgroup 不写 width）：吃掉剩余宽度，下限 100px。
+// → 表最小宽 858px，视口 ≥ 876px 永远不会出横向滚动条（含 mx-2 与边框）。
 type ColDef = {
   key: string;
   label: string;
-  width: number; // 默认宽度（px）
+  width: number; // 默认宽度（px）；弹性列仅作拖拽起点
   minWidth: number;
   sortable?: boolean;
   cellClass?: string;
@@ -61,29 +65,34 @@ type ColDef = {
 };
 
 const COLS: ColDef[] = [
-  { key: 'time', label: '时间', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono text-slate-500', render: (r) => r.time?.slice(0, 8) || '-' },
-  { key: 'code', label: '代码', width: 70, minWidth: 56, cellClass: 'truncate font-mono font-semibold text-slate-700', render: (r) => r.code || '-' },
-  { key: 'name', label: '名称', width: 90, minWidth: 72, cellClass: 'truncate text-slate-800', render: (r) => r.name || '-' },
-  { key: 'price', label: '最新价', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.price) },
-  { key: 'pct_chg', label: '涨幅', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono font-semibold', render: (r) => <span style={{ color: pctColor(r.pct_chg) }}>{fmt(r.pct_chg, '%')}</span> },
-  { key: 'auction_pct', label: '竞价涨幅', width: 80, minWidth: 64, sortable: true, cellClass: 'truncate font-mono', render: (r) => <span style={{ color: pctColor(r.auction_pct) }}>{fmt(r.auction_pct, '%')}</span> },
-  { key: 'auction_amount', label: '竞价金额', width: 88, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.auction_amount) },
-  { key: 'amount', label: '金额', width: 84, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.amount) },
-  { key: 'float_mv', label: '流值', width: 84, minWidth: 72, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
-  { key: 'score', label: '得分', width: 70, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.score) },
-  { key: 'seal_prob', label: '封板概率', width: 80, minWidth: 64, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmtProb(r.seal_prob) },
-  { key: 'topics', label: '概念', width: 110, minWidth: 80, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
-  { key: 'content', label: '异动原因', width: 400, minWidth: 120, cellClass: 'truncate text-slate-600', render: (r, cf) => { const c = cf === 'news' ? r.news : r.reason; return <span title={c || ''}>{c || '-'}</span>; } },
+  { key: 'time', label: '时间', width: 68, minWidth: 60, sortable: true, cellClass: 'truncate font-mono text-slate-500', render: (r) => r.time?.slice(0, 8) || '-' },
+  { key: 'code', label: '代码', width: 56, minWidth: 48, cellClass: 'truncate font-mono font-semibold text-slate-700', render: (r) => r.code || '-' },
+  { key: 'name', label: '名称', width: 72, minWidth: 64, cellClass: 'truncate text-slate-800', render: (r) => r.name || '-' },
+  { key: 'price', label: '最新价', width: 60, minWidth: 52, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.price) },
+  { key: 'pct_chg', label: '涨幅', width: 64, minWidth: 56, sortable: true, cellClass: 'truncate font-mono font-semibold', render: (r) => <span style={{ color: pctColor(r.pct_chg) }}>{fmt(r.pct_chg, '%')}</span> },
+  { key: 'auction_pct', label: '竞价涨幅', width: 64, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => <span style={{ color: pctColor(r.auction_pct) }}>{fmt(r.auction_pct, '%')}</span> },
+  { key: 'auction_amount', label: '竞价金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.auction_amount) },
+  { key: 'amount', label: '金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.amount) },
+  { key: 'float_mv', label: '流值', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
+  { key: 'score', label: '得分', width: 54, minWidth: 46, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.score) },
+  { key: 'seal_prob', label: '封板概率', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmtProb(r.seal_prob) },
+  { key: 'topics', label: '概念', width: 72, minWidth: 64, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
+  { key: 'content', label: '异动原因', width: 180, minWidth: 100, cellClass: 'truncate text-slate-600', render: (r, cf) => { const c = cf === 'news' ? r.news : r.reason; return <span title={c || ''}>{c || '-'}</span>; } },
 ];
 
 const COL_BY_KEY: Record<string, ColDef> = Object.fromEntries(COLS.map((c) => [c.key, c]));
 const DEFAULT_ORDER = COLS.map((c) => c.key);
-const DEFAULT_WIDTHS: Record<string, number> = Object.fromEntries(COLS.map((c) => [c.key, c.width]));
+// 弹性列（异动原因）默认不给宽度：colgroup 不写 width → 固定列占完后剩余空间全给它
+const FLEX_KEYS = new Set(['content']);
+const DEFAULT_WIDTHS: Record<string, number> = Object.fromEntries(
+  COLS.filter((c) => !FLEX_KEYS.has(c.key)).map((c) => [c.key, c.width]),
+);
 const KNOWN = new Set(DEFAULT_ORDER);
 
 // ── 列顺序/列宽的共享存档（6~7 张表共用一份；localStorage 持久化）──────────────
 type Prefs = { order: string[]; widths: Record<string, number> };
-const STORAGE_KEY = 'qsg:board:columns:v2';
+// v5：内边距 px-1 + 宽度再缩 4px/列，旧存档（含更宽的自定义值）一律作废。
+const STORAGE_KEY = 'qsg:board:columns:v5';
 const DEFAULT_PREFS: Prefs = { order: DEFAULT_ORDER, widths: DEFAULT_WIDTHS };
 
 function sanitizePrefs(raw: unknown): Prefs {
@@ -158,7 +167,7 @@ function SortableTh({
   sort: SortKey;
   asc: boolean;
   onSort: (key: SortKey) => void;
-  onResizeStart: (e: ReactPointerEvent, key: string) => void;
+  onResizeStart: (e: ReactPointerEvent, key: string, renderedW?: number) => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: col.key });
   return (
@@ -177,7 +186,7 @@ function SortableTh({
         onClick={() => {
           if (col.sortable) onSort(col.key as SortKey);
         }}
-        className={`relative px-2 py-2 pr-3 ${col.sortable ? 'cursor-pointer select-none' : ''}`}
+        className={`relative px-1 py-2 pr-2 ${col.sortable ? 'cursor-pointer select-none' : ''}`}
       >
         {label}
         {sort === col.key ? (asc ? ' ↑' : ' ↓') : ''}
@@ -185,7 +194,8 @@ function SortableTh({
           title="拖动调整列宽"
           onPointerDown={(e) => {
             e.stopPropagation();
-            onResizeStart(e, col.key);
+            // 弹性列没存宽度，从它当前的渲染宽度开始拖，避免跳变
+            onResizeStart(e, col.key, (e.currentTarget.parentElement as HTMLElement | null)?.offsetWidth);
           }}
           onClick={(e) => e.stopPropagation()}
           className="absolute right-0 top-0 h-full w-1.5 cursor-col-resize touch-none select-none hover:bg-slate-300/70"
@@ -221,7 +231,11 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
   }, [hideHidden, sort, asc, table.rows]);
 
   const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
-  const totalWidth = useMemo(() => order.reduce((sum, k) => sum + (widths[k] || 0), 0), [order, widths]);
+  // 表的最小宽度 = 固定列之和 + 弹性列下限（弹性列本身不写死宽度，吃掉剩余空间）
+  const totalWidth = useMemo(
+    () => order.reduce((sum, k) => sum + (widths[k] ?? COL_BY_KEY[k].minWidth), 0),
+    [order, widths],
+  );
 
   const handleSort = (key: SortKey) => {
     if (sort === key) setAsc((v) => !v);
@@ -244,10 +258,10 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
   // 拖列宽：pointermove 用 rAF 节流，避免共享 store 触发 6 张表每帧全量重渲染。
   const resize = useRef<{ key: string; startX: number; startW: number } | null>(null);
   const raf = useRef(0);
-  const onResizeStart = useCallback((e: ReactPointerEvent, key: string) => {
+  const onResizeStart = useCallback((e: ReactPointerEvent, key: string, renderedW?: number) => {
     e.preventDefault();
     const cur = getSnapshot();
-    resize.current = { key, startX: e.clientX, startW: cur.widths[key] ?? COL_BY_KEY[key].width };
+    resize.current = { key, startX: e.clientX, startW: cur.widths[key] ?? renderedW ?? COL_BY_KEY[key].width };
     const onMove = (ev: PointerEvent) => {
       const r = resize.current;
       if (!r || raf.current) return;
@@ -282,15 +296,19 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
       }}
       onDragCancel={() => setActiveKey(null)}
     >
-      {/* 每张表封顶 8 行（固定）。行高 ≈ 35px（td py-2 + 12px×1.5 行高），表头 35px。
-          上限 = 35N+37，N=8 → 317px(19.8125rem)。内容不足时按内容自适应（空表只占表头 + 一行「暂无数据」），
-          超出上限才在该表内滚动（表头吸顶）。行高/字号变化时同步调整。
-          列宽合计 < 容器时按 w-full 比例铺满；超出则横向滚动（minWidth=列宽合计）。 */}
-      <div className="max-h-[19.8125rem] overflow-auto rounded-b-lg border border-slate-200 bg-white">
+      {/* 表体高度由外层 flex 分派（页面 = h-dvh 列，每组/每表 flex-1）：行数自动随视口伸缩。
+          2560 纵向铺满、零滚动条；视口变矮时只是少看几行（行高固定 ≈35px，不会压扁），
+          多出来的行在本表内滚动，表头 sticky 吸顶。
+          保底 min-h-[4.5rem] = 72px = 表头 35 + 1 行 35 + 边框 2，保证任何情况下至少看得见一行数据
+          （只有视口低于约 1000px 才会咬住，六表下限合计 ≈1002px）。
+          列宽：固定列用 colgroup 的 px，弹性列（异动原因）不写宽度 → 吃掉剩余空间；
+          只有视口窄到「固定列之和 + 弹性列下限」以下才会横滚（≈858px + 边距）。 */}
+      <div className="min-h-[4.5rem] flex-1 overflow-auto rounded-b-lg border border-slate-200 bg-white">
         <table className="w-full table-fixed border-collapse text-[12px]" style={{ minWidth: totalWidth }}>
           <colgroup>
             {order.map((k) => (
-              <col key={k} style={{ width: widths[k] }} />
+              // 弹性列（异动原因）不写 width：固定列占完后，剩余宽度全归它
+              <col key={k} style={widths[k] ? { width: widths[k] } : undefined} />
             ))}
           </colgroup>
           <thead className="sticky top-0 z-10 bg-slate-50 text-left text-slate-600">
@@ -328,7 +346,7 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
                   {order.map((k) => {
                     const col = COL_BY_KEY[k];
                     return (
-                      <td key={k} className={`px-2 py-2 ${col.cellClass ?? ''}`}>
+                      <td key={k} className={`px-1 py-2 ${col.cellClass ?? ''}`}>
                         {col.render(row, contentField)}
                       </td>
                     );
