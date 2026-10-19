@@ -296,16 +296,17 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
       }}
       onDragCancel={() => setActiveKey(null)}
     >
-      {/* 表体高度由外层 flex 分派（页面 = h-dvh 列，每组/每表 flex-1）：行数自动随视口伸缩。
-          保底 7 行数据 = min-h-[282px] = 表头 35 + 7×35 + 边框 2；空表降到 72px（表头 + 1 行）。
-          这条保底也是页面高度阈值的来源：两列 <1272px、一列 <2295px 时组区出现滚动条，
-          每张有数据的表固定看得见 7 行；够高时继续铺满（2560 纵向约 19 行，不封顶）。
+      {/* 表体高度固定 7 行 = 282px（表头 35 + 7×35 + 边框 2），不随视口弹：
+          行数 > 7 就在本表内滚（首板竞价 70 行也只占 282px，否则组区滚动条长达数千 px）；
+          行数 < 7 也撑到 282px（两表等高、列线对齐）；空表降到 72px（表头 + 1 行）。
+          组区高度固定后：视口高 < 阈值（两列 1212px、一列 2235px）时组区出滚动条，
+          高于阈值时多余高度变成组区底部留白。
           口径：行高 35 = 12px×1.5 行高 + py-2 16 + border-b 1；改字号/py 必须重算 282 与阈值，
           且**用 px 不用 rem**（浏览器默认字号会改 rem 的实际像素）。
           行数多于可见行时在本表内滚动（scrollbar-width: thin 收敛视觉噪音），表头 sticky 吸顶。
           列宽：固定列用 colgroup 的 px，弹性列（异动原因）不写宽度 → 吃掉剩余空间；
           只有视口窄到「固定列之和 + 弹性列下限」以下才会横滚（≈858px + 边距）。 */}
-      <div className={`${rows.length ? 'min-h-[282px]' : 'min-h-[72px]'} flex-1 overflow-auto [scrollbar-width:thin] rounded-b-lg border border-slate-200 bg-white`}>
+      <div className={`${rows.length ? 'h-[282px] shrink-0' : 'min-h-[72px] flex-1'} overflow-auto [scrollbar-width:thin] rounded-b-lg border border-slate-200 bg-white`}>
         <table className="w-full table-fixed border-collapse text-[12px]" style={{ minWidth: totalWidth }}>
           <colgroup>
             {order.map((k) => (
