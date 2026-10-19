@@ -122,6 +122,17 @@ QSG_SIGNAL_LIVE_NO_CLOSE_CHECK = os.getenv(
 ).strip().lower() in ("1", "true", "yes", "on")
 # 调试/联调灰度：只跑指定 6 位代码（逗号分隔；透传宿主）
 QSG_SIGNAL_LIVE_SYMBOLS = os.getenv("QSG_SIGNAL_LIVE_SYMBOLS", "").strip()
+# 归并模式灰度（透传宿主 `--merge-mode`）：watermark | independent。
+# 空 = 按模式推导（live→independent，replay→watermark）。
+QSG_SIGNAL_LIVE_MERGE_MODE = os.getenv("QSG_SIGNAL_LIVE_MERGE_MODE", "").strip()
+# 读纪律每轮每类最多读的批数（透传宿主 `--round-batches`；空 = 宿主默认 8，0=不限）
+QSG_SIGNAL_LIVE_ROUND_BATCHES = os.getenv(
+    "QSG_SIGNAL_LIVE_ROUND_BATCHES", ""
+).strip()
+# 每轮每类时间预算毫秒（透传宿主 `--round-span-ms`；空 = 宿主默认 0=不限）
+QSG_SIGNAL_LIVE_ROUND_SPAN_MS = os.getenv(
+    "QSG_SIGNAL_LIVE_ROUND_SPAN_MS", ""
+).strip()
 
 # ── 链路三：进程内打分（factor_store → limit_up 模型 → strategy_score）────────
 # 灰度开关（P4-07）：runner = 旧进程内打分关闭，正式输出由 supervisor/Runner 负责；
@@ -334,6 +345,12 @@ class SignalIngestManager:
             cmd += ["--signal", so]
         if mode == "replay":
             cmd.append("--catchup")
+        if QSG_SIGNAL_LIVE_MERGE_MODE:
+            cmd += ["--merge-mode", QSG_SIGNAL_LIVE_MERGE_MODE]
+        if QSG_SIGNAL_LIVE_ROUND_BATCHES:
+            cmd += ["--round-batches", QSG_SIGNAL_LIVE_ROUND_BATCHES]
+        if QSG_SIGNAL_LIVE_ROUND_SPAN_MS:
+            cmd += ["--round-span-ms", QSG_SIGNAL_LIVE_ROUND_SPAN_MS]
         if QSG_SIGNAL_LIVE_NO_CLOSE_CHECK:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
