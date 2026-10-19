@@ -9,14 +9,21 @@ import BoardToolbar from '@/components/board/BoardToolbar';
 import GroupHeaderBar from '@/components/board/GroupHeaderBar';
 import BoardDetailDrawer from '@/components/board/BoardDetailDrawer';
 
-// ── 高度分派：纯 flex 布局，不写任何 px 常量 ──────────────────────────
-// main 锁定 h-dvh：标题/工具栏 shrink-0，分组区 flex-1；每个 section flex-1（组等高），
-// section 内每张表 flex-1（表等高），表体 flex-1 min-h-0 overflow-auto。
-// 结果：6 张表永远正好铺满一屏，任何视口高度都不出纵向滚动条（2560 纵向就在这段）；
-// 视口变矮时每表少看几行（行高固定，不压扁），多出来的行在各表内滚动。
-// 表体另有 4.5rem 保底（表头 + 1 行），视口 < ~1000px 时才咬住，保证每表至少一行可见。
-// 关键：section / 表格 wrapper / 表体 三级都必须带 min-h-0 —— flex 子项默认最小高度是
-// 内容高度，少了 min-h-0 就会拒绝收缩（54 行的表把整组撑长、自己反而不滚），这是踩过的坑。
+// ── 高度/宽度分派：纯 flex 布局 ──────────────────────────────────────
+// 高度：main 锁定 h-dvh → 标题/工具栏 shrink-0、组区 flex-1（唯一竖向滚动容器）；
+// 每组 flex-1（组等高），表区内每表 flex-1（表等高，表体 flex-1 overflow-auto）。
+// 保底 7 行数据（表体 min-h 282px，见 BoardTable）：视口不够就由组区滚动，够高就继续铺满。
+//   两列阈值 1272px = 75 chrome + 3×(42 组头 + 16 间距 + 43 标题 + 282 表体) + 3×16 组距；
+//   一列阈值 2295px = 75 + 3×(42 + 2×(16 + 43 + 282)) + 3×16。
+//   口径：行高 35px(12×1.5 + py-2 16 + 边框 1)、表头 35、标题条 43、组头 42、chrome≈75。
+//   改字号 / py / 列宽 → 阈值必须重算（界面不会报错，只会静默失真）。
+// 宽度：≥1800 时组内两表并排（表区换轴），<1800 竖排。
+//   并排物理下限 = 2×(858 表最小宽 + 2 边框) + 16 gap + 16 px-2 + 15 滚动条 = 1767px；
+//   取 1800 留 33px 余量（此时「异动原因」弹性列 ≈116px，其下限 100px）。
+// 关键：section / 表区 / 表包装 三级都**不能**带 min-h-0 —— flex 子项 min-height:auto 即
+//   min-content（两列 367 / 一列 724），超出组区才会滚；带了 min-h-0 会被压到内容以下，
+//   表体 min-h 撑破包装、盖到下一组头上。反过来表包装**必须**带 min-w-0：否则 table 的
+//   min-width 成为 min-content，两表并排撑破表区、冒出组级横向滚动条（min-h-0 的同源坑）。
 const groupKey = (id: string, name: string) => {
   const value = `${id} ${name}`.toLowerCase();
   if (value.includes('首板') || value.includes('first')) return 'first';
@@ -58,7 +65,7 @@ export default function BoardPage() {
     .filter((group) => group.tables.length > 0), [groups, enabledGroups, hideEmpty]);
 
   return <main className="flex h-dvh flex-col overflow-hidden bg-slate-100 text-slate-900">
-    <div className="mx-auto flex min-h-0 w-full max-w-[1800px] flex-1 flex-col">
+    <div className="mx-auto flex min-h-0 w-full max-w-[1800px] flex-1 flex-col min-[1800px]:max-w-[2400px]">
       <div className="mx-4 shrink-0">
         <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-3 pb-0">
           <h1 className="m-0 text-lg font-semibold">策略分组监控看板</h1>
@@ -66,11 +73,14 @@ export default function BoardPage() {
         <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideEmpty={hideEmpty} onToggleHideEmpty={() => setHideEmpty((v) => !v)} loading={loading} />
         {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
       </div>
-      {/* 分组区：flex-1 吃掉剩余高度，每组/每表再等比平分；表体有 12rem 保底，小屏时只在这层滚 */}
+      {/* 组区：flex-1 吃掉剩余高度，也是唯一的竖向滚动容器（表体保底 7 行撑破这里时只在这层滚） */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2">
-        {!ready ? <div className="p-8 text-center text-slate-400">验证登录状态…</div> : visibleGroups.map((group) => <section key={group.id} className="mb-4 flex min-h-0 flex-1 flex-col bg-white">
+        {!ready ? <div className="p-8 text-center text-slate-400">验证登录状态…</div> : visibleGroups.map((group) => <section key={group.id} className="mb-4 flex flex-1 flex-col gap-4 bg-white">
           <GroupHeaderBar group={group} />
-          {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="mt-4 flex min-h-0 flex-1 flex-col shadow-sm"><div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-2 text-[12px] text-slate-500"><span className="text-[14px] font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5">{table.count} 只{/* 封板率未实现（后端恒为 null），先注释：· 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`} */}</span></div><BoardTable table={table} contentField={field} onSelect={(row, contentField) => setSelected({ row, contentField })} /></div>; })}
+          {/* 表区：<1800 竖排（两表等高），≥1800 横排（两表等宽并排）；换轴只发生在这一层 */}
+          <div className="flex flex-1 flex-col gap-4 min-[1800px]:flex-row">
+            {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm"><div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-2 text-[12px] text-slate-500"><span className="text-[14px] font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5">{table.count} 只{/* 封板率未实现（后端恒为 null），先注释：· 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`} */}</span></div><BoardTable table={table} contentField={field} onSelect={(row, contentField) => setSelected({ row, contentField })} /></div>; })}
+          </div>
         </section>)}
         {!loading && ready && groups.length === 0 && <div className="p-8 text-center text-slate-400">暂无看板数据</div>}
       </div>
