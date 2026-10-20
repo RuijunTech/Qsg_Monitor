@@ -92,7 +92,7 @@ def test_panels_columns_merges_model_columns_in_display_order(db):
     model_cols = {c["key"]: c for c in merged if not c["base"]}
     assert model_cols["limit_up_v1.score"]["format"] == "float:0"
     assert model_cols["limit_up_v1.seal_prob"]["format"] == "prob"
-    assert model_cols["limit_up_v1.score"]["label"] == "得分"
+    assert model_cols["limit_up_v1.score"]["label"] == "得分值"
 
 
 def test_disabled_model_column_is_excluded(db):

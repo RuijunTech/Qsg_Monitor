@@ -269,7 +269,7 @@ CREATE TABLE IF NOT EXISTS board_model_column (
 
 ```json
 [
-  {"column_key": "limit_up_v1.score",     "model_id": "limit_up_v1", "output_name": "score",     "label": "得分",     "display_order": 95, "format": "float:0", "sortable": 1, "enabled": 1},
+  {"column_key": "limit_up_v1.score",     "model_id": "limit_up_v1", "output_name": "score",     "label": "得分值",   "display_order": 95, "format": "float:0", "sortable": 1, "enabled": 1},
   {"column_key": "limit_up_v1.seal_prob", "model_id": "limit_up_v1", "output_name": "seal_prob", "label": "封板概率", "display_order": 96, "format": "prob",    "sortable": 1, "enabled": 1}
 ]
 ```
@@ -329,7 +329,7 @@ SSE `GET /board/first-board-auction/stream`，事件 `panels`，data 结构（�
     {"key": "time",           "label": "时间",     "base": true,  "display_order": 10,  "sortable": true},
     {"key": "code",           "label": "代码",     "base": true,  "display_order": 20,  "sortable": false},
     {"key": "float_mv",       "label": "流值",     "base": true,  "display_order": 90,  "sortable": true},
-    {"key": "limit_up_v1.score",     "label": "得分",     "base": false, "display_order": 95, "sortable": true, "format": "float:0", "unit": null},
+    {"key": "limit_up_v1.score",     "label": "得分值",   "base": false, "display_order": 95, "sortable": true, "format": "float:0", "unit": null},
     {"key": "limit_up_v1.seal_prob", "label": "封板概率", "base": false, "display_order": 96, "sortable": true, "format": "prob",    "unit": null},
     {"key": "topics",         "label": "概念",     "base": true,  "display_order": 100, "sortable": false}
   ],

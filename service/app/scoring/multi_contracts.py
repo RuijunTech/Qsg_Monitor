@@ -52,7 +52,7 @@ DEFAULT_BOARD_COLUMN_ROWS: tuple[dict, ...] = (
         "column_key": "limit_up_v1.score",
         "model_id": "limit_up_v1",
         "output_name": "score",
-        "label": "得分",
+        "label": "得分值",
         "display_order": 95,
         "format": "float:0",
         "unit": None,
