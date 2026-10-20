@@ -465,8 +465,10 @@ class MultiRunner:
         report.pool_size = len(pool)
 
         # 因子快照（一次读取、签名校验；不稳定重试由 FactorSnapshot 内部处理）。
+        # 必须用上下文管理器：Snapshot 持有 mmap/fd，逐轮不关会持续泄漏。
         try:
-            reading = FactorSnapshot(self.factor_source).read()
+            with FactorSnapshot(self.factor_source) as snapshot:
+                reading = snapshot.read()
         except FactorSnapshotError as exc:
             report.errors.append(f"因子段不可用：{exc}")
             logger.error("multi: 因子段不可用：%s", exc)

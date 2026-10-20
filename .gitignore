@@ -42,3 +42,6 @@ service/data/mdbx/
 
 # SDD 工作区（临时调度产物）
 .superpowers/
+
+# 模型产物（代码解压/权重/临时演示模型）：按 D16 由部署放置到固定目录，不进仓库
+service/models/
