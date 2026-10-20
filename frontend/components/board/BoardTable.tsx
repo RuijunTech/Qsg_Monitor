@@ -2,6 +2,7 @@
 
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -25,22 +26,13 @@ import {
   useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import type { BoardRow, BoardTableData } from '@/lib/boardTypes';
+import type { BoardColumn, BoardRow, BoardTableData } from '@/lib/boardTypes';
 import { fmt, fmtProb, pctColor } from './theme';
 
 export type ContentField = 'reason' | 'news';
 
-// 可排序列：#1 时间 + 全部数值列（代码/名称/概念/文本列不参与）。
-type SortKey =
-  | 'time'
-  | 'price'
-  | 'pct_chg'
-  | 'auction_pct'
-  | 'auction_amount'
-  | 'amount'
-  | 'float_mv'
-  | 'score'
-  | 'seal_prob';
+// 排序键：基础列 key + 动态模型列 key（column_key，如 limit_up_v1.score）。
+type SortKey = string;
 
 const amount = (value: number | null) => {
   if (value == null) return '-';
@@ -74,8 +66,6 @@ const COLS: ColDef[] = [
   { key: 'auction_amount', label: '竞价金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.auction_amount) },
   { key: 'amount', label: '金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.amount) },
   { key: 'float_mv', label: '流值', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
-  { key: 'score', label: '得分', width: 54, minWidth: 46, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.score) },
-  { key: 'seal_prob', label: '封板概率', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmtProb(r.seal_prob) },
   { key: 'topics', label: '概念', width: 72, minWidth: 64, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
   { key: 'content', label: '异动原因', width: 180, minWidth: 100, cellClass: 'truncate text-slate-600', render: (r, cf) => { const c = cf === 'news' ? r.news : r.reason; return <span title={c || ''}>{c || '-'}</span>; } },
 ];
@@ -87,28 +77,59 @@ const FLEX_KEYS = new Set(['content']);
 const DEFAULT_WIDTHS: Record<string, number> = Object.fromEntries(
   COLS.filter((c) => !FLEX_KEYS.has(c.key)).map((c) => [c.key, c.width]),
 );
-const KNOWN = new Set(DEFAULT_ORDER);
+// 动态模型列的默认宽度/最小宽度（得分/概率类窄列）
+const MODEL_WIDTH = 58;
+const MODEL_MIN_WIDTH = 48;
+
+// ── 模型列渲染（§5.5 format 词表；未知 format 按 float:2 兑底）──────────────
+const fmtModel = (value: number | null | undefined, format?: string | null): string => {
+  if (value == null) return '-';
+  const [kind, arg] = (format || 'float:2').split(':');
+  const digits = Number.isFinite(Number(arg)) ? Math.max(0, Math.min(6, Number(arg))) : 2;
+  switch (kind) {
+    case 'int':
+      return value.toFixed(0);
+    case 'pct':
+      return `${(value * 100).toFixed(digits)}%`;
+    case 'prob':
+      return `${(value * 100).toFixed(1)}%`;
+    case 'amount':
+      return amount(value);
+    default:
+      return value.toFixed(digits);
+  }
+};
+
+const modelColDef = (col: BoardColumn): ColDef => ({
+  key: col.key,
+  label: col.label,
+  width: MODEL_WIDTH,
+  minWidth: MODEL_MIN_WIDTH,
+  sortable: col.sortable !== false,
+  cellClass: 'truncate font-mono',
+  render: (r) => fmtModel(r.model_values?.[col.key], col.format),
+});
 
 // ── 列顺序/列宽的共享存档（6~7 张表共用一份；localStorage 持久化）──────────────
 type Prefs = { order: string[]; widths: Record<string, number> };
-// v5：内边距 px-1 + 宽度再缩 4px/列，旧存档（含更宽的自定义值）一律作废。
-const STORAGE_KEY = 'qsg:board:columns:v5';
+// v6：多模型动态列切换（score/seal_prob 移出基础列），旧存档一律作废。
+const STORAGE_KEY = 'qsg:board:columns:v6';
 const DEFAULT_PREFS: Prefs = { order: DEFAULT_ORDER, widths: DEFAULT_WIDTHS };
 
-function sanitizePrefs(raw: unknown): Prefs {
+function sanitizePrefs(raw: unknown, known: Set<string>): Prefs {
   const parsed = (raw && typeof raw === 'object' ? raw : {}) as { order?: unknown; widths?: unknown };
   const order: string[] = [];
   if (Array.isArray(parsed.order)) {
     for (const k of parsed.order) {
-      if (typeof k === 'string' && KNOWN.has(k) && !order.includes(k)) order.push(k);
+      if (typeof k === 'string' && known.has(k) && !order.includes(k)) order.push(k);
     }
   }
   for (const k of DEFAULT_ORDER) if (!order.includes(k)) order.push(k); // 缺的补到末尾
   const widths: Record<string, number> = { ...DEFAULT_WIDTHS };
   if (parsed.widths && typeof parsed.widths === 'object') {
     for (const [k, v] of Object.entries(parsed.widths as Record<string, unknown>)) {
-      if (KNOWN.has(k) && typeof v === 'number' && Number.isFinite(v) && v > 0) {
-        widths[k] = Math.max(COL_BY_KEY[k].minWidth, Math.round(v));
+      if (known.has(k) && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        widths[k] = Math.max(k in DEFAULT_WIDTHS ? COL_BY_KEY[k].minWidth : MODEL_MIN_WIDTH, Math.round(v));
       }
     }
   }
@@ -119,7 +140,8 @@ function loadPrefs(): Prefs {
   if (typeof window === 'undefined') return DEFAULT_PREFS;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    return raw ? sanitizePrefs(JSON.parse(raw)) : DEFAULT_PREFS;
+    // 模块加载时尚无动态列信息，先用基础列集合清洗；动态列由 ensureColumns 合入。
+    return raw ? sanitizePrefs(JSON.parse(raw), new Set(DEFAULT_ORDER)) : DEFAULT_PREFS;
   } catch {
     return DEFAULT_PREFS;
   }
@@ -146,8 +168,32 @@ function updatePrefs(next: Prefs) {
   listeners.forEach((l) => l());
 }
 
+// 动态列到达/变化时把新列键合入存档（增量插入，不动用户已有顺序/宽度）：
+// 按后端 payload 位置插到最近的已知列之后；被后端下线的列从存档里移除。
+function ensureColumns(defaultOrder: string[]): void {
+  const known = new Set(defaultOrder);
+  const order = prefs.order.filter((k) => known.has(k));
+  const missing = defaultOrder.filter((k) => !order.includes(k));
+  if (!missing.length && order.length === prefs.order.length) return;
+  for (const key of missing) {
+    let insertAt = 0;
+    for (let i = defaultOrder.indexOf(key) - 1; i >= 0; i--) {
+      const idx = order.indexOf(defaultOrder[i]);
+      if (idx >= 0) { insertAt = idx + 1; break; }
+    }
+    order.splice(insertAt, 0, key);
+  }
+  const widths = { ...prefs.widths };
+  for (const key of order) {
+    if (!(key in widths) && !FLEX_KEYS.has(key)) widths[key] = key in DEFAULT_WIDTHS ? DEFAULT_WIDTHS[key] : MODEL_WIDTH;
+  }
+  updatePrefs({ order, widths });
+}
+
 interface Props {
   table: BoardTableData;
+  /** 全量列序（SSE 帧携带，D18）；缺省时退化为基础列。 */
+  columns?: BoardColumn[];
   contentField?: ContentField;
   hideHidden?: boolean;
   onSelect?: (row: BoardRow, contentField: ContentField) => void;
@@ -205,12 +251,36 @@ function SortableTh({
   );
 }
 
-export default function BoardTable({ table, contentField = 'reason', hideHidden = true, onSelect }: Props) {
+export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true, onSelect }: Props) {
   const { order, widths } = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  // 动态列定义（D18）：基础列（内置渲染）+ 模型列（columns 驱动，format 渲染）。
+  const colDefs = useMemo(() => {
+    const modelCols = (columns || []).filter((c) => !c.base).map(modelColDef);
+    const byKey: Record<string, ColDef> = {
+      ...COL_BY_KEY,
+      ...Object.fromEntries(modelCols.map((d) => [d.key, d])),
+    };
+    const defaultOrder = columns && columns.length ? columns.map((c) => c.key) : DEFAULT_ORDER;
+    return { byKey, defaultOrder, modelKeys: new Set(modelCols.map((d) => d.key)) };
+  }, [columns]);
+  const defsRef = useRef(colDefs);
+  defsRef.current = colDefs;
+  // 列集合变化（新模型列/停用列）→ 合入本地存档（增量插入，不动自定义顺序）。
+  const columnsKey = colDefs.defaultOrder.join('|');
+  useEffect(() => {
+    ensureColumns(colDefs.defaultOrder);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [columnsKey]);
   const [sort, setSort] = useState<SortKey>('time');
   const [asc, setAsc] = useState(false); // false = 降序（默认）
   const [activeKey, setActiveKey] = useState<string | null>(null); // 正在拖拽的列（DragOverlay 预览用）
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+
+  const valueOf = useCallback(
+    (row: BoardRow, key: string): number | string | null | undefined =>
+      defsRef.current.modelKeys.has(key) ? row.model_values?.[key] ?? null : row[key as keyof BoardRow] as number | string | null,
+    [],
+  );
 
   const rows = useMemo(() => {
     const visible = hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows;
@@ -223,18 +293,18 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
         if (!av || !bv) return !av && !bv ? 0 : !av ? 1 : -1;
         return av < bv ? -dir : av > bv ? dir : 0;
       }
-      const av = a[sort];
-      const bv = b[sort];
+      const av = valueOf(a, sort);
+      const bv = valueOf(b, sort);
       if (av == null || bv == null) return av == null && bv == null ? 0 : av == null ? 1 : -1;
       return av < bv ? -dir : av > bv ? dir : 0;
     });
-  }, [hideHidden, sort, asc, table.rows]);
+  }, [hideHidden, sort, asc, table.rows, valueOf]);
 
   const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
   // 表的最小宽度 = 固定列之和 + 弹性列下限（弹性列本身不写死宽度，吃掉剩余空间）
   const totalWidth = useMemo(
-    () => order.reduce((sum, k) => sum + (widths[k] ?? COL_BY_KEY[k].minWidth), 0),
-    [order, widths],
+    () => order.reduce((sum, k) => sum + (widths[k] ?? colDefs.byKey[k]?.minWidth ?? MODEL_MIN_WIDTH), 0),
+    [order, widths, colDefs],
   );
 
   const handleSort = (key: SortKey) => {
@@ -261,11 +331,11 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
   const onResizeStart = useCallback((e: ReactPointerEvent, key: string, renderedW?: number) => {
     e.preventDefault();
     const cur = getSnapshot();
-    resize.current = { key, startX: e.clientX, startW: cur.widths[key] ?? renderedW ?? COL_BY_KEY[key].width };
+    resize.current = { key, startX: e.clientX, startW: cur.widths[key] ?? renderedW ?? defsRef.current.byKey[key]?.width ?? MODEL_WIDTH };
     const onMove = (ev: PointerEvent) => {
       const r = resize.current;
       if (!r || raf.current) return;
-      const w = Math.max(COL_BY_KEY[r.key].minWidth, Math.round(r.startW + ev.clientX - r.startX));
+      const w = Math.max(defsRef.current.byKey[r.key]?.minWidth ?? MODEL_MIN_WIDTH, Math.round(r.startW + ev.clientX - r.startX));
       raf.current = window.requestAnimationFrame(() => {
         raf.current = 0;
         const now = getSnapshot();
@@ -318,7 +388,8 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
             <SortableContext items={order} strategy={horizontalListSortingStrategy}>
               <tr>
                 {order.map((k) => {
-                  const col = COL_BY_KEY[k];
+                  const col = colDefs.byKey[k];
+                  if (!col) return null; // 后端已下线的列（存档清理前的过渡帧）
                   return (
                     <SortableTh
                       key={k}
@@ -347,7 +418,8 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
                   className={`cursor-pointer border-b border-slate-100 hover:bg-blue-50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}
                 >
                   {order.map((k) => {
-                    const col = COL_BY_KEY[k];
+                    const col = colDefs.byKey[k];
+                    if (!col) return null;
                     return (
                       <td key={k} className={`px-1 py-1 ${col.cellClass ?? ''}`}>
                         {col.render(row, contentField)}
@@ -365,7 +437,7 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
         {activeKey ? (
           <div className="inline-flex max-w-[140px] items-center rounded border border-slate-300 bg-white px-2 py-1 text-[12px] font-semibold text-slate-700 shadow-lg">
             <span className="truncate">
-              {activeKey === 'content' ? contentHeader : COL_BY_KEY[activeKey]?.label}
+              {activeKey === 'content' ? contentHeader : colDefs.byKey[activeKey]?.label ?? activeKey}
             </span>
           </div>
         ) : null}

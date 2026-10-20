@@ -80,8 +80,14 @@ def startup_scoring() -> ScoringStartup:
         if conn is not None:
             conn.close()
     _start_task_runner(db_path, result)
-    _start_consumer(db_path, result)
-    _autostart_main_chain(result)
+    # D2（multi-model 切换）：旧消费者与正式链自动重建不再启动（代码休眠）。
+    # 需临时诊断旧链路时设 QSG_SCORING_LEGACY=1。
+    if os.getenv("QSG_SCORING_LEGACY", "") not in {"", "0", "false", "False"}:
+        _start_consumer(db_path, result)
+        _autostart_main_chain(result)
+    else:
+        logger.info("scoring: 旧打分链路已休眠（multi-model Runner 接管）；"
+                    "诊断需临时启用时设 QSG_SCORING_LEGACY=1")
     return result
 
 

@@ -64,8 +64,6 @@ COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec("code", "代码", DERIVED_FROM_SOURCE, "各来源 ts_code → 6 位代码", "无代码则整行丢弃"),
     ColumnSpec("name", "名称", STOCK_BASIC, "immutable.db.stock_basic.name", "降级 market_state.stock_names → daily_limit.name；仍无 → 6 位代码"),
     ColumnSpec("pct_chg", "涨幅", AGGREGATION_INTRADAY, "shm 快照 pct_chg（仅当日、每 tick）；无快照或无可用价时回落 immutable.db.stock_status.pct_chg（封板事件时点值）", "竞价表降级同源的竞价涨幅；否则 null", PER_TABLE_PCT_CHG),
-    ColumnSpec("score", "得分", STRATEGY_TASK, "immutable.db.strategy_score.score（runner：release_id 非空；in_process：strategy_id=limit_up_v1）", per_table=PER_TABLE_SCORE),
-    ColumnSpec("seal_prob", "封板概率", STRATEGY_TASK, "immutable.db.strategy_score.seal_prob（与 score 同一来源行）", per_table=PER_TABLE_SEAL_PROB),
     ColumnSpec("amount", "金额", MARKET_SNAPSHOT, "shm 快照槽 amount（tick acc_turover，元，仅当日）", "null（历史日期无快照 → null）"),
     ColumnSpec("float_mv", "流值", DAILY_BASIC,
                "当日：daily_basic.float_share × 最新价 现算（circ_mv 盘中未发布）；无股本/无现价回落基准日 circ_mv；历史日期用当日 circ_mv（万元 → 元）"),
@@ -78,4 +76,50 @@ FIELDS: tuple[str, ...] = tuple(column.field for column in COLUMNS)
 
 # 资讯组表格使用的列（「新闻事件」列替代「异动原因」）
 NEWS_FIELD = "news"
+
+# ── 多模型动态列（D18）：基础 11 列 + DB 模型列 → 全量 columns 响应 ───────────
+
+#: 基础列的展示序（§6.1，与前端 COLS 一致）：display_order = 10,20,…,110。
+#: 「异动原因/新闻事件」在 payload 里的 key 是 ``content``（行字段仍是 reason/news，
+#: 由前端按分组切换渲染）。
+_BASE_ORDER: tuple[tuple[str, str, bool], ...] = (
+    ("time", "时间", True),
+    ("code", "代码", False),
+    ("name", "名称", False),
+    ("price", "最新价", True),
+    ("pct_chg", "涨幅", True),
+    ("auction_pct", "竞价涨幅", True),
+    ("auction_amount", "竞价金额", True),
+    ("amount", "金额", True),
+    ("float_mv", "流值", True),
+    ("topics", "概念", False),
+    ("content", "异动原因", False),
+)
+
+#: 行数据里继续携带的兼容键（旧 drawer/测试）；权威数据在 model_values。
+LEGACY_ROW_FIELDS: tuple[str, ...] = ("score", "seal_prob")
+
+#: 行字段下界 = 基础列 + 兼容键（六张表测试用 set(FIELDS) <= set(row) 检查）。
+ROW_FIELDS: tuple[str, ...] = FIELDS + LEGACY_ROW_FIELDS
+
+
+def _base_columns_payload() -> list[dict]:
+    """基础列的响应形态（§6.4）：不带 format（渲染器按 key 内置）。"""
+    return [
+        {"key": key, "label": label, "base": True,
+         "display_order": (index + 1) * 10, "sortable": sortable}
+        for index, (key, label, sortable) in enumerate(_BASE_ORDER)
+    ]
+
+
+def panels_columns() -> list[dict]:
+    """全量列序（D18）：基础列（代码定义）+ 模型列（DB 驱动），按 display_order 排序。
+
+    同值按 column_key 字典序稳定排序；模型列带 format/unit（词表见 §5.5）。
+    """
+    from . import sources
+
+    merged = _base_columns_payload() + sources.load_model_columns()
+    merged.sort(key=lambda col: (int(col["display_order"]), str(col["key"])))
+    return merged
 NEWS_STORE = "events.db.title（缺失回落 topic_name），截断 28 字 + 事件距今标签"

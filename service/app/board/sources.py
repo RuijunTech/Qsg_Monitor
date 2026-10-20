@@ -978,6 +978,84 @@ def load_strategy_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
     }
 
 
+# ── 多模型打分产出（model_score_latest + 列配置，D13/D18/D26）────────────
+
+
+@_scope_cached
+def load_model_columns() -> list[dict]:
+    """enabled 模型列（§5.5）：按 display_order 排序；空表时代码默认兑底。"""
+    rows = _select(
+        "board_model_column",
+        "column_key, model_id, output_name, label, display_order, format, unit, sortable",
+        "enabled = 1 ORDER BY display_order, column_key",
+        (),
+    )
+    if rows:
+        return [
+            {
+                "key": str(row["column_key"]),
+                "label": str(row["label"]),
+                "model_id": str(row["model_id"]),
+                "output_name": str(row["output_name"]),
+                "display_order": int(row["display_order"]),
+                "format": row["format"],
+                "unit": row["unit"],
+                "sortable": bool(row["sortable"]),
+                "base": False,
+            }
+            for row in rows
+        ]
+    from ..scoring import multi_contracts
+
+    return [
+        {
+            "key": row["column_key"], "label": row["label"],
+            "model_id": row["model_id"], "output_name": row["output_name"],
+            "display_order": row["display_order"], "format": row["format"],
+            "unit": row["unit"], "sortable": bool(row["sortable"]), "base": False,
+        }
+        for row in multi_contracts.DEFAULT_BOARD_COLUMN_ROWS
+    ]
+
+
+@_scope_cached
+def load_admission_output() -> str | None:
+    """准入门槛字段（D19）：registry 里唯一非空 admission_output（enabled 模型）。"""
+    rows = _select(
+        "model_registry",
+        "admission_output",
+        "admission_output IS NOT NULL AND admission_output != '' AND enabled = 1",
+        (),
+    )
+    for row in rows:
+        value = str(row["admission_output"])
+        if value:
+            return value
+    return None
+
+
+@_scope_cached
+def load_model_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
+    """``{ts_code: {column_key: value}}`：只含 enabled 列（D26）；缺失列不出键。"""
+    enabled = {column["key"] for column in load_model_columns()}
+    rows = _select(
+        "model_score_latest",
+        "ts_code, model_id, output_name, value",
+        "trade_date = ?",
+        (trade_date,),
+    )
+    out: dict[str, dict[str, float | None]] = {}
+    for row in rows:
+        key = f"{row['model_id']}.{row['output_name']}"
+        if key not in enabled:
+            continue
+        code = str(row["ts_code"])
+        values = out.setdefault(code, {})
+        if key not in values:  # 同键多行时首行最新（无排序保证时保守取首）
+            values[key] = _number(row["value"])
+    return out
+
+
 # ── 汇总 ──────────────────────────────────────────────────────────────────────
 
 
@@ -1016,6 +1094,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
 
     watch: set[str] = set(prev_limit) | set(auction) | set(status)
     watch |= set(scores)  # load_strategy_scores 返回 {ts_code: {...}}（值为 dict，不是二元组）
+    watch |= set(load_model_scores(trade_date))  # 多模型出分标的同样进关注集合
     for ts, snap in snapshot.items():
         upper = _number(snap.get("upper_limit")) or 0.0
         price = _number(snap.get("price")) or 0.0

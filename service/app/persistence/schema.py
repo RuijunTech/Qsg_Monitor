@@ -202,6 +202,47 @@ DDL = [
         size_mb REAL,
         updated_at TEXT
     )""",
+    # ── 多模型打分（multi-model-score-board-requirements.md §5）──
+    # 最新结果表：一行 = (交易日, 标的, 模型, 输出字段)，UPSERT 仅保留最新（D13）。
+    """CREATE TABLE IF NOT EXISTS model_score_latest (
+        trade_date TEXT NOT NULL,
+        ts_code TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        output_name TEXT NOT NULL,
+        model_version TEXT,
+        value REAL,
+        input_ts REAL,
+        produced_at REAL,
+        updated_at TEXT,
+        release_id TEXT,
+        task_id TEXT,
+        PRIMARY KEY(trade_date, ts_code, model_id, output_name)
+    )""",
+    # 模型登记表：Runner 启动读 + 60s 刷新，盘中版本变更拒绝生效（D16/D24）。
+    """CREATE TABLE IF NOT EXISTS model_registry (
+        model_id TEXT PRIMARY KEY,
+        model_version TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        display_name TEXT,
+        admission_output TEXT,
+        expanded_path TEXT NOT NULL,
+        entry TEXT NOT NULL,
+        input_factors TEXT,
+        timeout_s REAL,
+        updated_at TEXT
+    )""",
+    # 看板模型列配置：columns 响应与 model_values 的键范围（D15/D18/D26）。
+    """CREATE TABLE IF NOT EXISTS board_model_column (
+        column_key TEXT PRIMARY KEY,
+        model_id TEXT NOT NULL,
+        output_name TEXT NOT NULL,
+        label TEXT NOT NULL,
+        display_order INTEGER NOT NULL,
+        format TEXT,
+        unit TEXT,
+        sortable INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1
+    )""",
 ]
 
 # 增量列迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的旧表补列，这里显式补齐。
@@ -231,6 +272,51 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 
 
+def seed_multi_score_defaults(conn: sqlite3.Connection) -> dict[str, int]:
+    """多模型打分默认 seed（D28）：**只在表空时写入**，绝不覆盖已有配置。
+
+    幂等：已有任何行（含运维手工改过的 enabled/label）时直接跳过。
+    返回写入计数 {"model_registry": n, "board_model_column": n}。
+    """
+    from ..scoring import multi_contracts
+
+    written = {"model_registry": 0, "board_model_column": 0}
+    reg_rows = conn.execute("SELECT COUNT(*) FROM model_registry").fetchone()
+    if reg_rows and reg_rows[0] == 0:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        now = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+        for row in multi_contracts.DEFAULT_MODEL_REGISTRY_ROWS:
+            conn.execute(
+                "INSERT INTO model_registry (model_id, model_version, enabled, "
+                " display_name, admission_output, expanded_path, entry, "
+                " input_factors, timeout_s, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    row["model_id"], row["model_version"], row["enabled"],
+                    row["display_name"], row["admission_output"], row["expanded_path"],
+                    row["entry"], row["input_factors"], row["timeout_s"], now,
+                ),
+            )
+            written["model_registry"] += 1
+    col_rows = conn.execute("SELECT COUNT(*) FROM board_model_column").fetchone()
+    if col_rows and col_rows[0] == 0:
+        for row in multi_contracts.DEFAULT_BOARD_COLUMN_ROWS:
+            conn.execute(
+                "INSERT INTO board_model_column (column_key, model_id, output_name, "
+                " label, display_order, format, unit, sortable, enabled) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    row["column_key"], row["model_id"], row["output_name"],
+                    row["label"], row["display_order"], row["format"],
+                    row["unit"], row["sortable"], row["enabled"],
+                ),
+            )
+            written["board_model_column"] += 1
+    return written
+
+
 def init_immutable_db(db_path: str) -> None:
     """幂等初始化不可变状态库（建表 + 索引 + WAL 模式）。
 
@@ -246,6 +332,7 @@ def init_immutable_db(db_path: str) -> None:
         for ddl in DDL:
             conn.execute(ddl)
         _ensure_columns(conn)
+        seed_multi_score_defaults(conn)
         conn.commit()
     finally:
         conn.close()

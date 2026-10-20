@@ -50,7 +50,12 @@ def build_panels() -> dict:
             build_tipping_mode_panels(trade_date),
             build_capacity_mode_panels(trade_date),
         ]
-        return _merge_panels(trade_date, payloads)
+        merged = _merge_panels(trade_date, payloads)
+        # 全量列序（D18）：基础 11 列 + 模型列；帧 hash 去重天然覆盖列变化。
+        from .columns import panels_columns
+
+        merged["columns"] = panels_columns()
+        return merged
 
 
 def _merge_panels(trade_date: str, payloads: list[dict]) -> dict:

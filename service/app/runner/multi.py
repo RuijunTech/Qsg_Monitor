@@ -1,0 +1,586 @@
+"""multi-model Runner（策略计算任务的新执行形态，§4）。
+
+每轮（上一轮完成后 +5s，D6）：
+
+1. （到期时）刷新 registry：新模型加载、停用停跑、版本变更拒绝（D16/D24）；
+2. 只读 immutable.db 取池（六张看板快照表全量行并集，D8）；
+3. 读因子段稳定快照（沿用 ``FactorSnapshot``），组装输入行 = **池 ∩ 因子覆盖集**
+   （D23：无因子标的不出分、不喂全零行）；
+4. 线程池并行推理（``min(模型数, 8)``，软超时按模型，失败/超时互不阻断，D7/D25）；
+5. 每模型多输出同帧写分数段 v2（D14）；
+6. 写状态文件（供 FastAPI 状态接口/告警读取，D27）。
+
+同轮所有模型用同一份因子快照 + 同一份池（快照一致性，D10）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from ..scoring import multi_contracts as mc
+from ..scoring.score_segment_v2 import ScoreWriterV2, SegmentV2Error
+from .factor_snapshot import FactorSnapshot, FactorSnapshotError
+from .pipeline import _group_by_symbol
+
+logger = logging.getLogger("qsg.runner.multi")
+
+
+# ── registry / 池（immutable.db 只读，WAL 多读单写并发安全）──────────────────
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """registry 一行的已校验形态。"""
+
+    model_id: str
+    model_version: str
+    enabled: bool
+    display_name: str
+    admission_output: Optional[str]
+    expanded_path: Path
+    entry: str
+    input_factors: tuple[str, ...]  # 空 = 全部因子
+    timeout_s: float
+
+
+def _ro_connect(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def load_registry(conn: sqlite3.Connection, models_root: Path) -> list[ModelSpec]:
+    rows = conn.execute(
+        "SELECT model_id, model_version, enabled, display_name, admission_output, "
+        " expanded_path, entry, input_factors, timeout_s FROM model_registry "
+        "WHERE enabled = 1"
+    ).fetchall()
+    specs: list[ModelSpec] = []
+    for (model_id, version, enabled, display, admission, expanded, entry,
+         input_factors, timeout_s) in rows:
+        try:
+            mc.check_name(str(model_id), what="model_id")
+        except mc.ContractViolation as exc:
+            logger.error("multi: registry 行非法，跳过：%s", exc)
+            continue
+        try:
+            factors = json.loads(input_factors) if input_factors else []
+        except (TypeError, ValueError):
+            factors = []
+        expanded_path = Path(expanded)
+        if not expanded_path.is_absolute():
+            expanded_path = models_root / expanded_path
+        specs.append(
+            ModelSpec(
+                model_id=str(model_id),
+                model_version=str(version),
+                enabled=bool(enabled),
+                display_name=str(display or model_id),
+                admission_output=str(admission) if admission else None,
+                expanded_path=expanded_path,
+                entry=str(entry),
+                input_factors=tuple(str(n) for n in factors if isinstance(n, str)),
+                timeout_s=float(timeout_s) if timeout_s else mc.DEFAULT_MODEL_TIMEOUT_S,
+            )
+        )
+    return specs
+
+
+def load_admission_output(conn: sqlite3.Connection, *, enabled_only: bool = True) -> Optional[str]:
+    """准入门槛字段（D19）；``enabled_only=False`` 供停用守护（D24）用：
+    被停用的 admission 行也要能看到，否则护盾查不到来源。"""
+    where = (
+        "admission_output IS NOT NULL AND admission_output != '' AND enabled = 1"
+        if enabled_only
+        else "admission_output IS NOT NULL AND admission_output != ''"
+    )
+    row = conn.execute(
+        f"SELECT admission_output FROM model_registry WHERE {where} LIMIT 1"
+    ).fetchone()
+    return str(row[0]) if row else None
+
+
+def load_pool(conn: sqlite3.Connection) -> tuple[str, set[str]]:
+    """六张看板快照表全量行并集（展示过滤前，D8）；返回 (trade_date, codes)。
+
+    trade_date 取池表内最大日期（与看板 ``panels_trade_date`` 同一"池即当日"语义）。
+    """
+    codes: set[str] = set()
+    dates: list[str] = []
+    for table in mc.BOARD_POOL_TABLES:
+        try:
+            rows = conn.execute(
+                f"SELECT DISTINCT trade_date, ts_code FROM {table}"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning("multi: 读池表 %s 失败：%s", table, exc)
+            continue
+        for trade_date, ts_code in rows:
+            if ts_code:
+                codes.add(str(ts_code))
+            if trade_date:
+                dates.append(str(trade_date))
+    trade_date = max(dates) if dates else time.strftime("%Y%m%d")
+    return trade_date, codes
+
+
+# ── 模型适配 ─────────────────────────────────────────────────────────────────
+
+
+class ModelError(RuntimeError):
+    """模型加载/推理失败。"""
+
+
+class ModelAdapter:
+    """把 registry 行包装成可调用模型：``predict(rows, trade_date) -> {code: outputs}``。
+
+    两种形态：
+    - **新式**：入口工厂返回的对象带 ``predict(rows, trade_date)``，返回
+      ``[{ts_code, <output>: value, ...}, ...]``（全池行进、全池结果出，D9/D10）；
+    - **legacy**（``limit_up_v1`` 等 ``.pyz`` 模型）：复用 ``ModelRuntime``（score/
+      seal_prob 两列），按 ``LEGACY_OUTPUTS`` 映射成命名字段。
+    """
+
+    #: legacy .pyz 模型的输出映射（模型产物列名 → 命名输出）。
+    LEGACY_OUTPUTS: dict[str, dict[str, str]] = {
+        "limit_up_v1": {
+            "next_open_to_limit_rank": "score",
+            "prob_limit_close": "seal_prob",
+        }
+    }
+
+    def __init__(self, spec: ModelSpec) -> None:
+        self.spec = spec
+        self._predict: Optional[Callable[[list[dict], int], list[dict]]] = None
+        self._legacy: Any = None
+
+    def load(self) -> None:
+        if self._predict is not None:
+            return
+        # legacy 判定：解压后的 .pyz 目录带 __main__.py；新式模型是普通包/模块。
+        legacy_map = (
+            self.LEGACY_OUTPUTS.get(self.spec.model_id)
+            if (self.spec.expanded_path / "__main__.py").is_file()
+            else None
+        )
+        if legacy_map is not None:
+            from .model_runtime import ModelRuntime, ModelRuntimeError
+
+            module, _, attr = self.spec.entry.partition(":")
+            runtime = ModelRuntime(
+                self.spec.expanded_path,
+                entry=f"{module}:{attr}" if attr else None,
+                model_path="model",
+            )
+            try:
+                runtime.load()
+            except ModelRuntimeError as exc:
+                raise ModelError(f"加载 {self.spec.model_id} 失败：{exc}") from exc
+            self._legacy = (runtime, legacy_map)
+            self._predict = self._legacy_predict
+            return
+        # 新式：import 入口工厂 → factory(model_path) → predict(rows, trade_date)
+        import importlib
+        import sys
+
+        module_name, _, attr = self.spec.entry.partition(":")
+        path = str(self.spec.expanded_path)
+        if path in sys.path:
+            sys.path.remove(path)
+        sys.path.insert(0, path)
+        # 同名模块可能来自其它 expanded 目录（测试/多版本）：清掉缓存再导入。
+        for key in list(sys.modules):
+            if key != module_name and not key.startswith(module_name + "."):
+                continue
+            cached = sys.modules.get(key)
+            origin = getattr(cached, "__file__", "") or ""
+            if not origin.startswith(path):
+                del sys.modules[key]
+        try:
+            module = importlib.import_module(module_name)
+            factory = getattr(module, attr, None)
+            if factory is None or not callable(factory):
+                raise ModelError(f"{self.spec.entry} 缺少可调用入口")
+            model = factory(str(self.spec.expanded_path / "model"))
+        except Exception as exc:  # noqa: BLE001
+            raise ModelError(f"加载 {self.spec.model_id} 失败：{exc}") from exc
+        predict = getattr(model, "predict", None)
+        if predict is None or not callable(predict):
+            raise ModelError(f"{self.spec.model_id} 缺少 predict(rows, trade_date)")
+        self._legacy = None
+        self._predict = predict
+
+    def _legacy_predict(self, rows: list[dict], trade_date: int) -> list[dict]:
+        runtime, mapping = self._legacy
+        result = runtime.score(rows)
+        out: list[dict] = []
+        for row in result.rows:
+            item: dict[str, Any] = {"ts_code": row.ts_code}
+            item[mapping.get("next_open_to_limit_rank", "score")] = row.score
+            item[mapping.get("prob_limit_close", "seal_prob")] = row.seal_prob
+            out.append(item)
+        return out
+
+    def predict(self, rows: list[dict], trade_date: int) -> dict[str, tuple[tuple[str, float], ...]]:
+        """返回 {ts_code: outputs}；输出超上限/命名非法整体抛错（该模型当轮作废）。"""
+        assert self._predict is not None
+        results = self._predict(rows, trade_date)
+        out: dict[str, tuple[tuple[str, float], ...]] = {}
+        for item in results:
+            code = str(item.get("ts_code") or "")
+            if not code:
+                continue
+            outputs = mc.ModelOutputs.from_mapping(item)
+            if not outputs.outputs:
+                continue
+            out[code] = outputs.outputs
+        return out
+
+
+# ── 运行时 ───────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class ModelStat:
+    ok_rounds: int = 0
+    failed_rounds: int = 0
+    timeout_rounds: int = 0
+    last_rows: int = 0
+    last_error: Optional[str] = None
+    last_success: Optional[float] = None
+    last_round_ms: Optional[float] = None
+
+    def as_dict(self) -> dict:
+        return {
+            "ok_rounds": self.ok_rounds,
+            "failed_rounds": self.failed_rounds,
+            "timeout_rounds": self.timeout_rounds,
+            "last_rows": self.last_rows,
+            "last_error": self.last_error,
+            "last_success": self.last_success,
+            "last_round_ms": self.last_round_ms,
+        }
+
+
+@dataclass
+class RoundReport:
+    trade_date: str = ""
+    pool_size: int = 0
+    input_rows: int = 0
+    models_ok: int = 0
+    models_failed: int = 0
+    frames_written: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+class MultiRunner:
+    """单实例编排器；测试直接调 :meth:`run_round`，进程入口循环调用。"""
+
+    def __init__(
+        self,
+        *,
+        immutable_db: str | Path,
+        factor_source: str | Path,
+        score_segment: str | Path,
+        models_root: str | Path | None = None,
+        release_id: str = "",
+        task_id: str = "",
+        round_interval: float = mc.ROUND_INTERVAL_S,
+        registry_refresh_s: float = mc.REGISTRY_REFRESH_S,
+        empty_alarm_rounds: int = mc.DEFAULT_EMPTY_ALARM_ROUNDS,
+        status_path: str | Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        now_s: Callable[[], float] = time.time,
+    ) -> None:
+        self.immutable_db = Path(immutable_db)
+        self.factor_source = Path(factor_source)
+        self.score_segment = Path(score_segment)
+        self.models_root = Path(models_root or mc.DEFAULT_MODELS_ROOT)
+        self.release_id = release_id
+        self.task_id = task_id
+        self.round_interval = round_interval
+        self.registry_refresh_s = registry_refresh_s
+        self.empty_alarm_rounds = empty_alarm_rounds
+        self.status_path = (
+            Path(status_path) if status_path is not None
+            else self.score_segment.with_suffix(".status.json")
+        )
+        self._clock = clock
+        self._now_s = now_s
+        # spec → adapter/stat；registry 刷新按 model_id 增量合并（版本/启停语义见下）。
+        self._adapters: dict[str, ModelAdapter] = {}
+        self._specs: dict[str, ModelSpec] = {}
+        self._stats: dict[str, ModelStat] = {}
+        self._versions: dict[str, str] = {}
+        self._inflight: set[str] = set()
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._writer: Optional[ScoreWriterV2] = None
+        self._last_registry_refresh = float("-inf")
+        self._rounds = 0
+        self._rounds_without_output = 0
+        self._empty_pool_rounds = 0
+        self._last_round_at: Optional[float] = None
+        self._lock = threading.Lock()
+
+    # ── 状态 ─────────────────────────────────────────────────────────────
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "updated_at": self._last_round_at,
+                "rounds": self._rounds,
+                "rounds_without_output": self._rounds_without_output,
+                "empty_pool_rounds": self._empty_pool_rounds,
+                "models": {
+                    model_id: {
+                        "version": self._versions.get(model_id),
+                        **self._stats[model_id].as_dict(),
+                    }
+                    for model_id in sorted(self._specs)
+                },
+            }
+
+    def _write_status(self, report: RoundReport) -> None:
+        from dataclasses import asdict
+
+        payload = {**self.status(), "last_round": asdict(report)}
+        try:
+            self.status_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.status_path.parent, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.replace(tmp, self.status_path)
+        except OSError as exc:
+            logger.warning("multi: 写状态文件失败：%s", exc)
+
+    # ── registry 刷新 ────────────────────────────────────────────────────
+
+    def refresh_registry(self) -> None:
+        """启动读 + 周期重读；变更下一轮生效（本方法在轮首调用即满足）。"""
+        conn = None
+        try:
+            conn = _ro_connect(self.immutable_db)
+            specs = {spec.model_id: spec for spec in load_registry(conn, self.models_root)}
+            admission = load_admission_output(conn, enabled_only=False)
+        except sqlite3.Error as exc:
+            logger.error("multi: 读 registry 失败（沿用上一轮）：%s", exc)
+            return
+        finally:
+            if conn is not None:
+                conn.close()
+
+        admission_model = admission.split(".", 1)[0] if admission else None
+        with self._lock:
+            # 停用（D24）：准入主模型拒绝停用，其余下一轮停跑。
+            for model_id in list(self._specs):
+                if model_id in specs:
+                    continue
+                if model_id == admission_model:
+                    logger.error(
+                        "multi: 拒绝停用准入主模型 %s（admission_output=%s）；"
+                        "如需停用请先把 admission_output 指向别处", model_id, admission)
+                    continue
+                self._specs.pop(model_id)
+                self._adapters.pop(model_id, None)
+            for model_id, spec in specs.items():
+                old = self._specs.get(model_id)
+                if old is not None and old.model_version != spec.model_version:
+                    # 盘中版本变更拒绝生效（D16）。
+                    logger.error(
+                        "multi: 模型 %s 版本盘中变更 %s → %s，拒绝生效（需重启）",
+                        model_id, old.model_version, spec.model_version)
+                    continue
+                if model_id not in self._specs:
+                    self._specs[model_id] = spec
+                    self._stats.setdefault(model_id, ModelStat())
+                    self._versions[model_id] = spec.model_version
+
+    def _ensure_adapters(self) -> list[tuple[ModelSpec, ModelAdapter]]:
+        out = []
+        for model_id, spec in list(self._specs.items()):
+            adapter = self._adapters.get(model_id)
+            if adapter is None:
+                adapter = ModelAdapter(spec)
+                try:
+                    adapter.load()
+                except ModelError as exc:
+                    logger.error("multi: %s", exc)
+                    self._stats[model_id].failed_rounds += 1
+                    self._stats[model_id].last_error = str(exc)
+                    continue  # 单模型加载失败只降级该模型（§7）
+                self._adapters[model_id] = adapter
+            out.append((spec, adapter))
+        return out
+
+    def _executor_pool(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=mc.MAX_MODEL_THREADS,
+                thread_name_prefix="qsg-model",
+            )
+        return self._executor
+
+    def _writer_open(self) -> ScoreWriterV2:
+        if self._writer is None:
+            self._writer = ScoreWriterV2(
+                self.score_segment, release_id=self.release_id, task_id=self.task_id
+            )
+        return self._writer
+
+    # ── 一轮 ─────────────────────────────────────────────────────────────
+
+    def run_round(self) -> RoundReport:
+        """执行一轮：池 → 快照 → 并行推理 → 写段。异常不外抛（轮内自愈）。"""
+        self._rounds += 1
+        report = RoundReport()
+        now = self._clock()
+        if now - self._last_registry_refresh >= self.registry_refresh_s:
+            self.refresh_registry()
+            self._last_registry_refresh = now
+
+        # 池 + registry 同轮一致（D10）。
+        conn = None
+        try:
+            conn = _ro_connect(self.immutable_db)
+            trade_date, pool = load_pool(conn)
+        except sqlite3.Error as exc:
+            report.errors.append(f"读池失败：{exc}")
+            logger.error("multi: 读 immutable.db 失败：%s", exc)
+            self._finish_round(report)
+            return report
+        finally:
+            if conn is not None:
+                conn.close()
+        report.trade_date = trade_date
+        report.pool_size = len(pool)
+
+        # 因子快照（一次读取、签名校验；不稳定重试由 FactorSnapshot 内部处理）。
+        try:
+            reading = FactorSnapshot(self.factor_source).read()
+        except FactorSnapshotError as exc:
+            report.errors.append(f"因子段不可用：{exc}")
+            logger.error("multi: 因子段不可用：%s", exc)
+            self._finish_round(report)
+            return report
+        grouped = _group_by_symbol(reading)
+        # 输入行 = 池 ∩ 因子覆盖集（D23）。
+        rows = [grouped[code] for code in sorted(pool) if code in grouped]
+        report.input_rows = len(rows)
+
+        if not pool:
+            self._empty_pool_rounds += 1
+            logger.debug("multi: 池为空，本轮空转")
+            self._finish_round(report)
+            return report
+
+        pairs = self._ensure_adapters()
+        if not pairs:
+            report.errors.append("无可运行模型")
+        trade_date_int = int(trade_date)
+        writer = None
+        try:
+            writer = self._writer_open()
+        except SegmentV2Error as exc:
+            report.errors.append(f"分数段不可用：{exc}")
+            logger.error("multi: %s", exc)
+            self._finish_round(report)
+            return report
+
+        executor = self._executor_pool()
+        futures: list[tuple[ModelSpec, Future]] = []
+        for spec, adapter in pairs:
+            if spec.model_id in self._inflight:
+                logger.warning("multi: 模型 %s 上一轮仍在执行，本轮跳过", spec.model_id)
+                continue
+            self._inflight.add(spec.model_id)
+            futures.append(
+                (spec, executor.submit(adapter.predict, rows, trade_date_int))
+            )
+
+        input_ts = int(self._now_s() * 1000)  # 快照取用时刻（因子段无帧级时间戳）
+        produced_base = int(self._now_s() * 1000)
+        for spec, future in futures:
+            stat = self._stats[spec.model_id]
+            started = self._clock()
+            try:
+                outputs_by_code = future.result(timeout=spec.timeout_s)
+                frames = 0
+                for ts_code, outputs in outputs_by_code.items():
+                    writer.append(
+                        trade_date=trade_date_int, ts_code=ts_code,
+                        model_id=spec.model_id, model_version=spec.model_version,
+                        outputs=outputs, input_ts=input_ts,
+                        produced_at=produced_base,
+                    )
+                    frames += 1
+                stat.ok_rounds += 1
+                stat.last_rows = frames
+                stat.last_success = self._now_s()
+                stat.last_round_ms = (self._clock() - started) * 1000
+                stat.last_error = None
+                report.models_ok += 1
+                report.frames_written += frames
+            except TimeoutError:
+                stat.timeout_rounds += 1
+                stat.last_error = f"timeout > {spec.timeout_s}s（结果作废）"
+                report.models_failed += 1
+                report.errors.append(f"{spec.model_id}: timeout")
+                logger.warning("multi: 模型 %s 软超时（%ss），结果作废；"
+                               "线程自然结束后才恢复参与", spec.model_id, spec.timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                stat.failed_rounds += 1
+                stat.last_error = f"{type(exc).__name__}: {exc}"
+                report.models_failed += 1
+                report.errors.append(f"{spec.model_id}: {stat.last_error}")
+                logger.warning("multi: 模型 %s 失败：%s", spec.model_id, exc)
+            finally:
+                # 超时的模型保持 inflight（线程未结束，下一轮跳过）；完成的才释放。
+                if future.done():
+                    self._inflight.discard(spec.model_id)
+
+        writer.touch()
+        self._finish_round(report)
+        return report
+
+    def _finish_round(self, report: RoundReport) -> None:
+        with self._lock:
+            self._last_round_at = self._now_s()
+            # 告警口径（§7）：池非空但无任何输出才计数；空池/段缺失轮不计。
+            if report.pool_size and report.models_ok == 0:
+                self._rounds_without_output += 1
+                if self._rounds_without_output >= self.empty_alarm_rounds:
+                    logger.error(
+                        "multi: 连续 %d 轮无任何模型输出（告警阈值 %d）",
+                        self._rounds_without_output, self.empty_alarm_rounds)
+            else:
+                self._rounds_without_output = 0
+        self._write_status(report)
+
+    def close(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
+
+    def run_forever(self, *, stop: Optional[threading.Event] = None) -> None:
+        """上一轮完成后等 round_interval 再来（D6，不重叠）。"""
+        stop = stop or threading.Event()
+        while not stop.is_set():
+            try:
+                self.run_round()
+            except Exception:  # noqa: BLE001 - 主循环不可死
+                logger.exception("multi: 轮异常（跳过，下一轮继续）")
+            if stop.wait(self.round_interval):
+                break

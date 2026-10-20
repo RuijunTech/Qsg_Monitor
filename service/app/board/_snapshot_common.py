@@ -686,6 +686,8 @@ def build_rows(
     # 当日口径：daily_basic 盘中未发布 → 用「流通股本 × 最新价」现算；历史日期保持当日 circ_mv
     intraday_mv = trade_date == sources.today()
     scores = sources.load_strategy_scores(trade_date)
+    model_scores = sources.load_model_scores(trade_date)
+    admission_key = sources.load_admission_output()
     # 竞价类表不关 auction_limit；其余表才读它
     auction = {} if own_auction else sources.load_auction(trade_date)
     codes = [str(row["ts_code"]) for row in rows]
@@ -708,7 +710,12 @@ def build_rows(
         ts_code = str(row["ts_code"])
         event = events.get(ts_code, {})
         score = scores.get(ts_code, {})
-        seal_prob = number(score.get("seal_prob"))
+        model_values = model_scores.get(ts_code, {})
+        # 准入门槛改由 admission_output 指定的主模型字段驱动（D19）；
+        # 兼容旧库（无多模型数据）时回落旧链路 strategy_score.seal_prob。
+        seal_prob = number(model_values.get(admission_key or "limit_up_v1.seal_prob"))
+        if seal_prob is None:
+            seal_prob = number(score.get("seal_prob"))
         if latch and (seal_prob is None or seal_prob < MIN_SEAL_PROB) and ts_code not in admitted:
             # 无封板概率（尚未出分）或低于门槛，且从未上过看板 → 不出现在看板。
             continue
@@ -743,8 +750,10 @@ def build_rows(
                 "code": ts_code.split(".")[0],
                 "name": names.get(ts_code) or ts_code.split(".")[0],
                 "pct_chg": row_pct_chg,
-                "score": score.get("score"),
+                # 兼容键：旧链路两列继续可读（drawer/旧测试）；权威数据在 model_values。
+                "score": model_values.get("limit_up_v1.score", score.get("score")),
                 "seal_prob": seal_prob,
+                "model_values": dict(model_values),
                 "amount": number(row["amount"]),
                 "float_mv": (
                     sources.intraday_float_mv(

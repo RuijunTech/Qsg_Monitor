@@ -28,6 +28,11 @@
 
 时间、概念、异动原因、代码、名称、涨幅、得分、封板概率、金额、流值、最新价、竞价涨幅、竞价金额。
 
+> **列 7/8（得分/封板概率）口径已切换（2026-10-20）**：两列改为多模型列配置驱动
+> （`board_model_column`，默认 seed 即 `limit_up_v1.score/.seal_prob`），基础列余 11 列；
+> 行数据新增 `model_values`，响应新增 `columns`。详见
+> `docs/design/score/multi-model-score-board-requirements.md` §6；本表两行的"载体"以该文为准。
+
 ---
 
 ## 2. 13 列逐列来源与产出方

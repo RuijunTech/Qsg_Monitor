@@ -38,6 +38,7 @@ from .market.auction import record_auction_snapshot, update_auction_limit
 from .board import tipping_mode
 from .persistence.schema import init_immutable_db
 from .scoring.router_admin import router as scoring_admin_router
+from .scoring.router_multi import router as multi_score_router
 from .subscriptions.routes import router as subs_router
 from .system.health import router as system_router
 from .board.router import router as board_router
@@ -163,7 +164,13 @@ def _consume_tick(tick) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 0. 不可变状态库（盘前静态数据 + 盘中事件/K线）先就绪，供排查与后续 Rust 迁移对账
+    #    （init 内含多模型打分的建表 + 表空 seed，D15/D28）
     init_immutable_db(immutable_db_path())
+
+    # 0.05 多模型分数消费者（分数段 v2 → model_score_latest；替代旧 consumer_runtime）
+    from .scoring.multi_lifecycle import shutdown_multi, startup_multi
+
+    startup_multi(immutable_db_path())
 
     # 0.1 打分控制面（控制库/正式版本构件校验；失败只告警，不阻断看板/回放）
     from .scoring.lifecycle import shutdown_scoring, startup_scoring
@@ -367,6 +374,7 @@ async def lifespan(app: FastAPI):
     mock_task.cancel()
     await state.signal_ingest.stop()
     await broadcaster.stop()
+    shutdown_multi()
     shutdown_scoring()
     await state.quote_control.shutdown()
     await asyncio.gather(mock_task, return_exceptions=True)
@@ -400,6 +408,7 @@ def create_app() -> FastAPI:
     app.include_router(system_router)
     app.include_router(board_router)
     app.include_router(scoring_admin_router)
+    app.include_router(multi_score_router)
 
     @app.get("/")
     def root() -> dict:
