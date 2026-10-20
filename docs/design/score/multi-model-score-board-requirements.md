@@ -1,6 +1,6 @@
 # 多模型共享内存打分与动态看板列
 
-> **状态**：已确认需求（2026-10-20，多轮评审定稿）
+> **状态**：已确认需求（2026-10-20，两轮评审定稿）
 > **范围**：多模型并行打分 Runner、分数共享内存 v2、最新结果表、看板动态列
 > **术语**：见 `CONTEXT.md`；看板现行契约见 `docs/design/board/board-contract.md`；架构见 `docs/plan_20260907.md`
 >
@@ -52,7 +52,7 @@
 | D12 | 输出值**仅数值**（REAL；rank 存整数浮点）；不支持字符串 / 布尔 | Q9 |
 | D13 | 新结果表 PK = `(trade_date, ts_code, model_id, output_name)`；UPSERT 带 `produced_at` 新者胜；`strategy_score` 不迁移不双写 | Q5/Q14 |
 | D14 | 分数段**单段**、帧带 `model_id` + 多输出同帧、槽位键含 `model_id`；schema **v2 新段名**，不留旧布局读兼容 | Q14 |
-| D15 | 结果表 + `model_registry` + 列配置表**全放 immutable.db**；seed 幂等脚本 + 代码默认列配置兜底 | Q21/Q2/Q6 |
+| D15 | 结果表 + `model_registry` + 列配置表**全放 immutable.db**；seed 由 FastAPI 启动幂等自检执行（表空才写默认行，不覆盖已有配置）+ 代码默认列配置兜底 | Q21/Q2/Q6/Q31 |
 | D16 | registry 启动读 + 60s 刷新、下一轮生效；模型文件固定目录 `service/models/<model_id>/<version>/`；**盘中版本变更不允许**（日志提示重启） | Q19 |
 | D17 | 失败模型当轮无输出 = 不 UPSERT，表值自然保留；无成功结果不造值；跨交易日按 PK 隔离 | Q14/需求 |
 | D18 | 13 列契约重写：score / seal_prob 移出硬编码改列配置驱动；`columns` 返回**全量列序**，前端**完全由 columns 驱动**；localStorage 存档升 v6 | Q7/Q18 |
@@ -60,6 +60,12 @@
 | D20 | 切换日前的历史日期无分显示 `-`；**回放补分是明确特性**（回放某日 = 该日走同一链路重算入新表） | Q17/Q23 |
 | D21 | 六张看板**共用同一套列配置**，仅股票池不同 | 需求 |
 | D22 | `test_board_columns.py` 三方守护重写为"基础列契约 + 列配置表"两段验证 | Q18 |
+| D23 | 输入行 = **池 ∩ 因子覆盖集**；无因子标的不出分（null）、不喂全零行；rank 在输入行集合内排名（容量模式池无因子标的长期无分，接受） | Q26 |
+| D24 | **准入模型停用保护**：`enabled=0` 的模型是 `admission_output` 来源时拒绝生效 | Q27 |
+| D25 | 资源上限：每模型输出 **≤8** 字段（超限拒载）、分数段默认 **262144** 槽、线程池 **min(模型数, 8)** 超出排队 | Q28 |
+| D26 | `model_values` 只含 enabled 列且该模型有输出的键 | Q29 |
+| D27 | 状态接口：`GET /admin/multi-score/status` 明细 + `/system/health` 聚合布尔 `multi_score_ok`；数据经 supervisor 心跳载荷聚合 | Q30 |
+| D28 | seed 由 FastAPI 启动幂等自检执行；只在表空时写默认行，不覆盖已有配置 | Q31 |
 
 ## 3. 架构与进程拓扑
 
@@ -80,6 +86,7 @@ multi-model Runner（新独立进程）
 FastAPI
     ├── 新消费者：读分数段 v2 → UPSERT model_score_latest
     ├── 看板：读 model_score_latest + 列配置 → columns + model_values
+    ├── 状态接口：GET /admin/multi-score/status + health 聚合布尔（§7.1）
     └── 旧 consumer_runtime 不再启动；admin/scoring 路由与页面不动（D3）
 ```
 
@@ -101,7 +108,7 @@ FastAPI
 
 ### 4.2 并行与超时
 
-- 线程池并行执行（模型数个位数；现有 xgboost / numpy 推理释放 GIL）。若未来接入纯 Python CPU 密集模型导致串行化，再评估进程池，本期不做。
+- 线程池并行执行（现有 xgboost / numpy 推理释放 GIL）；**线程池大小 = min(模型数, 8)**，超出的模型排队等下一轮并记 WARN（D25）。若未来接入纯 Python CPU 密集模型导致串行化，再评估进程池，本期不做。
 - 每模型独立 try：异常只记该模型 `last_error / failed_count / last_success`，按轮重试，不做指数退避和永久降级。
 - **软超时**：到点弃结果、记日志，不强杀线程；runaway 线程自然结束后其结果被丢弃。默认 4s（一轮 5s 里留 1s 给组装与写段），registry `timeout_s` 可按模型覆盖。
 
@@ -112,6 +119,7 @@ FastAPI
 - `trade_date` 与池表内日期同源（看板 `panels_trade_date()` 同一逻辑）。
 - 后果实现在语义里：**新入池标的首分延迟一个调度周期**（≤5s + 池读取滞后），此为预期行为不是 bug；早盘池为空时空转（DEBUG 日志，不算错误）。
 - **rank universe = 看板池**：名次随池动态变化（新标的入池会使池内名次整体变动），接受此口径。
+- **输入行 = 池 ∩ 当轮因子覆盖集**（D23）：因子段中至少有一条记录的标的才进输入行；池内无因子的标的不出分（看板显示 `-`），**不喂全零行**——缺列填 0 是为个别列缺失兜底，全部信息缺失的标的产出一个看起来合法的伪分比不出分危险。后果：容量模式02 池内无因子的标的长期无分（因子侧扩容覆盖属 D11 范围）。
 
 ### 4.4 快照一致性（D10）
 
@@ -128,7 +136,7 @@ def predict(rows: list[dict], trade_date: int) -> list[dict]:
     """
 ```
 
-- 输入行 = 因子快照按 symbol 聚合的 `signal.field` 列（沿用现行展开规则）；缺失因子填 `0.0` + `skip_invalid=True`（沿用 D1 决策）。
+- 输入行 = 因子快照按 symbol 聚合的 `signal.field` 列（沿用现行展开规则），范围 = 池 ∩ 因子覆盖集（§4.3）；缺失因子填 `0.0` + `skip_invalid=True`（沿用 D1 决策——仅限个别列缺失，不适用于全无因子标的）。
 - 首版模型只消费因子共享内存中的因子；板块、日频等外部数据必须先转换为因子（因子侧扩容，不在本文范围）。
 - 输出值仅数值；`output_name` 由模型自定义（`score` / `seal_prob` / `rank` ...），不同模型输出互不覆盖。
 
@@ -152,7 +160,7 @@ def predict(rows: list[dict], trade_date: int) -> list[dict]:
 ### 5.2 分数共享内存段 v2（D14）
 
 - **单段**，新段名（如 `qsg_scores_v2`），schema 版本 v2，**不保留旧布局读兼容**（旧链路已下线，D1）。
-- 槽位布局沿用"每 key 固定槽、更新即覆盖、段恒定不轮转"模式；**槽位键 = `hash(trade_date, ts_code, model_id)`**；容量必须按"标的数 × 模型数"扩容（supervisor 配置）。
+- 槽位布局沿用"每 key 固定槽、更新即覆盖、段恒定不轮转"模式；**槽位键 = `hash(trade_date, ts_code, model_id)`**；容量必须按"标的数 × 模型数"扩容：**默认 262144 槽**（≈ 65536×4，supervisor 可配，D25）。
 - 帧逻辑字段（二进制布局由实施设计定）：
 
 ```text
@@ -230,9 +238,12 @@ CREATE TABLE IF NOT EXISTS model_registry (
 
 - **刷新语义**：启动读一次 + 每 60s 重读；变更下一轮生效，不改进行中的轮次。
   - 新增（enabled）→ 下一轮全新加载并运行；
-  - `enabled=0` → 下一轮停跑（段与表中旧值保留，看板沿用，不删值）；
+  - `enabled=0` → 下一轮停跑（段与表中旧值保留，看板沿用，不删值）；**例外**：该模型是 `admission_output` 来源时拒绝停用（D24）；
   - `model_version` 变化 → **盘中不生效**，记 ERROR 日志提示需重启。
 - 约束：`admission_output` 至多一行非空，且必须指向 enabled 模型的 enabled 列（seed/写入侧校验）。
+- **准入模型停用保护（D24）**：`enabled=0` 的模型恰是 `admission_output` 来源时，该停用**拒绝生效**（ERROR 日志）——必须先把 `admission_output` 指向别处，防止一次误操作清空六表准入。
+- **输出字段上限（D25）**：每模型输出 ≤8 个字段；加载后首轮输出超限即拒绝运行该模型（ERROR），此后按轮校验、超限当轮作废。
+- **命名约束**：`model_id` 与 `output_name` 不得包含 `.`（`column_key` 解析歧义），seed/加载校验。
 - 本期模型文件无上传机制：固定目录约定 `service/models/<model_id>/<version>/`，由部署放置（D16）。
 
 ### 5.5 看板模型列配置 `board_model_column`（D15/D18/D21，immutable.db）
@@ -253,8 +264,8 @@ CREATE TABLE IF NOT EXISTS board_model_column (
 
 - **`display_order` 是全局排序键**：基础 11 列占用保留值（10/20/…/110，见 §6.1），模型列取任意整数插入其间；同值按 `column_key` 字典序稳定排序。
 - **format 词表**（本期仅数值，D12）：`int`（整数）、`float:<n>`（固定 n 位小数）、`pct:<n>`（×100 加 %）、`prob`（[0,1] → 百分比一位小数）、`amount`（元 → 万/亿自适应）。未知 format 前端按 `float:2` 兜底。
-- `enabled=0` 的列不出现在 `columns` 响应里（模型照常计算，纯展示开关）。
-- **seed 默认**（幂等脚本，DB 空表时代码内置同款兜底，D6）：
+- `enabled=0` 的列不出现在 `columns` 响应与 `model_values` 里（模型照常计算，纯展示开关，D26）。
+- **seed 默认**（FastAPI 启动幂等自检执行，**只在表空时写默认行、不覆盖已有配置**；代码内置同款默认作空表兜底，D15/D28）：
 
 ```json
 [
@@ -285,7 +296,7 @@ CREATE TABLE IF NOT EXISTS board_model_column (
 | 100 | `topics` | 概念 |
 | 110 | `content` | 异动原因 / 新闻事件 |
 
-`columns` 响应 = 基础列（代码生成）+ 模型列（DB 生成），按 `display_order` 全局排序。前端**完全由 columns 驱动**：列序、label、宽度拖拽、排序白名单（`sortable=true` 列）全部来自响应；基础列渲染器（时间截断、金额万/亿、涨幅配色等）按 key 内置。localStorage 列宽/顺序存档 key 升 **v6**（现有 sanitize 逻辑已能丢弃未知 key、自动补新列）。
+`columns` 响应 = 基础列（代码生成）+ 模型列（DB 生成），按 `display_order` 全局排序。前端**完全由 columns 驱动**：列序、label、宽度拖拽、排序白名单（`sortable=true` 列）全部来自响应；基础列渲染器（时间截断、金额万/亿、涨幅配色等）按 key 内置。**`format` 字段仅模型列携带**（词表见 §5.5）；基础列不带 `format`，渲染语义由代码契约守护。localStorage 列宽/顺序存档 key 升 **v6**（现有 sanitize 逻辑已能丢弃未知 key、自动补新列）。
 
 ### 6.2 行数据
 
@@ -299,7 +310,7 @@ CREATE TABLE IF NOT EXISTS board_model_column (
 }
 ```
 
-- 键为 `column_key`；表里无行 → `null`（前端显示 `-`）。**0 与 null 语义沿用看板现行规则**：0 是合法值照常展示，缺失必须 null，任何一端不得用 0.0 兜底。
+- 键为 `column_key`，**只含 enabled 列且该模型有输出的键**（D26）；表里无行 → `null`（前端显示 `-`）。**0 与 null 语义沿用看板现行规则**：0 是合法值照常展示，缺失必须 null，任何一端不得用 0.0 兜底。
 - 六表共用同一份列配置（D21），仅池不同。
 
 ### 6.3 展示门槛与 latch（D19）
@@ -315,9 +326,9 @@ SSE `GET /board/first-board-auction/stream`，事件 `panels`，data 结构（�
 {
   "date": "20261020",
   "columns": [
-    {"key": "time",           "label": "时间",     "base": true,  "display_order": 10,  "sortable": true,  "format": "time"},
+    {"key": "time",           "label": "时间",     "base": true,  "display_order": 10,  "sortable": true},
     {"key": "code",           "label": "代码",     "base": true,  "display_order": 20,  "sortable": false},
-    {"key": "float_mv",       "label": "流值",     "base": true,  "display_order": 90,  "sortable": true,  "format": "amount"},
+    {"key": "float_mv",       "label": "流值",     "base": true,  "display_order": 90,  "sortable": true},
     {"key": "limit_up_v1.score",     "label": "得分",     "base": false, "display_order": 95, "sortable": true, "format": "float:0", "unit": null},
     {"key": "limit_up_v1.seal_prob", "label": "封板概率", "base": false, "display_order": 96, "sortable": true, "format": "prob",    "unit": null},
     {"key": "topics",         "label": "概念",     "base": true,  "display_order": 100, "sortable": false}
@@ -347,6 +358,7 @@ SSE `GET /board/first-board-auction/stream`，事件 `panels`，data 结构（�
 
 - `columns` 随 SSE 帧携带：广播器的帧 hash 去重天然保证"columns 不变不推帧、变了必推"。
 - 历史日期（D20）：`model_values` 全 null（显示 `-`），基础 11 列照常来自各自来源；该日期被回放过则新表有行、有分。
+- **回放与 live 互斥**（沿用现行 `signal_ingest` 行为）：回放独占喂价链路，期间 live 无新 tick、分数停更属预期；回放结束恢复 live 后自动续跑。
 
 ## 7. 异常与失败处理矩阵
 
@@ -355,17 +367,23 @@ SSE `GET /board/first-board-auction/stream`，事件 `panels`，data 结构（�
 | 单模型推理失败 | 当轮该模型无输出；记 `last_error` / `failed_count` / `last_success`，下一轮重试 | 该模型列沿用最近成功值，**不展示过期提示** |
 | 模型超时（> timeout_s） | 软超时弃结果，不强杀线程 | 同上 |
 | 因子段缺失 / 头部非法 / 截断 | 轮空转，ERROR 日志 + 计数；进程不死（supervisor 心跳照常） | 全部模型列沿用旧值 |
+| Runner 读 immutable.db 失败（池 / registry 查询异常） | 轮空转，ERROR 日志 + 计数；沿用上轮池与 registry，下一轮重试 | 值停更，无过期提示 |
 | 因子快照不稳定（签名变化） | 重试一次；仍不稳标记 unstable 跳过本轮 | 同上 |
 | 池为空（早盘 / 非交易日） | 空转，DEBUG 日志，不算错误 | 无行可展示 |
 | 同轮重复结果（同 key 多值，不应发生） | UPSERT `produced_at` 新者胜，最终一致；WARN 日志 | 最新值 |
 | 乱序 / 重启回放旧帧 | `produced_at >=` 保护拒绝回退 | 不回退 |
-| Runner 重启 | supervisor 有限重启拉起；首轮重算 + 5s 全量重发恢复段 | ≤1 个调度周期空窗 |
+| Runner 重启 | supervisor 有限重启拉起；首轮重算 + 5s 全量重发恢复段 | 约 1~2 个调度周期空窗（含模型加载） |
 | FastAPI / 消费者重启 | 表值仍在；段全量重发追平 | 不变 |
 | registry `enabled=0` | 下一轮停跑，不删段 / 表旧值 | 该模型列沿用旧值 |
 | registry 版本盘中变更 | 不生效，ERROR 日志提示重启 | 维持旧版本输出 |
 | 模型文件缺失 / 加载失败 | 仅降级该模型，其余照常 | 该模型列 null / 沿用旧值 |
 | 新入池标的 | 下一轮起有分（§4.3） | 首分延迟一个周期，预期行为 |
 | **盘中连续 N 轮（默认 3）无任何模型输出** | **ERROR 日志 + 状态接口暴露计数**（D5 告警要求，供告警接入） | 值停更，无过期提示 |
+
+### 7.1 状态接口（D27）
+
+- `GET /admin/multi-score/status`（不鉴权，沿看板 / health 现状）：runner 心跳、各模型 `last_success` / `failed_count` / `timeout_count`、连续空轮计数、分数段与消费者摘要；数据由 supervisor 聚合（Runner 心跳载荷携带各模型统计）。
+- `/system/health` 增加聚合布尔 `multi_score_ok`（供告警抓取），明细查专口。
 
 失败语义总纲（D17）：**失败 = 当轮不 UPSERT**，表中自然是最近成功值；从未成功过则无行、无值、不造值；跨交易日按 PK 天然隔离（昨日值不会串到今日）。
 
@@ -374,9 +392,11 @@ SSE `GET /board/first-board-auction/stream`，事件 `panels`，data 结构（�
 **直接切换，无并行验证窗**。步骤：
 
 1. 迁移模型文件：现有 limit_up 解压目录（含 manifest / 模型文件）复制到 `service/models/limit_up_v1/<version>/`；
-2. 执行 seed（建表 + registry + 列配置，幂等）；
+2. 建表与 seed：FastAPI 启动自检自动执行（表空时写入默认 registry / 列配置，幂等，D28）；
 3. 部署新代码（含 §3.2 启动路径变更），supervisor 拉起新 Runner 与新消费者；
 4. 验证：`model_score_latest` 出现当日行、看板模型列显示、门槛与 latch 生效。
+
+**切换瞬间空窗（预期）**：切换后至 Runner 首轮完成前（模型加载 + 首轮推理，预计 <1 分钟），看板模型列全 `-`。
 
 **回滚 = 部署回退**（git revert + 重启，分钟级），不留运行期开关：回滚后旧链路（supervisor 旧配置 + 旧 Runner + 旧 consumer）恢复运行并写 `strategy_score`，看板读回旧列口径。切换日当天的观测依赖 §7 的"连续无输出"告警日志 + 状态接口。
 
@@ -390,7 +410,7 @@ SSE `GET /board/first-board-auction/stream`，事件 `panels`，data 结构（�
 **测试守护**：
 
 - `test_board_columns.py` 重写：基础 11 列契约（代码 ↔ 本文档 §6.1 ↔ 前端）+ 列配置段（seed ↔ DB ↔ `columns` 响应排序 / format / sortable）；
-- 新增：消费者 UPSERT `produced_at` 保护（乱序不回退）、六表池并集读取、模型超时 / 失败隔离（注入故障模型）、空池 / 段缺失空转、截面输出（rank）全池接口、回放补分写新表。
+- 新增：消费者 UPSERT `produced_at` 保护（乱序不回退）、六表池并集读取 + 池 ∩ 因子覆盖集过滤（无因子标的 null）、模型超时 / 失败隔离（注入故障模型）、空池 / 段缺失 / immutable.db 读失败空转、准入模型停用拒绝生效、输出字段超限拒载、截面输出（rank）全池接口、回放补分写新表、状态接口与 `multi_score_ok`。
 
 **验收清单**：
 
