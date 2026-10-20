@@ -186,7 +186,7 @@ function SortableTh({
         onClick={() => {
           if (col.sortable) onSort(col.key as SortKey);
         }}
-        className={`relative px-1 py-2 pr-2 ${col.sortable ? 'cursor-pointer select-none' : ''}`}
+        className={`relative px-1 py-1 pr-2 ${col.sortable ? 'cursor-pointer select-none' : ''}`}
       >
         {label}
         {sort === col.key ? (asc ? ' ↑' : ' ↓') : ''}
@@ -296,18 +296,18 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
       }}
       onDragCancel={() => setActiveKey(null)}
     >
-      {/* 表体高度固定 7 行 = 282px（表头 35 + 7×35 + 边框 2），不随视口弹：
-          行数 > 7 就在本表内滚（首板竞价 70 行也只占 282px，否则组区滚动条长达数千 px）；
-          行数 < 7 也撑到 282px（两表等高、列线对齐）；空表降到 72px（表头 + 1 行）。
-          组区高度固定后：视口高 < 阈值（两列 1212px、一列 2235px）时组区出滚动条，
+      {/* 表体高度固定 7 行 = 202px（表头 25 + 7×25 + 边框 2），不随视口弹：
+          行数 > 7 就在本表内滚（首板竞价 70 行也只占 202px，否则组区滚动条长达数千 px）；
+          行数 < 7 也撑到 202px（两表等高、列线对齐）；空表降到 52px（表头 + 1 行，= 25+25+2）。
+          组区高度固定后：视口高 < 阈值（两列 906px、一列 1659px）时组区出滚动条，
           高于阈值时多余高度变成组区底部留白。
-          口径：行高 35 = 12px×1.5 行高 + py-2 16 + border-b 1；改字号/py 必须重算 282 与阈值，
-          且**用 px 不用 rem**（浏览器默认字号会改 rem 的实际像素）。
+          口径：行高 25 = 11px 字号 + leading-4 行盒 16 + py-1 8 + border-b 1；
+          改字号/py/leading 必须重算 202 与阈值，且**用 px 不用 rem**（浏览器默认字号会改 rem 的实际像素）。
           行数多于可见行时在本表内滚动（scrollbar-width: thin 收敛视觉噪音），表头 sticky 吸顶。
           列宽：固定列用 colgroup 的 px，弹性列（异动原因）不写宽度 → 吃掉剩余空间；
           只有视口窄到「固定列之和 + 弹性列下限」以下才会横滚（≈858px + 边距）。 */}
-      <div className={`${rows.length ? 'h-[282px] shrink-0' : 'min-h-[72px] flex-1'} overflow-auto [scrollbar-width:thin] rounded-b-lg border border-slate-200 bg-white`}>
-        <table className="w-full table-fixed border-collapse text-[12px]" style={{ minWidth: totalWidth }}>
+      <div className={`${rows.length ? 'h-[202px] shrink-0' : 'min-h-[52px] flex-1'} overflow-auto [scrollbar-width:thin] rounded-b-lg border border-slate-200 bg-white`}>
+        <table className="w-full table-fixed border-collapse text-[11px] leading-4" style={{ minWidth: totalWidth }}>
           <colgroup>
             {order.map((k) => (
               // 弹性列（异动原因）不写 width：固定列占完后，剩余宽度全归它
@@ -349,7 +349,7 @@ export default function BoardTable({ table, contentField = 'reason', hideHidden 
                   {order.map((k) => {
                     const col = COL_BY_KEY[k];
                     return (
-                      <td key={k} className={`px-1 py-2 ${col.cellClass ?? ''}`}>
+                      <td key={k} className={`px-1 py-1 ${col.cellClass ?? ''}`}>
                         {col.render(row, contentField)}
                       </td>
                     );

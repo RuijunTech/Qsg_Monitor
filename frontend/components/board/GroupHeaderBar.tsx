@@ -13,8 +13,8 @@ export default function GroupHeaderBar({ group }: { group: BoardGroup }) {
     ['低', m?.low_pct],
     ['收', m?.close_pct],
   ];
-  return <div className="sticky top-0 z-20 flex flex-wrap items-center gap-x-5 gap-y-1 border-y border-slate-200 bg-slate-50 px-3 py-2" style={{ borderLeft: `4px solid ${BOARD_GROUP_COLORS[group.id] || '#64748b'}` }}>
-    <div className="font-semibold text-slate-800">{group.name}</div>
+  return <div className="sticky top-0 z-20 flex flex-wrap items-center gap-x-5 gap-y-1 border-y border-slate-200 bg-slate-50 px-3 py-1.5" style={{ borderLeft: `4px solid ${BOARD_GROUP_COLORS[group.id] || '#64748b'}` }}>
+    <div className="text-[13px] leading-5 font-semibold text-slate-800">{group.name}</div>
     {SHOW_FOUR_PRICES && <span className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded bg-slate-200/70 px-2 py-0.5">
       {fourPrices.map(([label, value]) => <span key={label}><span className="text-[11px] text-slate-500">{label}:</span><b className="ml-0.5 font-normal" style={{ color: pctColor(value) }}>{fmt(value, '%')}</b></span>)}
     </span>}
