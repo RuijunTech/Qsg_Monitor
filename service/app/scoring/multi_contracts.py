@@ -72,7 +72,8 @@ DEFAULT_BOARD_COLUMN_ROWS: tuple[dict, ...] = (
     },
 )
 
-#: 六张看板快照表（Runner 取股票池的并集来源，D8）。
+#: 看板快照表（Runner 取股票池的并集来源，D8）。含固定来源的用户策略表——需要打分；
+#: 该表写入链路待外部接口（monitor 拉取 → 先删后插），回放不清空。
 BOARD_POOL_TABLES: tuple[str, ...] = (
     "first_board_auction_snapshot",
     "first_board_intraday_snapshot",
@@ -80,6 +81,7 @@ BOARD_POOL_TABLES: tuple[str, ...] = (
     "consecutive_intraday_snapshot",
     "tipping_mode_snapshot",
     "capacity_mode_snapshot",
+    "user_strategy_snapshot",
 )
 
 #: 模型文件固定目录约定（D16：``service/models/<model_id>/<version>/``）。

@@ -192,6 +192,20 @@ DDL = [
         auction_amount REAL,
         PRIMARY KEY(trade_date, ts_code)
     )""",
+    # 用户策略快照（固定来源；看板「用户策略组」整行展示，不受封板概率门槛限制）。
+    # 列与其余 6 张快照表一致；回放切换时**不清空**（非 shm/回放产物），但参与打分池。
+    # 写入链路待外部接口：monitor 拉取名单 → 先删后插，行情列由服务按 shm 更新。
+    """CREATE TABLE IF NOT EXISTS user_strategy_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
     # 索引：按交易日+标的查封板事件
     """CREATE INDEX IF NOT EXISTS idx_seal_event_date
         ON seal_event(trade_date, ts_code)""",
@@ -205,6 +219,22 @@ DDL = [
     # ── 多模型打分（multi-model-score-board-requirements.md §5）──
     # 最新结果表：一行 = (交易日, 标的, 模型, 输出字段)，UPSERT 仅保留最新（D13）。
     """CREATE TABLE IF NOT EXISTS model_score_latest (
+        trade_date TEXT NOT NULL,
+        ts_code TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        output_name TEXT NOT NULL,
+        model_version TEXT,
+        value REAL,
+        input_ts REAL,
+        produced_at REAL,
+        updated_at TEXT,
+        release_id TEXT,
+        task_id TEXT,
+        PRIMARY KEY(trade_date, ts_code, model_id, output_name)
+    )""",
+    # 盘后日终打分终值表（issue #58）：与 model_score_latest 同列，但语义是
+    # 「当日最终权威分」——由盘后重放链路按模型整块事务替换写入（同日重跑覆盖）。
+    """CREATE TABLE IF NOT EXISTS model_score_close (
         trade_date TEXT NOT NULL,
         ts_code TEXT NOT NULL,
         model_id TEXT NOT NULL,

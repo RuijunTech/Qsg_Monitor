@@ -118,7 +118,7 @@
 
 ---
 
-## 3. 6 张策略表的归属口径
+## 3. 看板表（6 张策略表 + 1 张固定来源表）的归属口径
 
 6 张表是 **6 个展示 / 归属池**，不再等价于 6 个打分策略。2026-10-10 决策：当前只有一个策略，6 张表的 `score / seal_prob` 共用该策略结果，不伪造表级
 `strategy_id`。读取口径随打分运行时切换：`in_process` 读 `strategy_id='limit_up_v1'`；`runner`
@@ -134,10 +134,12 @@
 | `consecutive_intraday` | 连板盘中06 | 连板组 | 昨日涨停 且 今日曾触板 |
 | `tipping_mode` | 翘板模式04 | 容量组 | **今日曾跌停（`low <= lower_limit`）∧ 已撬开（最新价 > 跌停价）**（2026-09 重新定义；旧口径”涨停触板未封板“作废） |
 | `capacity_mode` | 容量模式02 | 容量组 | **流通市值 ≥ 50亿 ∧ 昨日成交额 ≥ 5亿 ∧ 今日涨幅 ≥ 7%**（**不要求今日有板**）（2026-09 重新定义） |
+| `user_strategy` | 用户策略 | 用户策略组 | **无池规则（固定来源）**：monitor 拉取名单后写入 `user_strategy_snapshot`（待接口），看板只读该表；单表整行展示，表为空也常显 |
 
 **展示门槛（2026-10-19）**：看板读侧（`board/_snapshot_common.build_rows`）只放行
 `seal_prob >= BOARD_MIN_SEAL_PROB`（默认 `0.75`，即 75%）的标的；无 `seal_prob`（尚未出分）也不展示。
 `tipping_mode`（翘板模式04）豁免——其池规则与封板概率门槛天然冲突。
+`user_strategy`（用户策略）也豁免——固定来源、表里有什么就展示什么（写入链路待接口），无展示门槛。
 过滤只作用于展示层，`*_snapshot` 表保留全量数据（写入/历史回放不受影响）。
 
 **门槛只拦新进，不删已展示（latch，2026-10-19）**：某 `(表, ts_code)` 一旦进过看板，
@@ -146,6 +148,40 @@
 `<immutable 库目录>/board_admitted_<date>.json`（可用 `BOARD_ADMITTED_PATH` 覆盖，
 `{date}` 占位），进程重启后仍然生效。灰度开关 `BOARD_SEAL_PROB_LATCH=0` 可退回旧行为
 （跌破即隐藏）。
+
+**用户策略表（`user_strategy_snapshot`，固定来源）**：列结构与其余 6 张快照表一致。
+**写入链路待外部接口**（本期只建表 + 读链路，可用本节末尾的测试 SQL 手工插数）：
+
+- **来源**：monitor 定时拉取外部接口的当日名单（URL / 间隔待接口定型）；
+- **替换语义**：一次成功拉取 = 单事务「`DELETE trade_date=?` 全部 + `INSERT` 新名单」，
+  掉出名单的票当帧消失；HTTP 2xx + 合法空数组视为**权威空名单**（清空分区，分区仍常显），
+  超时 / 非 2xx / 解析失败视为拉取失败——**表保持上一份名单不变**；
+- **字段**：`time` 统一 `09:15:00`；`price / pct_chg / amount` 由服务按 0.5s shm 批次更新；
+  成员当前无行情时先插 NULL 行，后续 tick 补齐；`auction_pct / auction_amount` **不写表**，
+  读侧从 `auction_limit` 补（与盘中 4 表同口径）；
+- **回放**：回放切换**不清空**该表（非 shm/回放产物），但回放模式**禁用拉取**，
+  避免用 live 名单写回放日期；因此回放历史日该分区通常为空；
+- **打分**：该表标的**参与打分**（`score.repository.BOARD_TABLES` 与
+  `scoring.multi_contracts.BOARD_POOL_TABLES` 均已包含）。注意 `load_pool` 取池表
+  `MAX(trade_date)`，测试数据的 `trade_date` 必须是目标交易日，否则会影响打分池日期；
+- **排名副作用**：进入 `BOARD_POOL_TABLES` 后，这些票同时进入模型 rank 的截面宇宙，
+  官方 rank 会随用户策略名单变化（2026-10 决策，已接受）。
+
+测试数据（`trade_date` 必须与看板/打分目标交易日一致；示例用 `20260915`）：
+
+```sql
+INSERT INTO user_strategy_snapshot
+  (trade_date, ts_code, time, pct_chg, amount, price)
+VALUES ('20260915', '600001.SH', '09:15:00', 3.2, 150000000, 10.50)
+ON CONFLICT(trade_date, ts_code) DO UPDATE SET
+  time = excluded.time,
+  pct_chg = excluded.pct_chg,
+  amount = excluded.amount,
+  price = excluded.price;
+
+-- 清理测试数据
+DELETE FROM user_strategy_snapshot WHERE trade_date = '20260915';
+```
 
 **关注集合**（上述规则的输入范围，`board/sources.collect` 产出）＝
 昨日涨停 ∪ 09:25 竞价快照 ∪ 封板状态（`stock_status`）∪ 有策略打分的标的 ∪

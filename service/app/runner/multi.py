@@ -3,7 +3,7 @@
 每轮（上一轮完成后 +5s，D6）：
 
 1. （到期时）刷新 registry：新模型加载、停用停跑、版本变更拒绝（D16/D24）；
-2. 只读 immutable.db 取池（六张看板快照表全量行并集，D8）；
+2. 只读 immutable.db 取池（看板快照表全量行并集，D8）；
 3. 读因子段稳定快照（沿用 ``FactorSnapshot``），组装输入行 = **池 ∩ 因子覆盖集**
    （D23：无因子标的不出分、不喂全零行）；
 4. 线程池并行推理（``min(模型数, 8)``，软超时按模型，失败/超时互不阻断，D7/D25）；
@@ -111,12 +111,13 @@ def load_admission_output(conn: sqlite3.Connection, *, enabled_only: bool = True
 
 
 def load_pool(conn: sqlite3.Connection) -> tuple[str, set[str]]:
-    """六张看板快照表全量行并集（展示过滤前，D8）；返回 (trade_date, codes)。
+    """看板快照表当日行并集（展示过滤前，D8）；返回 ``(trade_date, codes)``。
 
-    trade_date 取池表内最大日期（与看板 ``panels_trade_date`` 同一"池即当日"语义）。
+    trade_date 取池表内最大日期（与看板 ``panels_trade_date`` 同一"池即当日"语义）；
+    标的只取**该最大日期**的行——历史日期上过板、今日不在池的票不得混入
+    （截面 rank 的输入宇宙必须是当日池，见 issue #58）。
     """
-    codes: set[str] = set()
-    dates: list[str] = []
+    codes_by_date: dict[str, set[str]] = {}
     for table in mc.BOARD_POOL_TABLES:
         try:
             rows = conn.execute(
@@ -126,12 +127,34 @@ def load_pool(conn: sqlite3.Connection) -> tuple[str, set[str]]:
             logger.warning("multi: 读池表 %s 失败：%s", table, exc)
             continue
         for trade_date, ts_code in rows:
+            if trade_date and ts_code:
+                codes_by_date.setdefault(str(trade_date), set()).add(str(ts_code))
+    if not codes_by_date:
+        return time.strftime("%Y%m%d"), set()
+    trade_date = max(codes_by_date)
+    return trade_date, codes_by_date[trade_date]
+
+
+def load_pool_for_date(conn: sqlite3.Connection, trade_date: str) -> set[str]:
+    """看板快照表**指定交易日**行并集（盘后日终打分用，issue #58）。
+
+    与 :func:`load_pool` 的当日语义一致，但日期由调用方固定（回放当日重算），
+    不取 max——避免跨零点重跑时被池表里更新日期的行干扰。
+    """
+    codes: set[str] = set()
+    for table in mc.BOARD_POOL_TABLES:
+        try:
+            rows = conn.execute(
+                f"SELECT DISTINCT ts_code FROM {table} WHERE trade_date = ?",
+                (trade_date,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning("multi: 读池表 %s 失败：%s", table, exc)
+            continue
+        for (ts_code,) in rows:
             if ts_code:
                 codes.add(str(ts_code))
-            if trade_date:
-                dates.append(str(trade_date))
-    trade_date = max(dates) if dates else time.strftime("%Y%m%d")
-    return trade_date, codes
+    return codes
 
 
 # ── 模型适配 ─────────────────────────────────────────────────────────────────
@@ -301,6 +324,7 @@ class MultiRunner:
         status_path: str | Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         now_s: Callable[[], float] = time.time,
+        pool_trade_date: str | None = None,
     ) -> None:
         self.immutable_db = Path(immutable_db)
         self.factor_source = Path(factor_source)
@@ -317,6 +341,8 @@ class MultiRunner:
         )
         self._clock = clock
         self._now_s = now_s
+        # 固定打分交易日（盘后日终链路用）：非空时取池不再取 max，直接用该日期。
+        self.pool_trade_date = pool_trade_date
         # spec → adapter/stat；registry 刷新按 model_id 增量合并（版本/启停语义见下）。
         self._adapters: dict[str, ModelAdapter] = {}
         self._specs: dict[str, ModelSpec] = {}
@@ -448,11 +474,15 @@ class MultiRunner:
             self.refresh_registry()
             self._last_registry_refresh = now
 
-        # 池 + registry 同轮一致（D10）。
+        # 池 + registry 同轮一致（D10）。日终链路（pool_trade_date 固定）只取该日池。
         conn = None
         try:
             conn = _ro_connect(self.immutable_db)
-            trade_date, pool = load_pool(conn)
+            if self.pool_trade_date is not None:
+                trade_date = self.pool_trade_date
+                pool = load_pool_for_date(conn, trade_date)
+            else:
+                trade_date, pool = load_pool(conn)
         except sqlite3.Error as exc:
             report.errors.append(f"读池失败：{exc}")
             logger.error("multi: 读 immutable.db 失败：%s", exc)

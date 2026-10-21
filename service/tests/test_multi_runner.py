@@ -330,7 +330,7 @@ def test_new_model_takes_effect_next_round(env):
 
 
 def test_load_pool_unions_all_six_tables(env):
-    """D8：池 = 六表全量行并集；trade_date 取池表内最大日期。"""
+    """D8：池 = 六表并集；trade_date 取池表内最大日期。"""
     for index, table in enumerate(mc.BOARD_POOL_TABLES[:3]):
         _seed_pool(env["db"], table, [f"60000{index}1.SH"], trade_date="20261019")
     _seed_pool(env["db"], mc.BOARD_POOL_TABLES[3], ["699999.SH"])
@@ -339,6 +339,29 @@ def test_load_pool_unions_all_six_tables(env):
     conn.close()
     assert trade_date == "20261020"
     assert "699999.SH" in codes
+
+
+def test_load_pool_pins_codes_to_max_trade_date(env):
+    """issue #58：历史日期上过板的票不得混入当日池（截面 rank 的宇宙必须是当日）。"""
+    _seed_pool(env["db"], "first_board_auction_snapshot", ["600001.SH"], trade_date="20261018")
+    _seed_pool(env["db"], "consecutive_intraday_snapshot", ["600002.SH"], trade_date=TRADE_DATE)
+    conn = sqlite3.connect(f"file:{env['db']}?mode=ro", uri=True)
+    trade_date, codes = load_pool(conn)
+    conn.close()
+    assert trade_date == TRADE_DATE
+    assert codes == {"600002.SH"}
+
+
+def test_load_pool_for_date_returns_only_requested_date(env):
+    """issue #58：日终链路按指定交易日取池，不取 max（跨零点重跑也固定）。"""
+    _seed_pool(env["db"], "first_board_auction_snapshot", ["600001.SH"], trade_date="20261018")
+    _seed_pool(env["db"], "consecutive_intraday_snapshot", ["600002.SH"], trade_date=TRADE_DATE)
+    conn = sqlite3.connect(f"file:{env['db']}?mode=ro", uri=True)
+    from app.runner.multi import load_pool_for_date
+    assert load_pool_for_date(conn, "20261018") == {"600001.SH"}
+    assert load_pool_for_date(conn, TRADE_DATE) == {"600002.SH"}
+    assert load_pool_for_date(conn, "20261001") == set()
+    conn.close()
 
 
 def test_consecutive_empty_rounds_alarm_counter(env, caplog):
@@ -357,3 +380,35 @@ def test_consecutive_empty_rounds_alarm_counter(env, caplog):
     runner.close()
     assert runner.status()["rounds_without_output"] == 2
     assert any("连续" in r.message for r in caplog.records)
+
+
+def test_run_round_with_pinned_trade_date(env):
+    """issue #58：pool_trade_date 固定打分日——只取该日池，帧 trade_date 也固定。"""
+    from app.runner.multi import MultiRunner as _MR
+
+    _seed_pool(env["db"], "first_board_auction_snapshot", ["600001.SH"], trade_date="20261018")
+    _seed_pool(env["db"], "consecutive_intraday_snapshot", ["600002.SH"], trade_date=TRADE_DATE)
+    # 因子覆盖两天都在池里的票
+    factor = _factor(env, [
+        ("limit_up_strength", "600001.SH", 3.0),
+        ("limit_up_strength", "600002.SH", 4.0),
+    ])
+    good = _write_model(env["tmp"], "stub_a", GOOD_MODEL)
+    _registry_set(env["db"], [
+        {"model_id": "stub_a", "expanded_path": good, "entry": "stub_a:load_model"},
+    ])
+    seg = env["shm"] / "qsg_scores_pinned"
+    create_segment(seg, capacity=128)
+    runner = _MR(
+        immutable_db=env["db"], factor_source=factor, score_segment=seg,
+        models_root=env["tmp"] / "models", registry_refresh_s=0.0,
+        pool_trade_date="20261018",
+    )
+    report = runner.run_round()
+    runner.close()
+    assert report.trade_date == "20261018"
+    assert report.pool_size == 1  # 只取 20261018 的池
+    with ScoreReaderV2(seg) as reader:
+        frames = reader.poll()
+    assert [f.ts_code for f in frames] == ["600001.SH"]
+    assert frames[0].trade_date == 20261018

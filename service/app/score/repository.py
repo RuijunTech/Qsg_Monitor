@@ -21,6 +21,8 @@ BOARD_TABLES = (
     "consecutive_intraday_snapshot",
     "tipping_mode_snapshot",
     "capacity_mode_snapshot",
+    # 固定来源表也参与打分（monitor 拉取写入，待接口；回放不清空）。
+    "user_strategy_snapshot",
 )
 
 
@@ -73,7 +75,7 @@ class ScoreRepository:
         return len(rows)
 
     def board_pool(self, trade_date: str) -> set[str]:
-        """Return the union of symbols visible in the six board tables."""
+        """Return the union of symbols visible in the board snapshot tables."""
         out: set[str] = set()
         conn = self._connect_existing()
         try:
