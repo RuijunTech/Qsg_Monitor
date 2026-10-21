@@ -16,6 +16,7 @@ const GROUPS: [string, string, string][] = [
   ['first', '首板组', '竞价+盘中'],
   ['consecutive', '连板组', '竞价+盘中'],
   ['capacity', '容量组', '翘板+容量'],
+  ['user_strategy', '用户策略组', '固定来源'],
 ];
 
 const fmtDate = (value?: string | null) =>

@@ -28,6 +28,7 @@ from .consecutive_intraday import build_panels as build_consecutive_intraday_pan
 from .first_board_auction import build_panels as build_auction_panels
 from .first_board_intraday import build_panels as build_intraday_panels
 from .tipping_mode import build_panels as build_tipping_mode_panels
+from .user_strategy import build_panels as build_user_strategy_panels
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +37,9 @@ PUSH_INTERVAL = float(os.getenv("BOARD_PUSH_INTERVAL", "0.5"))
 
 
 def build_panels() -> dict:
-    """全量看板（六表合并）：首板/连板竞价·盘中 + 翘板 + 容量，只读各快照表。
+    """全量看板：首板/连板竞价·盘中 + 翘板 + 容量 + 用户策略，只读各快照表。
 
-    6 张表共用一次取数（名称/昨涨停/得分等，见 ``sources.read_scope``）。
+    各表共用一次取数（名称/昨涨停/得分等，见 ``sources.read_scope``）。
     """
     with sources.read_scope():
         trade_date = sources.panels_trade_date()
@@ -49,6 +50,7 @@ def build_panels() -> dict:
             build_consecutive_intraday_panels(trade_date),
             build_tipping_mode_panels(trade_date),
             build_capacity_mode_panels(trade_date),
+            build_user_strategy_panels(trade_date),
         ]
         merged = _merge_panels(trade_date, payloads)
         # 全量列序（D18）：基础 11 列 + 模型列；帧 hash 去重天然覆盖列变化。

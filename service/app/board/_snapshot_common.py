@@ -40,7 +40,8 @@ READ_COLUMNS = "ts_code, time, pct_chg, amount, price, auction_pct, auction_amou
 # 展示门槛：只有封板概率（seal_prob，[0,1]）>= 该值的行才进看板。
 # 翘板模式除外——其池规则是「触板未封」，与封板概率门槛天然冲突（见 SEAL_PROB_EXEMPT_TABLES）。
 MIN_SEAL_PROB = float(os.getenv("BOARD_MIN_SEAL_PROB", "0.75"))
-SEAL_PROB_EXEMPT_TABLES: frozenset[str] = frozenset({"tipping_mode_snapshot"})
+# 固定来源表（用户策略）不走口径：表里有什么就展示什么（写入链路待接口），无封板概率门槛。
+SEAL_PROB_EXEMPT_TABLES: frozenset[str] = frozenset({"tipping_mode_snapshot", "user_strategy_snapshot"})
 # 已入板记档（latch，2026-10-19）：门槛只决定「能不能**新进**看板」，
 # 一旦某 (表, ts_code) 上过看板，**不再因概率跌破门槛/缺失而从看板消失**
 # （已展示的数据不能删）。按交易日隔离，默认落盘到 immutable 库同目录。
@@ -775,9 +776,10 @@ def build_rows(
 
 def strategy_table(table_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     spec = next((item for item in groups.STRATEGY_TABLES if item.id == table_id), None)
+    name = spec.name if spec else groups.FIXED_TABLE_NAMES.get(table_id, table_id)
     return {
         "id": table_id,
-        "name": spec.name if spec else table_id,
+        "name": name,
         "subtitle": "封板率",
         "seal_rate": None,
         "count": len(rows),

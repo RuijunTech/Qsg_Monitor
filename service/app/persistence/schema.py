@@ -192,6 +192,20 @@ DDL = [
         auction_amount REAL,
         PRIMARY KEY(trade_date, ts_code)
     )""",
+    # 用户策略快照（固定来源；看板「用户策略组」整行展示，不受封板概率门槛限制）。
+    # 列与其余 6 张快照表一致；回放切换时**不清空**（非 shm/回放产物），但参与打分池。
+    # 写入链路待外部接口：monitor 拉取名单 → 先删后插，行情列由服务按 shm 更新。
+    """CREATE TABLE IF NOT EXISTS user_strategy_snapshot (
+        trade_date TEXT,
+        ts_code TEXT,
+        time TEXT,
+        pct_chg REAL,
+        amount REAL,
+        price REAL,
+        auction_pct REAL,
+        auction_amount REAL,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
     # 索引：按交易日+标的查封板事件
     """CREATE INDEX IF NOT EXISTS idx_seal_event_date
         ON seal_event(trade_date, ts_code)""",

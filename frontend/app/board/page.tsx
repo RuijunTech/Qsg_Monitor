@@ -36,9 +36,12 @@ const groupKey = (id: string, name: string) => {
   return id;
 };
 
+// 固定分区：单表整行展示，且空表也常显（不参与「隐藏空表」）。
+const FIXED_GROUP_IDS = new Set(['user_strategy']);
+
 export default function BoardPage() {
   const [ready, setReady] = useState(false);
-  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true });
+  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true, user_strategy: true });
   const [hideEmpty, setHideEmpty] = useState(true);
   const [selected, setSelected] = useState<{ row: BoardRow; contentField: ContentField } | null>(null);
   // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
@@ -64,7 +67,13 @@ export default function BoardPage() {
   // 竖屏 2560 高：按内容自适应，空表隐藏后把高度让给满表；某组表全空则整组不渲染。
   const visibleGroups = useMemo(() => groups
     .filter((group) => { const key = groupKey(group.id, group.name); return key !== 'news' && enabledGroups[key] !== false; })
-    .map((group) => ({ ...group, tables: hideEmpty ? group.tables.filter((table) => table.count > 0 || table.rows.length > 0) : group.tables }))
+    .map((group) => {
+      const fixed = FIXED_GROUP_IDS.has(group.id);
+      return {
+        ...group,
+        tables: hideEmpty && !fixed ? group.tables.filter((table) => table.count > 0 || table.rows.length > 0) : group.tables,
+      };
+    })
     .filter((group) => group.tables.length > 0), [groups, enabledGroups, hideEmpty]);
 
   return <main className="flex h-dvh flex-col overflow-hidden bg-slate-100 text-slate-900">
@@ -80,8 +89,8 @@ export default function BoardPage() {
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2">
         {!ready ? <div className="p-8 text-center text-slate-400">验证登录状态…</div> : visibleGroups.map((group) => <section key={group.id} className="mb-2 flex flex-col gap-1 bg-white">
           <GroupHeaderBar group={group} />
-          {/* 表区：<1650 竖排（两表等高），≥1650 横排（两表等宽并排）；换轴只发生在这一层 */}
-          <div className="flex flex-1 flex-col gap-4 min-[1650px]:flex-row">
+          {/* 表区：单表分区整行展示；多表 <1650 竖排、≥1650 横排（换轴只发生在这一层） */}
+          <div className={`flex flex-1 flex-col gap-4${group.tables.length > 1 ? ' min-[1650px]:flex-row' : ''}`}>
             {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm"><div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-1.5 text-[12px] text-slate-500"><span className="text-[11px] leading-4 font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">{table.count} 只{/* 封板率未实现（后端恒为 null），先注释：· 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`} */}</span></div><BoardTable table={table} columns={data?.columns} contentField={field} onSelect={(row, contentField) => setSelected({ row, contentField })} /></div>; })}
           </div>
         </section>)}
