@@ -505,3 +505,26 @@ service/models/<model_id>/<version>/
 - 注册脚本：`service/scripts/register_qlib_model.py`，UPSERT
   `model_registry` + `board_model_column`（`column_key=<model_id>.score`，
   `format=float:6`）；盘中改 `model_version` 会被 D16 守护拒绝，需重启 Runner。
+
+## 20. 已知限制：适配器只覆盖 DataFrame-in 模型（issue #60）
+
+当前适配器把 `model.pkl` 反序列化后，用 `_MemoryDataset` 提供**单层因子 DataFrame**
+调用 `predict(dataset, segment="all")`。这决定了支持范围：
+
+| 档位 | 模型 | 状态 |
+|---|---|---|
+| ✅ | `LGBModel` / `XGBModel` / `CatBoostModel` / `GBDTModel` | 可用（树模型不需要特征预处理） |
+| ⚠️ | `LinearModel` 及任何训练时用了 processor（标准化/中性化）的模型 | **能跑但会静默算错**：qlib 的 processor 在 `DataHandlerLP` 里，不在 `model.pkl` 里，推理时缺失且不报错 |
+| ❌ | 深度模型（DNN/ALSTM/GRU/LSTM/Transformer/TFT/TabNet）与 DDG-DA/DEnsemble | 不可用：`predict` 需要多层列组/handler/`qlib.config` |
+
+**为什么测试发现不了**：现有测试用 `FakeModel`（期望值与实际值同源），注册阶段
+的加载校验只能证明“能反序列化且有 predict”，静默偏差不触发行数、看板、NaN 防御、
+准入门槛或日终链路的任何告警。
+
+**处理方向**（详见 [#60](https://github.com/huajun1983/Qsg_Monitor/issues/60)）：
+
+1. `pipeline.yaml` 声明 `infer.input_mode` / `infer.processors`，加载时 fail-fast；
+2. bundle 携带 `parity_sample.json` 金标准样本，注册脚本与单测做数值对拍；
+3. 每接入一个新模型族，用离线 handler 做一次参考对拍。
+
+在 #60 落地前，**只应注册树模型类（✅ 档）**；线性/深度模型请勿注册。
