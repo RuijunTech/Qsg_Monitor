@@ -129,6 +129,12 @@ class MarketSnapshotReader:
             self._mm = None
 
     # ── 元数据 ────────────────────────────────────────────────
+    def market_time_ns(self) -> int:
+        """最新市场时间（当日内纳秒；0 = 段未打开/无效）。盘后 watcher 用它判收盘。"""
+        if self._mm is None:
+            return 0
+        return struct.unpack_from("<q", self._mm, 0)[0]
+
     def market_time(self) -> str:
         """最新市场时间（HH:MM:SS）。"""
         if self._mm is None:

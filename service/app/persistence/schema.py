@@ -218,6 +218,22 @@ DDL = [
         task_id TEXT,
         PRIMARY KEY(trade_date, ts_code, model_id, output_name)
     )""",
+    # 盘后日终打分终值表（issue #58）：与 model_score_latest 同列，但语义是
+    # 「当日最终权威分」——由盘后重放链路按模型整块事务替换写入（同日重跑覆盖）。
+    """CREATE TABLE IF NOT EXISTS model_score_close (
+        trade_date TEXT NOT NULL,
+        ts_code TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        output_name TEXT NOT NULL,
+        model_version TEXT,
+        value REAL,
+        input_ts REAL,
+        produced_at REAL,
+        updated_at TEXT,
+        release_id TEXT,
+        task_id TEXT,
+        PRIMARY KEY(trade_date, ts_code, model_id, output_name)
+    )""",
     # 模型登记表：Runner 启动读 + 60s 刷新，盘中版本变更拒绝生效（D16/D24）。
     """CREATE TABLE IF NOT EXISTS model_registry (
         model_id TEXT PRIMARY KEY,
