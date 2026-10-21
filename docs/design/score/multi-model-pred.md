@@ -456,3 +456,52 @@ service/models/<model_id>/<version>/
 - `artifacts.zip` 不是必需文件。
 - 每个模型的预测值通过 `model_id` 和 `output_name` 隔离保存。
 - 单模型失败不会影响其他模型。
+## 19. 实施决策（2026-10-21 与实现方确认）
+
+本节记录实施前的确认结论，覆盖上文未明确或与现有代码冲突之处。
+
+### 19.1 结构（Q1/Q7）
+
+- **入口采用完整模块路径**：`entry: app.models.qlib_pipeline:load_model`，
+  bundle **不放任何 `.py`**（代码在 `service/app/models/qlib_pipeline.py`，随服务发版）。
+- **bundle 必须多一层 `model/` 子目录**：`<models_root>/<model_id>/<version>/model/{pipeline.yaml, model.pkl}`
+  —— 现有 `ModelAdapter` 固定以 `factory(<version>/model)` 调用，与 `limit_up_v1` 的
+  `v1/model/` 布局一致，不改框架代码。
+- 适配器模块**必须无状态**（加载器会重复导入它），qlib/lightgbm 不直接 import
+  （unpickle 权重时自动导入），未注册 Qlib 模型的环境零依赖零开销。
+
+### 19.2 因子范围（Q2）
+
+- 首批**只允许引用现有 8 因子**的列（`factor` 或 `factor.field`）；
+  注册脚本校验，引用新因子直接拒绝注册——新因子需单独立项（含实时链路加 `.so`
+  与日终目录补齐）。
+
+### 19.3 日终链路（Q3）
+
+- 日终重算（issue #58）复用同一 `model_registry`。若某模型登记的
+  `input_factors` 在**日终因子段列集**中缺失，close 链路**自动跳过该模型**
+  （日志一行，不算失败、不触发重试、不写该模型当日行）。
+  该方案让 `input_factors` 从“仅登记”变成第一个真实用途；未登记
+  `input_factors` 的模型照常参与。
+
+### 19.4 输出（Q4/Q5）
+
+- 输出名固定 `score`，值为**模型原始预测值**（不做归一化）；
+  看板列 label 默认「<display_name> 原始预测值」，避免与 `limit_up_v1.score`
+  的 0–100 截面排名分混淆。
+- 健壮性四条（必做）：
+  1. 适配器按行做 `isfinite` 过滤（NaN/Inf 行跳过）——NaN 落 SQLite 会静默变
+     NULL，Inf 会让 `seal_prob < 阈值` 恒假从而绕过看板准入门槛；
+  2. 分数段写入层（`ScoreWriterV2.append`）加框架级防御：非有限值拒绝写入并
+     报错（该模型本轮作废，其他模型不受影响）；
+  3. 注册脚本强制 `admission_output` 为空——原始预测值不参与准入门槛；
+  4. `predict` 允许返回**行子集**：缺结果行不写、不补 0、不算模型失败。
+- `input_factors` 由注册脚本从 YAML 自动提取，存**完整列名**（含 `signal.field`）。
+
+### 19.5 依赖与注册（Q6）
+
+- 依赖放在可选组：`pip install -e ".[qlib]"`（`pyqlib==0.9.7` +
+  `lightgbm==4.7.0`，pickle 权重对版本敏感，固定版本）。
+- 注册脚本：`service/scripts/register_qlib_model.py`，UPSERT
+  `model_registry` + `board_model_column`（`column_key=<model_id>.score`，
+  `format=float:6`）；盘中改 `model_version` 会被 D16 守护拒绝，需重启 Runner。

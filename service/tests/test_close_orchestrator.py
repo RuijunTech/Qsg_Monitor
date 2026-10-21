@@ -106,7 +106,8 @@ def _registry_set(db, rows):
         "INSERT INTO model_registry (model_id, model_version, enabled, display_name, "
         " admission_output, expanded_path, entry, input_factors, timeout_s, updated_at) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        [(r["model_id"], "v1", 1, None, None, r["expanded_path"], r["entry"], None, None,
+        [(r["model_id"], "v1", 1, None, None, r["expanded_path"], r["entry"],
+          json.dumps(r["input_factors"]) if r.get("input_factors") else None, None,
           "2026-10-20") for r in rows],
     )
     conn.commit()
@@ -242,6 +243,26 @@ def test_model_failure_partial_write_then_scoring_rc(env):
     assert run_close(TRADE_DATE, env["deps"]) == RC_SCORING  # 有失败模型 → 重试类
     rows = _close_rows(env["db"])
     assert all(r[2] == "stub_a" for r in rows) and len(rows) == 2  # 成功模型照常落表
+
+
+def test_close_skips_models_with_uncovered_factors(env):
+    """Q3=a：日终因子段缺列的模型跳过（日志一行，不算失败不告警）。"""
+    good = _write_model(env["tmp"], "stub_a", GOOD_MODEL)
+    other = _write_model(env["tmp"], "stub_b", GOOD_MODEL)
+    _registry_set(env["db"], [
+        {"model_id": "stub_a", "expanded_path": good, "entry": "stub_a:load_model"},
+        {"model_id": "stub_b", "expanded_path": other, "entry": "stub_b:load_model",
+         "input_factors": ["nonexistent_factor"]},
+    ])
+    _seed_pool(env["db"], "first_board_auction_snapshot", ["600001.SH"])
+    env["deps"].spawn_factor = _spawn_ok(env, [("limit_up_strength", "600001.SH", 3.0)])
+
+    assert run_close(TRADE_DATE, env["deps"]) == RC_OK
+    rows = _close_rows(env["db"])
+    assert rows and all(r[2] == "stub_a" for r in rows)  # 只有未被排除的模型落表
+    status = json.loads((env["status"] / f"close_{TRADE_DATE}.json").read_text())
+    assert status["excluded_models"] == ["stub_b"]
+    assert status["models_failed"] == 0  # 跳过不是失败，不触发重试
 
 
 def test_rerun_same_day_replaces_whole_block(env):

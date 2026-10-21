@@ -41,6 +41,7 @@ import fcntl
 import json
 import logging
 import os
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -182,6 +183,57 @@ def _task_uuid(date: str) -> str:
     return str(_uuid.uuid5(_uuid.NAMESPACE_URL, f"qsg:close:{date}"))
 
 
+def _close_excluded_models(deps: CloseDeps) -> set[str]:
+    """Q3=a：日终因子段列集 vs 各模型登记的 input_factors，缺列的模型跳过。
+
+    列集 = 裸信号名（``value`` 字段）+ ``signal.field``；未登记 input_factors
+    的模型不排除（照常跑，缺列由适配器/模型自行报错——与实时链路同语义）。
+    """
+    from .factor_snapshot import FactorSnapshot, FactorSnapshotError
+    from .multi import load_registry
+
+    try:
+        with FactorSnapshot(deps.factor_flink) as snapshot:
+            reading = snapshot.read()
+    except (FactorSnapshotError, OSError) as exc:
+        logger.warning("close: 读日终因子段列集失败（不排除模型）：%s", exc)
+        return set()
+    columns: set[str] = set()
+    for value in reading.values.values():
+        signal = value.signal
+        columns.add(signal)
+        payload = value.payload if isinstance(value.payload, dict) else {}
+        fields = payload.get("values")
+        if isinstance(fields, dict):
+            columns.update(f"{signal}.{k}" for k in fields)
+        elif isinstance(fields, list):
+            for item in fields:
+                if isinstance(item, (list, tuple)) and item:
+                    columns.add(f"{signal}.{item[0]}")
+
+    excluded: set[str] = set()
+    try:
+        conn = sqlite3.connect(f"file:{deps.immutable_db}?mode=ro", uri=True, timeout=30)
+        try:
+            specs = load_registry(conn, deps.models_root)
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.warning("close: 读 registry 失败（不排除模型）：%s", exc)
+        return set()
+    for spec in specs:
+        if not spec.input_factors:
+            continue
+        missing = [f for f in spec.input_factors if f not in columns]
+        if missing:
+            excluded.add(spec.model_id)
+            logger.info(
+                "close: 模型 %s 需要因子列 %s 不在日终因子段中，本轮跳过",
+                spec.model_id, missing,
+            )
+    return excluded
+
+
 def _validate(deps: CloseDeps, date: str) -> Optional[int]:
     """启动前校验；返回退出码（None = 通过）。"""
     if date != deps.now().strftime("%Y%m%d"):
@@ -313,6 +365,8 @@ def run_close(date: str, deps: CloseDeps) -> int:
             return RC_INCOMPLETE
 
         # ── 阶段 2：单轮推理 ────────────────────────────────────────────
+        # Q3=a：日终因子段缺列的模型（如引用非 8 因子列的 qlib 模型）跳过。
+        excluded_models = _close_excluded_models(deps)
         try:
             init_immutable_db(deps.immutable_db)
             create_segment(deps.score_segment, capacity=deps.capacity)
@@ -326,6 +380,7 @@ def run_close(date: str, deps: CloseDeps) -> int:
                 registry_refresh_s=0.0,
                 status_path=deps.status_dir / f"close_{date}_runner.json",
                 pool_trade_date=date,
+                exclude_models=excluded_models,
             )
             report = runner.run_round()
             runner.close()
@@ -362,6 +417,7 @@ def run_close(date: str, deps: CloseDeps) -> int:
             "date": date, "rc": rc, "stage": "done",
             "release_id": deps.release_id, "task_id": f"close_{date}",
             "pool_size": report.pool_size, "input_rows": report.input_rows,
+            "excluded_models": sorted(excluded_models),
             "models_ok": report.models_ok, "models_failed": report.models_failed,
             "frames": len(frames), "written": written, "errors": failed,
             "elapsed_s": round(time.monotonic() - started, 1), "marker": marker,

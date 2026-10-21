@@ -325,6 +325,7 @@ class MultiRunner:
         clock: Callable[[], float] = time.monotonic,
         now_s: Callable[[], float] = time.time,
         pool_trade_date: str | None = None,
+        exclude_models: Optional[set[str]] = None,
     ) -> None:
         self.immutable_db = Path(immutable_db)
         self.factor_source = Path(factor_source)
@@ -343,6 +344,10 @@ class MultiRunner:
         self._now_s = now_s
         # 固定打分交易日（盘后日终链路用）：非空时取池不再取 max，直接用该日期。
         self.pool_trade_date = pool_trade_date
+        # 排除模型（盘后日终链路用，Q3=a）：因子列在本次因子段中不可覆盖的模型
+        # 直接不参与（日志一行，不算失败不告警）。key=model_id。
+        self.exclude_models = set(exclude_models) if exclude_models else set()
+        self._exclude_logged: set[str] = set()
         # spec → adapter/stat；registry 刷新按 model_id 增量合并（版本/启停语义见下）。
         self._adapters: dict[str, ModelAdapter] = {}
         self._specs: dict[str, ModelSpec] = {}
@@ -407,6 +412,16 @@ class MultiRunner:
 
         admission_model = admission.split(".", 1)[0] if admission else None
         with self._lock:
+            # 日终链路排除（Q3=a）：因子覆盖不足的模型跳过（一次日志，不入 specs）。
+            for model_id in self.exclude_models:
+                if model_id in specs and model_id not in self._exclude_logged:
+                    self._exclude_logged.add(model_id)
+                    logger.info(
+                        "multi: 模型 %s 因子列在本因子段不可覆盖，本轮跳过（日终链路）",
+                        model_id,
+                    )
+            for model_id in self.exclude_models:
+                specs.pop(model_id, None)
             # 停用（D24）：准入主模型拒绝停用，其余下一轮停跑。
             for model_id in list(self._specs):
                 if model_id in specs:

@@ -304,6 +304,13 @@ class ScoreWriterV2:
     def append(self, *, trade_date: int, ts_code: str, model_id: str,
                model_version: str, outputs: tuple[tuple[str, float], ...],
                input_ts: int = 0, produced_at: Optional[int] = None) -> ScoreFrameV2:
+        # 框架级防御（非有限值拒绝）：NaN 落 SQLite 会变 NULL、Inf 会绕过看板
+        # 准入门槛（seal_prob < 阈值 对 Inf 恒假）——两个都比“缺一条分”难排查得多。
+        import math as _math
+        for name, value in outputs:
+            if not _math.isfinite(value):
+                raise SegmentV2Error(
+                    f"非有限输出值：model={model_id} {ts_code} {name}={value!r}（拒绝写入）")
         self._seq += 1
         frame = ScoreFrameV2(
             seq=self._seq, flags=FLAG_VALID, trade_date=trade_date, ts_code=ts_code,
