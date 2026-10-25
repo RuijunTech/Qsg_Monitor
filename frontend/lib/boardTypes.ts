@@ -58,9 +58,39 @@ export interface BoardGroup {
   note?: string;
 }
 
+/** 日终终值表（model_score_close）的列元数据：label/format 复用看板列配置，未配置时以 key 兜底。 */
+export interface BoardCloseOutput {
+  key: string;
+  model_id: string;
+  output_name: string;
+  label: string;
+  format?: string | null;
+  display_order?: number;
+}
+
+export interface BoardCloseScoreRow {
+  ts_code: string;
+  name?: string | null;
+  /** 键为 column_key（如 limit_up_v1.score）；表里没有的输出不出键。 */
+  values: Record<string, number | null>;
+}
+
+/** 帧内附带的 model_score_close 整块（只在该交易日有终值行时出现）。 */
+export interface BoardCloseBlock {
+  rows: number;
+  trade_date: string;
+  /** close_YYYYMMDD：区分 15:05 主跑与 15:40 coverage 轮。 */
+  task_id?: string | null;
+  updated_at?: string | null;
+  outputs: BoardCloseOutput[];
+  data: BoardCloseScoreRow[];
+}
+
 export interface BoardPanels {
   date: string;
   /** 全量列序（基础 11 列 + 模型列，D18）；columns 不变时广播帧去重不推帧。 */
   columns?: BoardColumn[];
   groups: BoardGroup[];
+  /** 盘后终值表；无行时缺省（前端据此隐藏入口按钮）。 */
+  model_score_close?: BoardCloseBlock;
 }

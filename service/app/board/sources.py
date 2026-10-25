@@ -1056,6 +1056,71 @@ def load_model_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
     return out
 
 
+@_read_cached
+def load_model_close_block(trade_date: str) -> dict[str, Any]:
+    """盘后日终终值表整块（``model_score_close``）：看板帧附带、前端弹窗原样展示。
+
+    与 :func:`load_model_scores` 的区别：这里读的是**表数据本身**——不过滤 enabled
+    列、不做准入门槛，供复盘时核对“终值表到底写了什么”。空表返回 ``{}``，
+    前端据此隐藏入口。
+
+    ``_read_cached``：close 表一天只变 1~2 次（15:05 / 15:40 coverage 轮），
+    没必要让 2Hz 的看板帧每轮都多查一次库。
+    """
+    rows = _select(
+        "model_score_close",
+        "ts_code, model_id, output_name, value, task_id, updated_at",
+        "trade_date = ?",
+        (trade_date,),
+    )
+    if not rows:
+        return {}
+
+    # 列名/格式复用看板列配置（同一输出已经配过 label/format）；未配置的按 key 兜底。
+    configured = {column["key"]: column for column in load_model_columns()}
+    outputs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        key = f"{row['model_id']}.{row['output_name']}"
+        if key in seen:
+            continue
+        seen.add(key)
+        column = configured.get(key) or {}
+        order = column.get("display_order")
+        outputs.append(
+            {
+                "key": key,
+                "model_id": str(row["model_id"]),
+                "output_name": str(row["output_name"]),
+                "label": column.get("label") or key,
+                "format": column.get("format"),
+                "display_order": int(order) if order is not None else 10**6,
+            }
+        )
+    outputs.sort(key=lambda item: (item["display_order"], item["key"]))
+
+    names = load_names(trade_date)
+    values: dict[str, dict[str, float | None]] = {}
+    for row in rows:
+        key = f"{row['model_id']}.{row['output_name']}"
+        values.setdefault(str(row["ts_code"]), {})[key] = _number(row["value"])
+
+    # 同一交易日可能被 15:05 主跑 / 15:40 coverage 轮两度覆盖：取 updated_at 最新的那行，
+    # 让 task_id 与 updated_at 指向同一次写入（避免“时间对、任务号是上一轮”）。
+    latest = max(rows, key=lambda row: str(row["updated_at"] or ""))
+    return {
+        "rows": len(rows),
+        "trade_date": trade_date,
+        "task_id": latest["task_id"],
+        "updated_at": latest["updated_at"],
+        "outputs": outputs,
+        "data": [
+            {"ts_code": code, "name": names.get(code), "values": values[code]}
+            for code in sorted(values)
+        ],
+    }
+
+
 # ── 汇总 ──────────────────────────────────────────────────────────────────────
 
 

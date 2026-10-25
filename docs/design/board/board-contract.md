@@ -383,7 +383,7 @@ Python tick 流 (main.py::_consume_tick，逐 tick)                            �
    ▼
 GET /board/first-board-auction/stream    ← 前端 useBoardPanels（EventSource 订阅）
    └─ 单生产者（broadcast.py）每 0.5s 调六个内部 builder，按 table.id 合并
-      → { date, groups }，广播给所有 SSE 连接（内容不变不发帧）
+      → { date, groups, columns, model_score_close? }，广播给所有 SSE 连接（内容不变不发帧）
 ```
 
 端点**只读表**；历史日期也只读表。旧 `GET /board/panels` 已删除（看板只走 SSE）。
@@ -545,6 +545,27 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 `emotion/position` 恒 `null`、`status=监控中`。
 
 （已删除的旧 `/board/panels` 曾返回 `market_time/session`；SSE 响应不含。）
+
+**日终终值块（顶层 `model_score_close`，可选）**：盘后 `close` 链路写入 `model_score_close`
+之后，帧顶层附带该交易日的终值表整块：
+
+```
+model_score_close: {
+  rows, trade_date, task_id, updated_at,
+  outputs: [{ key, model_id, output_name, label, format, display_order }],
+  data:    [{ ts_code, name, values: { "limit_up_v1.score": 82.5 } }]
+}
+```
+
+- **没有行时不带该键**（帧与本次改动前逐字节一致）；前端据此隐藏顶栏「日终终值」入口。
+- 该块是**表数据本身**：不过滤 `enabled`、不做准入门槛，与 `rows[].model_values`
+  的 D26 口径（只含 enabled 列且有输出）**不同**，不要混用于展示判定。
+- `outputs[].label/format` 复用 `board_model_column`；表里出现但未配置的输出以
+  `column_key` 兜底（`format=null` → 前端按 `float:2`）。
+- `task_id` 形如 `close_YYYYMMDD`；`updated_at` 为落库时间（15:05 主跑 / 15:40
+  coverage 轮覆盖后取最新），用于区分两次写入。
+- 读取走 `sources.load_model_close_block`（`_read_cached`，TTL 30s）：close 表一天
+  只变 1~2 次，不让 2Hz 的帧跟着多查库。
 
 ### 6.6 已知限制 / 部署前提
 

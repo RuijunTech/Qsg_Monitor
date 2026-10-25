@@ -27,19 +27,12 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import type { BoardColumn, BoardRow, BoardTableData } from '@/lib/boardTypes';
-import { fmt, fmtProb, pctColor } from './theme';
+import { amount, fmt, fmtModel, fmtProb, pctColor } from './theme';
 
 export type ContentField = 'reason' | 'news';
 
 // 排序键：基础列 key + 动态模型列 key（column_key，如 limit_up_v1.score）。
 type SortKey = string;
-
-const amount = (value: number | null) => {
-  if (value == null) return '-';
-  if (Math.abs(value) >= 100000000) return `${(value / 100000000).toFixed(2)}亿`;
-  if (Math.abs(value) >= 10000) return `${(value / 10000).toFixed(1)}万`;
-  return value.toFixed(0);
-};
 
 // ── 13 列定义：展示顺序/列宽都由此驱动（顺序、宽度可拖拽，见下方 shared store）──
 // 列宽按「内容刚好放得下 + 不横滚」定：单元格内边距只留 px-1(8px)，12 个固定列
@@ -80,25 +73,6 @@ const DEFAULT_WIDTHS: Record<string, number> = Object.fromEntries(
 // 动态模型列的默认宽度/最小宽度（得分/概率类窄列）
 const MODEL_WIDTH = 58;
 const MODEL_MIN_WIDTH = 48;
-
-// ── 模型列渲染（§5.5 format 词表；未知 format 按 float:2 兑底）──────────────
-const fmtModel = (value: number | null | undefined, format?: string | null): string => {
-  if (value == null) return '-';
-  const [kind, arg] = (format || 'float:2').split(':');
-  const digits = Number.isFinite(Number(arg)) ? Math.max(0, Math.min(6, Number(arg))) : 2;
-  switch (kind) {
-    case 'int':
-      return value.toFixed(0);
-    case 'pct':
-      return `${(value * 100).toFixed(digits)}%`;
-    case 'prob':
-      return `${(value * 100).toFixed(1)}%`;
-    case 'amount':
-      return amount(value);
-    default:
-      return value.toFixed(digits);
-  }
-};
 
 const modelColDef = (col: BoardColumn): ColDef => ({
   key: col.key,

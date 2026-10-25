@@ -53,6 +53,11 @@ def build_panels() -> dict:
             build_user_strategy_panels(trade_date),
         ]
         merged = _merge_panels(trade_date, payloads)
+        # 日终终值表（issue #58）：有行才附带；无行时帧与之前完全一致。
+        # 前端据此显示入口按钮 + 弹窗展示，不做打分/门槛二次计算。
+        close_block = sources.load_model_close_block(trade_date)
+        if close_block:
+            merged["model_score_close"] = close_block
         # 全量列序（D18）：基础 11 列 + 模型列；帧 hash 去重天然覆盖列变化。
         from .columns import panels_columns
 

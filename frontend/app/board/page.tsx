@@ -63,6 +63,7 @@ export default function BoardPage() {
   useEffect(() => { setSelected(null); }, [data?.date]);
 
   const groups = useMemo(() => data?.groups || [], [data]);
+  const closeBlock = data?.model_score_close;
   const toggle = (id: string) => setEnabledGroups((old) => ({ ...old, [id]: old[id] === false }));
   // 竖屏 2560 高：按内容自适应，空表隐藏后把高度让给满表；某组表全空则整组不渲染。
   const visibleGroups = useMemo(() => groups
@@ -82,7 +83,7 @@ export default function BoardPage() {
         <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-2 pb-0">
           <h1 className="m-0 text-[16px] leading-6 font-semibold">策略分组监控看板</h1>
         </header>
-        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideEmpty={hideEmpty} onToggleHideEmpty={() => setHideEmpty((v) => !v)} loading={loading} />
+        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideEmpty={hideEmpty} onToggleHideEmpty={() => setHideEmpty((v) => !v)} loading={loading} closeCount={closeBlock?.data.length} />
         {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
       </div>
       {/* 组区：flex-1 吃掉剩余高度，也是唯一的竖向滚动容器（组内容高恒定，超高只在这层滚） */}
