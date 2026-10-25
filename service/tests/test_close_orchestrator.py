@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import struct
+import uuid
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -75,12 +76,14 @@ def env(tmp_path, monkeypatch):
 
     factor_dir = tmp_path / "factors-close"
     factor_dir.mkdir()
-    (factor_dir / "factor-manifest.json").write_text(json.dumps({
-        "schema": "qsg.factor-manifest", "version": 1,
-        "factor_release_id": "11111111-1111-4111-8111-111111111111", "factor_schema_version": 4, "abi_version": 1,
-        "factors": [{"name": n, "file": f"lib{n}_signal.so", "sha256": "a" * 64,
-                     "abi_version": 1} for n in FACTOR_NAMES],
-    }), encoding="utf-8")
+    # 无 manifest：目录内 *.so 即因子集合（close_main 按文件名推断因子名）。
+    # 同时覆盖两种命名：limit_up_*.so 与 lib*_signal.so。
+    for name in FACTOR_NAMES:
+        if name.startswith(("auction_metrics", "tw_active")):
+            filename = f"lib{name}_signal.so"
+        else:
+            filename = f"{name}.so"
+        (factor_dir / filename).write_bytes(b"stub")
 
     status_dir = tmp_path / "status"
     deps = CloseDeps(
@@ -172,7 +175,8 @@ def test_happy_path_writes_close_table(env):
     ]  # 池里有但无因子覆盖的 600009 不出分（D23）
     status = json.loads((env["status"] / f"close_{TRADE_DATE}.json").read_text())
     assert status["rc"] == RC_OK
-    assert status["release_id"] == "11111111-1111-4111-8111-111111111111"
+    assert status["release_id"] == env["deps"].release_id
+    uuid.UUID(status["release_id"])  # 目录内容派生的稳定 UUID
     assert status["task_id"] == f"close_{TRADE_DATE}"
     assert status["pool_size"] == 2 and status["input_rows"] == 1
     # 成功后清理隔离段
@@ -199,15 +203,56 @@ def test_factor_crash_is_incomplete(env):
     assert _close_rows(env["db"]) == []
 
 
-def test_manifest_names_mismatch_fails_fast(env):
-    manifest = json.loads((env["deps"].factor_dir / "factor-manifest.json").read_text())
-    manifest["factors"] = manifest["factors"][:3]
-    (env["deps"].factor_dir / "factor-manifest.json").write_text(
-        json.dumps(manifest), encoding="utf-8")
+def test_spawn_passes_scanned_so_as_signal(env, monkeypatch):
+    """无 manifest：spawn 应把目录内全部 .so 以 --signal 传给宿主。"""
+    import app.runner.close_main as cm
+
+    deps = env["deps"]
+    deps.date = TRADE_DATE
+    deps.factor_files = cm._scan_factor_files(deps.factor_dir)
+    seen = {}
+
+    class Proc:
+        returncode = 0
+
+    def fake_run(cmd, check=False):
+        seen["cmd"] = cmd
+        return Proc()
+
+    monkeypatch.setattr(cm.subprocess, "run", fake_run)
+    phase = cm._default_spawn_factor(deps)()
+    assert phase.rc == 0
+    cmd = seen["cmd"]
+    signals = [cmd[i + 1] for i, value in enumerate(cmd) if value == "--signal"]
+    assert len(signals) == len(deps.factor_files) == len(FACTOR_NAMES)
+    assert "--manifest" not in cmd
+
+
+def test_duplicate_factor_filename_fails_fast(env):
+    """两个文件名映射到同一因子名 → rc=5（避免宿主重复加载同名因子）。"""
+    (env["deps"].factor_dir / "liblimit_up_time_signal.so").write_bytes(b"stub")
     called = []
     env["deps"].spawn_factor = lambda: called.append(1) or FactorPhase(rc=0)
     assert run_close(TRADE_DATE, env["deps"]) == RC_CONFIG
-    assert not called  # fail fast：因子进程根本不拉起
+    assert not called
+
+
+def test_missing_expected_factor_fails_fast(env):
+    """目录里缺一个契约因子 → rc=5，因子进程根本不拉起。"""
+    (env["deps"].factor_dir / "limit_up_time.so").unlink()
+    called = []
+    env["deps"].spawn_factor = lambda: called.append(1) or FactorPhase(rc=0)
+    assert run_close(TRADE_DATE, env["deps"]) == RC_CONFIG
+    assert not called
+
+
+def test_extra_so_is_loaded_with_warning(env):
+    """目录里多出的 .so 一并加载（不再依赖 manifest 白名单）。"""
+    extra = env["deps"].factor_dir / "extra_factor.so"
+    extra.write_bytes(b"stub")
+    env["deps"].spawn_factor = lambda: FactorPhase(rc=0, marker={"saw_close": False})
+    assert run_close(TRADE_DATE, env["deps"]) == RC_INCOMPLETE  # 已过校验，停在因子阶段
+    assert extra in env["deps"].factor_files
 
 
 def test_segment_name_conflict_with_live_is_rejected(env, monkeypatch):
