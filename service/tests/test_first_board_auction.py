@@ -304,14 +304,16 @@ def test_build_panels_reuses_board_panels_shape(monkeypatch, tmp_path):
     result = first_board_auction.build_panels("20260915")
 
     assert result["date"] == "20260915"
-    assert [group["id"] for group in result["groups"]] == ["first", "consecutive", "capacity", "news"]
+    assert [group["id"] for group in result["groups"]] == [
+        "user_strategy", "first", "consecutive", "capacity", "news"
+    ]
     assert "market_time" not in result and "session" not in result  # 新端点不返回这两个字段
 
-    tables = {t["id"]: t for group in result["groups"][:3] for t in group["tables"]}
+    tables = {t["id"]: t for group in result["groups"] if group["id"] != "news" for t in group["tables"]}
     assert tables["first_board_auction"]["count"] == 1
     assert tables["first_board_auction"]["seal_rate"] is None
     assert tables["first_board_intraday"]["count"] == 0
-    assert result["groups"][3]["tables"][0]["rows"] == []
+    assert result["groups"][-1]["tables"][0]["rows"] == []
     for group in result["groups"]:
         assert group["metrics"]["open_pct"] is None
         assert group["metrics"]["status"] == "监控中"
@@ -364,9 +366,11 @@ def test_build_panels_merges_auction_and_intraday(monkeypatch, tmp_path):
     payload = broadcast.build_panels()
     assert payload["date"] == "20260915"
     assert "market_time" not in payload and "session" not in payload
-    assert [group["id"] for group in payload["groups"]] == ["first", "consecutive", "capacity", "news"]
+    assert [group["id"] for group in payload["groups"]] == [
+        "user_strategy", "first", "consecutive", "capacity", "news"
+    ]
 
-    tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}
+    tables = {t["id"]: t for group in payload["groups"] if group["id"] != "news" for t in group["tables"]}
     assert tables["first_board_auction"]["count"] == 1
     assert tables["first_board_intraday"]["count"] == 1
     assert tables["first_board_intraday"]["rows"][0]["row_id"] == "600001.SH"
@@ -411,7 +415,7 @@ def test_envelope_group_metrics_use_day_prices_and_row_price(monkeypatch, tmp_pa
     )
     _seed_seal_prob(path, "20260915", ["600488.SH", "600001.SH"])
 
-    first_group = broadcast.build_panels()["groups"][0]
+    first_group = next(g for g in broadcast.build_panels()["groups"] if g["id"] == "first")
     metrics = first_group["metrics"]
     # 开：(5.50/5.36-1)*100=2.612 → 2.61 ；(10.5/10-1)*100=5.0 → 均值 3.81
     assert metrics["open_pct"] == 3.81
@@ -424,7 +428,9 @@ def test_envelope_group_metrics_use_day_prices_and_row_price(monkeypatch, tmp_pa
     assert metrics["emotion"] is None and metrics["position"] is None
     assert metrics["status"] == "监控中"
 
-    # 其余组无标的 → 四项皆 null（不是 0）
-    for group in broadcast.build_panels()["groups"][1:]:
+    # 其余组（含 user_strategy 固定来源组）无标的 → 四项皆 null（不是 0）
+    for group in broadcast.build_panels()["groups"]:
+        if group["id"] == "first":
+            continue
         assert group["metrics"]["open_pct"] is None
         assert group["metrics"]["close_pct"] is None

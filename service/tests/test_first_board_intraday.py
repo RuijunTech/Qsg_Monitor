@@ -125,12 +125,14 @@ def test_build_panels_only_fills_intraday_table(monkeypatch, tmp_path):
     _seed_seal_prob(path, "20260915", ["600001.SH"])
     result = first_board_intraday.build_panels("20260915")
     assert "market_time" not in result and "session" not in result
-    assert [group["id"] for group in result["groups"]] == ["first", "consecutive", "capacity", "news"]
+    assert [group["id"] for group in result["groups"]] == [
+        "user_strategy", "first", "consecutive", "capacity", "news"
+    ]
 
-    tables = {t["id"]: t for group in result["groups"][:3] for t in group["tables"]}
+    tables = {t["id"]: t for group in result["groups"] if group["id"] != "news" for t in group["tables"]}
     assert tables["first_board_intraday"]["count"] == 1
     assert tables["first_board_auction"]["count"] == 0
-    assert result["groups"][3]["tables"][0]["rows"] == []
+    assert result["groups"][-1]["tables"][0]["rows"] == []
 
     row = tables["first_board_intraday"]["rows"][0]
     assert set(columns.FIELDS) <= set(row)

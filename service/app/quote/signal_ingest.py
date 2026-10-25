@@ -826,6 +826,7 @@ class SignalIngestManager:
                 consecutive_intraday,
                 first_board_auction,
                 first_board_intraday,
+                user_strategy,
             )
             from ..board import state as board_state
             from ..board import sources as board_sources
@@ -843,6 +844,7 @@ class SignalIngestManager:
                 consecutive_auction.update_snapshot,
                 consecutive_intraday.update_snapshot,
                 capacity_mode.update_snapshot,
+                user_strategy.update_snapshot,
             )
             date = self._date
 
