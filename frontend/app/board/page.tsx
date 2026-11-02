@@ -3,11 +3,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ensureFreshToken, redirectToLogin } from '@/lib/authClient';
 import { useBoardPanels } from '@/lib/useBoardPanels';
-import type { BoardRow } from '@/lib/boardTypes';
 import BoardTable, { type ContentField } from '@/components/board/BoardTable';
 import BoardToolbar from '@/components/board/BoardToolbar';
 import GroupHeaderBar from '@/components/board/GroupHeaderBar';
-import BoardDetailDrawer from '@/components/board/BoardDetailDrawer';
 
 // ── 高度/宽度分派：纯 flex 布局 ──────────────────────────────────────
 // 高度：main 锁定 h-dvh → 标题/工具栏 shrink-0、组区 flex-1（唯一竖向滚动容器）。
@@ -43,7 +41,6 @@ export default function BoardPage() {
   const [ready, setReady] = useState(false);
   const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true, user_strategy: true });
   const [hideEmpty, setHideEmpty] = useState(true);
-  const [selected, setSelected] = useState<{ row: BoardRow; contentField: ContentField } | null>(null);
   // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
   const { data, loading, error } = useBoardPanels(ready);
 
@@ -60,8 +57,6 @@ export default function BoardPage() {
       alive = false;
     };
   }, []);
-  useEffect(() => { setSelected(null); }, [data?.date]);
-
   const groups = useMemo(() => data?.groups || [], [data]);
   const closeBlock = data?.model_score_close;
   const toggle = (id: string) => setEnabledGroups((old) => ({ ...old, [id]: old[id] === false }));
@@ -92,12 +87,11 @@ export default function BoardPage() {
           <GroupHeaderBar group={group} />
           {/* 表区：单表分区整行展示；多表 <1650 竖排、≥1650 横排（换轴只发生在这一层） */}
           <div className={`flex flex-1 flex-col gap-4${group.tables.length > 1 ? ' min-[1650px]:flex-row' : ''}`}>
-            {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm"><div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-1.5 text-[12px] text-slate-500"><span className="text-[11px] leading-4 font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">{table.count} 只{/* 封板率未实现（后端恒为 null），先注释：· 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`} */}</span></div><BoardTable table={table} columns={data?.columns} contentField={field} onSelect={(row, contentField) => setSelected({ row, contentField })} /></div>; })}
+            {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm"><div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-1.5 text-[12px] text-slate-500"><span className="text-[11px] leading-4 font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">{table.count} 只{/* 封板率未实现（后端恒为 null），先注释：· 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`} */}</span></div><BoardTable table={table} columns={data?.columns} contentField={field} /></div>; })}
           </div>
         </section>)}
         {!loading && ready && groups.length === 0 && <div className="p-8 text-center text-slate-400">暂无看板数据</div>}
       </div>
     </div>
-    {selected && <BoardDetailDrawer row={selected.row} tradeDate={data?.date || ''} contentField={selected.contentField} onClose={() => setSelected(null)} />}
   </main>;
 }

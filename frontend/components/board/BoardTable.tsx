@@ -86,8 +86,10 @@ const modelColDef = (col: BoardColumn): ColDef => ({
 
 // ── 列顺序/列宽的共享存档（6~7 张表共用一份；localStorage 持久化）──────────────
 type Prefs = { order: string[]; widths: Record<string, number> };
-// v6：多模型动态列切换（score/seal_prob 移出基础列），旧存档一律作废。
-const STORAGE_KEY = 'qsg:board:columns:v6';
+// v7：动态模型列改为按后端 payload 位置落位（概念列之前）；v6 存档里的模型列键
+// 丢弃（基础列顺序/列宽保留），由 ensureColumns 按 payload 重新插入。
+const STORAGE_KEY = 'qsg:board:columns:v7';
+const LEGACY_STORAGE_KEYS = ['qsg:board:columns:v6'];
 const DEFAULT_PREFS: Prefs = { order: DEFAULT_ORDER, widths: DEFAULT_WIDTHS };
 
 function sanitizePrefs(raw: unknown, known: Set<string>): Prefs {
@@ -113,7 +115,10 @@ function sanitizePrefs(raw: unknown, known: Set<string>): Prefs {
 function loadPrefs(): Prefs {
   if (typeof window === 'undefined') return DEFAULT_PREFS;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    // 新键优先；旧键（v6）读出来同样过一遍清洗：清洗只认基础列，模型列键（含
+    // '.'）不进存档 → 首帧由 ensureColumns 按 payload 位置插入。
+    const legacy = LEGACY_STORAGE_KEYS.map((key) => window.localStorage.getItem(key)).find(Boolean);
+    const raw = window.localStorage.getItem(STORAGE_KEY) || legacy || null;
     // 模块加载时尚无动态列信息，先用基础列集合清洗；动态列由 ensureColumns 合入。
     return raw ? sanitizePrefs(JSON.parse(raw), new Set(DEFAULT_ORDER)) : DEFAULT_PREFS;
   } catch {
@@ -170,7 +175,6 @@ interface Props {
   columns?: BoardColumn[];
   contentField?: ContentField;
   hideHidden?: boolean;
-  onSelect?: (row: BoardRow, contentField: ContentField) => void;
 }
 
 // 可拖拽表头：整格拖动换位（>5px 才算拖动，否则算点击排序）；右缘 handle 拖列宽。
@@ -225,7 +229,7 @@ function SortableTh({
   );
 }
 
-export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true, onSelect }: Props) {
+export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true }: Props) {
   const { order, widths } = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   // 动态列定义（D18）：基础列（内置渲染）+ 模型列（columns 驱动，format 渲染）。
   const colDefs = useMemo(() => {
@@ -388,8 +392,7 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
               rows.map((row, index) => (
                 <tr
                   key={row.row_id}
-                  onClick={() => onSelect?.(row, contentField)}
-                  className={`cursor-pointer border-b border-slate-100 hover:bg-blue-50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}
+                  className={`border-b border-slate-100 hover:bg-blue-50/50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}
                 >
                   {order.map((k) => {
                     const col = colDefs.byKey[k];
