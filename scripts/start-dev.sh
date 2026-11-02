@@ -17,8 +17,10 @@ set -a; source .env.dev; set +a
 
 if [[ -f ".venv/bin/uvicorn" ]]; then
     UVICORN=".venv/bin/uvicorn"
+    PYTHON=".venv/bin/python"
 else
     UVICORN="uvicorn"
+    PYTHON="python"
 fi
 
 # --reload-dir app：只监视 app/ 下的 .py。默认监视整个 service/（含 tests/、
@@ -39,10 +41,30 @@ NEXT_PUBLIC_API_BASE="http://39.101.1.234:7001" npm run dev -- --port 7000 \
 FRONTEND_PID=$!
 echo "  前端 PID=$FRONTEND_PID  http://localhost:7000"
 
+# ── 多模型打分 Runner ─────────────────────────────────────────────
+# 独立进程（docs/plan_20260907.md 的 Runner）：读因子段 → 写分数段 v2 →
+# 后端 MultiConsumer 消费进 model_score_latest。缺少它时看板的
+# 「得分值 / 封板概率 / 撤单因子」三列会全空（不会报错，只会静默空白）。
+# 不放在 uvicorn 进程里：它不跟随 --reload 重启，避免盘中反复重建分数段。
+echo "▶ 启动多模型打分 Runner ..."
+cd "$REPO_ROOT/service"
+if pgrep -f "app.runner.multi_main" >/dev/null 2>&1; then
+    # 单实例：两个 Runner 会同时往同一分数段追加，帧序号互相打架
+    RUNNER_PID=""
+    echo "  已有 Runner 在跑（$(pgrep -f 'app.runner.multi_main' | tr '\n' ' ')），跳过"
+else
+    # QSG_MODELS_ROOT 默认值 "service/models" 是相对 cwd 的，这里显式给绝对路径
+    QSG_MODELS_ROOT="${QSG_MODELS_ROOT:-$REPO_ROOT/service/models}" \
+        "$PYTHON" -m app.runner.multi_main \
+        >> "$LOG_DIR/multi-runner.log" 2>&1 &
+    RUNNER_PID=$!
+    echo "  Runner PID=$RUNNER_PID  segment=/dev/shm/${QSG_SCORES_V2:-qsg_scores_v2}"
+fi
+
 # ── 等待 & 清理 ───────────────────────────────────────────────────
 echo ""
 echo "dev 环境已启动。按 Ctrl-C 停止所有进程。"
 echo "  后端 API : http://localhost:7001"
 echo "  前端页面 : http://localhost:7000"
-trap "echo '正在停止...'; kill $BACKEND_PID $FRONTEND_PID 2>/dev/null; echo '已停止'" INT TERM
+trap "echo '正在停止...'; kill $BACKEND_PID $FRONTEND_PID ${RUNNER_PID:-} 2>/dev/null; echo '已停止'" INT TERM
 wait
