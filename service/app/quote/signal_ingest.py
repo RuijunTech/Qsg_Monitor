@@ -101,13 +101,78 @@ _FACTOR_SIGNAL_NAMES = (
     "auction_metrics_0920",
     "tw_active_order_flow_decay10m",
 )
-QSG_SIGNAL_LIVE_SIGNALS = os.getenv(
-    "QSG_SIGNAL_LIVE_SIGNALS",
-    ",".join(
-        f"/home/huajun/ai_projects/hlib_rs/target/release/lib{n}_signal.so"
-        for n in _FACTOR_SIGNAL_NAMES
-    ),
+# 因子信号 `.so` 目录：默认 `service/signals/`，**启动时扫目录加载**（无需逐个登记）。
+# 目录内 `lib<factor>_signal.so` 会被加载；顺序见 `resolve_signal_paths`：
+# 先按 `_FACTOR_SIGNAL_NAMES` 顺序排既有 8 个，其余（可插拔因子）按文件名排序追加。
+SIGNALS_DIR = Path(
+    os.getenv("QSG_SIGNALS_DIR", "").strip()
+    or Path(__file__).resolve().parents[2] / "signals"
 )
+SIGNAL_FILE_SUFFIX = ".so"
+# 训练用信号（``*_training.so``）绝不进实时链路，扫目录时跳过。
+SIGNAL_TRAINING_MARK = "_training.so"
+
+
+def _signal_name_of(path: Path) -> str:
+    """`liblimit_up_cancel_signal.so` → `limit_up_cancel`。"""
+    stem = path.name
+    if stem.startswith("lib"):
+        stem = stem[3:]
+    if stem.endswith(SIGNAL_FILE_SUFFIX):
+        stem = stem[: -len(SIGNAL_FILE_SUFFIX)]
+    if stem.endswith("_signal"):
+        stem = stem[: -len("_signal")]
+    return stem
+
+
+def scan_signal_dir(
+    directory: str | Path,
+    factor_names: tuple[str, ...] = _FACTOR_SIGNAL_NAMES,
+) -> list[str]:
+    """扫目录取 `.so`，返回**有序**加载列表。
+
+    顺序有语义：前 N 个按 `factor_names` 固定（因子段/输入列按此对齐），
+    其余可插拔因子按文件名排序追加到尾部。`*_training.so` 直接忽略。
+    """
+    root = Path(directory)
+    if not root.is_dir():
+        raise FileNotFoundError(f"因子信号目录不存在：{root}")
+    files = sorted(
+        (p for p in root.iterdir() if p.is_file() and p.name.endswith(SIGNAL_FILE_SUFFIX)),
+        key=lambda p: p.name,
+    )
+    files = [p for p in files if not p.name.endswith(SIGNAL_TRAINING_MARK)]
+    by_name: dict[str, list[Path]] = {}
+    for path in files:
+        by_name.setdefault(_signal_name_of(path), []).append(path)
+    ordered: list[str] = []
+    seen: set[Path] = set()
+    for name in factor_names:
+        for path in by_name.get(name, []):
+            ordered.append(str(path))
+            seen.add(path)
+    for path in files:  # 可插拔因子：排在契约因子之后
+        if path not in seen:
+            ordered.append(str(path))
+    return ordered
+
+
+def resolve_signal_paths(
+    raw: str,
+    *,
+    factor_names: tuple[str, ...] = _FACTOR_SIGNAL_NAMES,
+    default_dir: str | Path | None = None,
+) -> list[str]:
+    """把配置解析成 `.so` 路径列表：**目录 → 扫目录**；逗号串 → 原样（兼容旧配置）。"""
+    items = [item.strip() for item in (raw or "").split(",") if item.strip()]
+    if len(items) == 1 and Path(items[0]).is_dir():
+        return scan_signal_dir(items[0], factor_names)
+    if not items and default_dir is not None and Path(default_dir).is_dir():
+        return scan_signal_dir(default_dir, factor_names)
+    return items
+
+
+QSG_SIGNAL_LIVE_SIGNALS = os.getenv("QSG_SIGNAL_LIVE_SIGNALS", str(SIGNALS_DIR))
 QSG_FACTOR_SEGMENT = os.getenv("QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
 QSG_FACTOR_FLUSH_MS = int(os.getenv("QSG_FACTOR_FLUSH_MS", "2000"))
 # 因子宿主内存围栏：单进程合并后不再用 RLIMIT_AS（与 MDBX mmap 的数十 GB
@@ -209,7 +274,14 @@ class SignalIngestManager:
         self._score_failed_count = 0
         self._score_last_success_at: float | None = None
         self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
-        self._factor_signals = [s.strip() for s in QSG_SIGNAL_LIVE_SIGNALS.split(",") if s.strip()]
+        # 因子信号：目录 → 启动时扫目录（无位置依赖）；兼容旧的逗号串配置。
+        try:
+            self._factor_signals = resolve_signal_paths(
+                QSG_SIGNAL_LIVE_SIGNALS, default_dir=SIGNALS_DIR
+            )
+        except FileNotFoundError as exc:
+            self._factor_signals = []
+            logger.error("signal ingest: %s", exc)
         self._mode = "live"  # 当前模式（供前端查询）
         self._date = ""      # 当前交易日（落 SQLite 用）
         self._last_board_tick = -1  # 上次看板快照写入时的 tick_count（不变=无新行情）
@@ -291,6 +363,26 @@ class SignalIngestManager:
         return self._score_degraded
 
     # ── 就绪检查 ────────────────────────────────────────────────
+    def _log_factor_signals(self) -> None:
+        """启动时打印实际加载的因子信号清单（含目录来源、缺失契因子、跳过项）。"""
+        paths = self._factor_signals
+        logger.info(
+            "signal ingest: 因子信号 %d 支（来源=%s）：%s",
+            len(paths),
+            QSG_SIGNAL_LIVE_SIGNALS,
+            ", ".join(_signal_name_of(Path(p)) for p in paths) or "（空）",
+        )
+        loaded = {_signal_name_of(Path(p)) for p in paths}
+        missing = [n for n in _FACTOR_SIGNAL_NAMES if n not in loaded]
+        if missing:
+            logger.warning("signal ingest: 缺少契约因子信号 %s（因子段将缺这几列）", missing)
+        extra = sorted(loaded - set(_FACTOR_SIGNAL_NAMES))
+        if extra:
+            logger.info("signal ingest: 可插拔因子 %s（不在 FACTOR_NAMES 契约内，仅入因子段）", extra)
+        if not paths:
+            self._factor_degraded = f"因子信号目录为空：{QSG_SIGNAL_LIVE_SIGNALS}"
+            logger.error("signal ingest: %s", self._factor_degraded)
+
     @staticmethod
     def _binary_ready() -> bool:
         """quote-ingest 二进制是否可用（本机可能没有 Rust 工具链）。"""
@@ -429,6 +521,16 @@ class SignalIngestManager:
         self._proc_next_retry = 0.0
         self._proc_closed = False
         self._factor_tail = StderrTail()
+
+        # 每次启链路都重扫目录：新丢进来的 .so 在本次启动即生效（依然算「启动时加载」）。
+        try:
+            self._factor_signals = resolve_signal_paths(
+                QSG_SIGNAL_LIVE_SIGNALS, default_dir=SIGNALS_DIR
+            )
+        except FileNotFoundError as exc:
+            self._factor_signals = []
+            logger.error("signal ingest: %s", exc)
+        self._log_factor_signals()
 
         # 回放切换：清空当日 6 张看板快照表——后端初始 live 阶段（续传游标、全速）会先写入
         # 一批盘中行，不清理会让回放页面残留 live 时点的旧数据。

@@ -45,3 +45,6 @@ service/data/mdbx/
 
 # 模型产物（代码解压/权重/临时演示模型）：按 D16 由部署放置到固定目录，不进仓库
 service/models/
+
+# 因子信号 .so（构建产物，按部署放置；源码快照 lib.rs 与 README 入库）
+service/signals/*.so
