@@ -7,20 +7,22 @@
 
 ## 📋 核心规范
 
-### ⚠️ Tushare 数据获取规范
+### ⚠️ Tushare 数据获取规范（2026-10-27 更新）
 
-**唯一数据源**: `/srv/tushare_db/` 提供的本地 API
+**盘前基准数据由服务自己远程拉取，不再依赖本地 tushare_db API。**
 
-```
-❌ 禁止：直接调用 Tushare API（需要 token，有限额）
-✅ 正确：通过 tushare_db 本地 API（127.0.0.1:8000）
-```
+启动时（`app/main.py`）与回放切日时（`app/market/context.py`）直接调 Tushare HTTP
+取得：昨日涨跌停 `limit_list_d`、全市场名称 `stock_basic`、异动原因
+`limit_list_ths` → `kpl_list`、同花顺板块 `ths_index` / `ths_member`。
+结果只放内存（`market_state`）并落 immutablev2，不读也不写本机 8000 端口服务。
 
-**原因**:
-1. 避免 token 管理问题
-2. 避免触及 Tushare API 限额
-3. 本地缓存，响应更快
-4. 统一数据来源，便于管理
+- 仍需有效 token：`TUSHARE_TOKEN` 环境变量，或 `~/.tushare_token`（`TOKEN=xxx`）。
+- 失败自动重试（`QSG_REMOTE_RETRIES`，默认 2 次）；仍失败则启动检查直接报错，
+  不再像以前那样静默变成「昨日涨停 0 只」。
+- 统一入口：`service/app/market/tushare_remote.py`。
+
+> 下文第 1.1 / 1.2 节的 tushare_db 启动步骤属于历史方案，已非必需（仅回放缓存
+> 生成等边缘场景可选）；保留作为排障参考。
 
 ---
 

@@ -1,13 +1,13 @@
 """概念兜底：KPL / events / 手工补录都没有时，用同花顺板块补位。
 
 看板与 /market 列表的概念列以 KPL 热点题材为主；KPL 只覆盖热点题材，
-大量非热点标的没有任何题材（2026-10 全市场约 770 只）。这里用 tushare_db
-本地 API 的 ``ths_member`` + ``ths_index`` 做最后一级兜底：
+大量非热点标的没有任何题材（2026-10 全市场约 770 只）。这里用 Tushare
+远程的 ``ths_member`` + ``ths_index`` 做最后一级兜底：
 
 - 优先概念板块（``type=N``），没有再取行业板块（``type=I``）；
 - 过滤指数成分、资金/风格标签等泛化板块，避免 "融资融券" 占据概念位；
 - 同花顺板块代码越大越新，按代码降序取前 3，优先展示较新的细分概念；
-- 按股票缓存，进程内只查一次；本地 API 不可用时静默返回空，不影响看板。
+- 本地服务不可用（网络/限频）时静默返回空，不影响看板。
 
 数据源说明见 ``docs/research/sector-data-source-summary.md``。
 """
@@ -20,7 +20,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable
 
-from ..market.tushare_local import query_local
+from ..market.tushare_remote import fetch_ths_index, fetch_ths_members
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ def _load_index_map() -> dict[str, tuple[str, str]]:
         mapping: dict[str, tuple[str, str]] = {}
         for typ in (_CONCEPT_TYPE, _INDUSTRY_TYPE):
             try:
-                rows = query_local("ths_index", {"type": typ}, timeout=3.0) or []
+                rows = fetch_ths_index(typ) or []
             except Exception as exc:  # noqa: BLE001 - 兜底失败不能影响看板
                 logger.warning("concept fallback: 读取 ths_index(%s) 失败: %s", typ, exc)
                 continue
@@ -96,7 +96,7 @@ def _load_index_map() -> dict[str, tuple[str, str]]:
 def _fetch_one(ts_code: str, index_map: dict[str, tuple[str, str]]) -> list[str]:
     global _API_FAILED
     try:
-        members = query_local("ths_member", {"con_code": ts_code}, timeout=3.0) or []
+        members = fetch_ths_members(ts_code) or []
     except Exception as exc:  # noqa: BLE001
         if not _API_FAILED:
             _API_FAILED = True

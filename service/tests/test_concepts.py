@@ -16,18 +16,26 @@ def _reset_concept_cache(monkeypatch):
     monkeypatch.setattr(concepts, "_API_FAILED", False)
 
 
-def _fake_query(index_rows, member_rows):
+def _fake_api(index_rows, member_rows):
+    """假远程接口：返回 (fetch_ths_index, fetch_ths_members, calls)。"""
     calls: list[tuple[str, dict]] = []
 
-    def query(api_name, params, **kwargs):
-        calls.append((api_name, dict(params)))
-        if api_name == "ths_index":
-            return index_rows.get(params.get("type"), [])
-        if api_name == "ths_member":
-            return member_rows.get(params.get("con_code"), [])
-        raise AssertionError(api_name)
+    def fetch_ths_index(index_type):
+        calls.append(("ths_index", {"type": index_type}))
+        return index_rows.get(index_type, [])
 
-    return query, calls
+    def fetch_ths_members(con_code):
+        calls.append(("ths_member", {"con_code": con_code}))
+        return member_rows.get(con_code, [])
+
+    return fetch_ths_index, fetch_ths_members, calls
+
+
+def _patch_api(monkeypatch, index_rows, member_rows):
+    idx, mem, calls = _fake_api(index_rows, member_rows)
+    monkeypatch.setattr(concepts, "fetch_ths_index", idx)
+    monkeypatch.setattr(concepts, "fetch_ths_members", mem)
+    return calls
 
 
 INDEX_ROWS = {
@@ -63,8 +71,7 @@ def test_fallback_prefers_newer_concepts_and_filters_generic(monkeypatch):
             {"ts_code": "881101.TI", "end_date": None},
         ]
     }
-    query, _ = _fake_query(INDEX_ROWS, member_rows)
-    monkeypatch.setattr(concepts, "query_local", query)
+    _patch_api(monkeypatch, INDEX_ROWS, member_rows)
 
     assert concepts.load_fallback_topics(["000001.SZ"]) == {
         "000001.SZ": ["CPO", "PCB概念", "人工智能"]
@@ -78,8 +85,7 @@ def test_fallback_uses_industry_when_no_concept(monkeypatch):
             {"ts_code": "881101.TI", "end_date": None},
         ]
     }
-    query, _ = _fake_query(INDEX_ROWS, member_rows)
-    monkeypatch.setattr(concepts, "query_local", query)
+    _patch_api(monkeypatch, INDEX_ROWS, member_rows)
 
     assert concepts.load_fallback_topics(["002242.SZ"]) == {"002242.SZ": ["小家电"]}
 
@@ -89,15 +95,14 @@ def test_fallback_caches_per_code(monkeypatch):
         "000001.SZ": [{"ts_code": "886033.TI", "end_date": None}],
         "000002.SZ": [{"ts_code": "885959.TI", "end_date": None}],
     }
-    query, calls = _fake_query(INDEX_ROWS, member_rows)
-    monkeypatch.setattr(concepts, "query_local", query)
+    calls = _patch_api(monkeypatch, INDEX_ROWS, member_rows)
 
     first = concepts.load_fallback_topics(["000001.SZ", "000002.SZ"])
     assert first == {"000001.SZ": ["CPO"], "000002.SZ": ["PCB概念"]}
     member_calls = [c for c in calls if c[0] == "ths_member"]
     assert len(member_calls) == 2
 
-    # 第二次只读缓存，不再访问本地 API
+    # 第二次只读缓存，不再访问远程接口
     second = concepts.load_fallback_topics(["000001.SZ", "000002.SZ"])
     assert second == first
     assert len([c for c in calls if c[0] == "ths_member"]) == 2
@@ -105,16 +110,16 @@ def test_fallback_caches_per_code(monkeypatch):
 
 def test_fallback_disabled_by_env(monkeypatch):
     monkeypatch.setenv("BOARD_TOPIC_FALLBACK", "0")
-    query, calls = _fake_query(INDEX_ROWS, {})
-    monkeypatch.setattr(concepts, "query_local", query)
+    calls = _patch_api(monkeypatch, INDEX_ROWS, {})
 
     assert concepts.load_fallback_topics(["000001.SZ"]) == {}
     assert calls == []
 
 
 def test_fallback_survives_api_failure(monkeypatch):
-    def broken(api_name, params, **kwargs):
-        raise RuntimeError("local api down")
+    def broken(*args, **kwargs):
+        raise RuntimeError("remote api down")
 
-    monkeypatch.setattr(concepts, "query_local", broken)
+    monkeypatch.setattr(concepts, "fetch_ths_index", broken)
+    monkeypatch.setattr(concepts, "fetch_ths_members", broken)
     assert concepts.load_fallback_topics(["000001.SZ"]) == {}

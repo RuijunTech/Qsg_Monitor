@@ -196,8 +196,14 @@ async def lifespan(app: FastAPI):
     startup_results.extend(check_sector_engine(sector_state.sector_engine))
 
     # 2. 加载昨日涨停 / 跌停数据 + 全市场股票名称
-    #    优先用本地 tushare_db 缓存（127.0.0.1:8000），失败时回退到直接调 Tushare HTTP
-    from .market.tushare_local import query_local, is_available
+    #    直接向 Tushare 拉取；结果只放内存（market_state）+ 落 immutablev2，
+    #    不依赖本地 tushare_db 服务/缓存文件。
+    from .market.tushare_remote import (
+        fetch_kpl_list,
+        fetch_limit_list,
+        fetch_limit_list_ths,
+        fetch_stock_basic,
+    )
 
     # 确定昨日日期：优先环境变量，否则自动计算今天的前一交易日
     prev_date = os.getenv("QUOTE_PREV_DATE", "")
@@ -225,14 +231,12 @@ async def lifespan(app: FastAPI):
     if prev_date:
         logger.info("market: 准备加载昨日涨跌停数据，日期 = %s", prev_date)
         try:
-            rows = query_local(
-                "limit_list_d",
-                {"trade_date": prev_date},
-                ["ts_code","name","close","pct_chg","limit_times","limit","open_times","first_time"]
-            )
+            rows = await asyncio.to_thread(fetch_limit_list, prev_date)
+            market_state.prev_limit_up.clear()
+            market_state.prev_limit_down.clear()
             for r in rows:
                 if r.get("limit") == "U":
-                    # limit_times 可能是字符串（SQLite 返回），统一转 int
+                    # limit_times 统一转 int（远程可能返回字符串/浮点）
                     if r.get("limit_times") is not None:
                         r["limit_times"] = int(r["limit_times"])
                     market_state.prev_limit_up[r["ts_code"]] = r
@@ -240,7 +244,7 @@ async def lifespan(app: FastAPI):
                     market_state.prev_limit_down[r["ts_code"]] = r
             up_count = len(market_state.prev_limit_up)
             down_count = len(market_state.prev_limit_down)
-            logger.info("market: ✅ 昨日涨停=%d 跌停=%d (日期=%s, 来源: tushare_db 本地)",
+            logger.info("market: ✅ 昨日涨停=%d 跌停=%d (日期=%s, 来源: Tushare 远程)",
                         up_count, down_count, prev_date)
             startup_results.extend(check_prev_limit_data(prev_date, up_count, down_count))
             # 落库昨日涨跌停：键为**本交易日**（看板按 trade_date 读取连板天数）
@@ -258,12 +262,12 @@ async def lifespan(app: FastAPI):
         logger.error("market: ⚠️  无法确定昨日日期，跳过昨日涨跌停加载")
         startup_results.extend(check_prev_limit_data(None, 0, 0))
 
-    # 全市场股票名称（优先本地缓存）
+    # 全市场股票名称（Tushare 远程）
     try:
-        name_rows = query_local("stock_basic", {"list_status": "L"}, ["ts_code","name","symbol"])
+        name_rows = await asyncio.to_thread(fetch_stock_basic)
         market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows if r.get("name")}
         stock_count = len(market_state.stock_names)
-        logger.info("market: 股票名称字典加载完成，%d 条（来源: tushare_db 本地）", stock_count)
+        logger.info("market: 股票名称字典加载完成，%d 条（来源: Tushare 远程）", stock_count)
         startup_results.extend(check_stock_names(stock_count))
         # 落库股票名称：看板「名称」列按 trade_date 无关的静态表读取
         try:
@@ -272,20 +276,8 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001
             logger.warning("market: 股票名称落库失败(%s)，看板将降级用内存字典", exc)
     except Exception as exc:  # noqa: BLE001
-        # 本地失败，回退到直接 Tushare HTTP
-        logger.warning("market: 本地 tushare_db 读取名称失败(%s)，尝试直接回源", exc)
-        try:
-            from .sector.tushare_client import TushareClient, load_token
-            client2 = TushareClient(load_token())
-            name_rows2 = client2.fetch("stock_basic", {"list_status": "L"}, "ts_code,name,symbol")
-            client2.close()
-            market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows2 if r.get("name")}
-            stock_count = len(market_state.stock_names)
-            logger.info("market: 名称字典回源完成，%d 条", stock_count)
-            startup_results.extend(check_stock_names(stock_count))
-        except Exception as exc2:  # noqa: BLE001
-            logger.error("market: 名称字典全部失败(%s)", exc2)
-            startup_results.extend(check_stock_names(0))
+        logger.error("market: ❌ 名称字典加载失败(%s)", exc)
+        startup_results.extend(check_stock_names(0))
 
     # 异动原因（lu_desc）：启动时取当日 limit_list_ths 涨停池；当日两源都空则回退上一交易日。
     # 每个候选日都先 limit_list_ths 后 kpl_list；两日两源全空则不动数据库（保留旧值）。
@@ -300,7 +292,7 @@ async def lifespan(app: FastAPI):
         lu_rows: list[dict] = []
         for day in lu_days:
             try:
-                ths_rows = query_local("limit_list_ths", {"trade_date": day})
+                ths_rows = await asyncio.to_thread(fetch_limit_list_ths, day)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("market: 读取 limit_list_ths 失败 day=%s (%s)", day, exc)
                 ths_rows = []
@@ -312,7 +304,7 @@ async def lifespan(app: FastAPI):
                 logger.info("market: 异动原因来源 limit_list_ths(%s) %d 条", day, len(ths_rows))
                 break
             try:
-                kpl_rows = query_local("kpl_list", {"trade_date": day})
+                kpl_rows = await asyncio.to_thread(fetch_kpl_list, day)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("market: 读取 kpl_list 失败 day=%s (%s)", day, exc)
                 kpl_rows = []
