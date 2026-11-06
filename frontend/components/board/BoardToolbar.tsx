@@ -13,6 +13,10 @@ interface Props {
   loading?: boolean;
   /** 日终终值表命中标的数；>0 时显示入口。 */
   closeCount?: number;
+  /** 仓位建议（market-timing base_position 均值，百分比）；null 时隐藏。 */
+  positionPct?: number | null;
+  /** 仓位徽标 tooltip（指数个数/均值/日期）。 */
+  positionTitle?: string;
 }
 
 // 分组开关：id 与后端 groups[].id 对应，括号内副标题同 groups[].subtitle（panels.GROUP_LAYOUT）
@@ -26,11 +30,19 @@ const GROUPS: [string, string, string][] = [
 const fmtDate = (value?: string | null) =>
   value && /^\d{8}$/.test(value) ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : '-';
 
-export default function BoardToolbar({ dataDate, enabledGroups, onToggleGroup, hideEmpty = true, onToggleHideEmpty, loading, closeCount }: Props) {
+export default function BoardToolbar({ dataDate, enabledGroups, onToggleGroup, hideEmpty = true, onToggleHideEmpty, loading, closeCount, positionPct, positionTitle }: Props) {
   return <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 pt-1 pb-2 text-[12px]">
     <span className="font-semibold whitespace-nowrap text-slate-700">显示分组：</span>
     {GROUPS.map(([id, name, subtitle]) => <label key={id} className="flex items-center gap-1 whitespace-nowrap"><input type="checkbox" checked={enabledGroups[id] !== false} onChange={() => onToggleGroup(id)} />{name}（{subtitle}）</label>)}
     <label className="ml-2 flex items-center gap-1 whitespace-nowrap border-l border-slate-200 pl-3"><input type="checkbox" checked={hideEmpty !== false} onChange={() => onToggleHideEmpty?.()} />隐藏空表</label>
+    {positionPct != null && (
+      <span className="ml-1 flex items-center gap-1.5 whitespace-nowrap border-l border-slate-200 pl-3" title={positionTitle}>
+        <span className="text-[12px] leading-4 text-slate-500">仓位</span>
+        <span className="rounded-md bg-amber-100 px-2 py-0.5 font-mono text-[17px] leading-5 font-extrabold tabular-nums text-amber-600 ring-1 ring-amber-400/70">
+          {Number(positionPct)}%
+        </span>
+      </span>
+    )}
     <div className="ml-auto flex items-center gap-2">
       {closeCount ? (
         <Link

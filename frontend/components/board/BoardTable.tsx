@@ -51,19 +51,21 @@ type ColDef = {
 
 const COLS: ColDef[] = [
   { key: 'time', label: '时间', width: 68, minWidth: 60, sortable: true, cellClass: 'truncate font-mono text-slate-500', render: (r) => r.time?.slice(0, 8) || '-' },
-  { key: 'code', label: '代码', width: 56, minWidth: 48, cellClass: 'truncate font-mono font-semibold text-slate-700', render: (r) => r.code || '-' },
-  { key: 'name', label: '名称', width: 72, minWidth: 64, cellClass: 'truncate text-slate-800', render: (r) => r.name || '-' },
+  { key: 'code', label: '代码', width: 56, minWidth: 48, sortable: true, cellClass: 'truncate font-mono font-semibold text-slate-700', render: (r) => r.code || '-' },
+  { key: 'name', label: '名称', width: 72, minWidth: 64, sortable: true, cellClass: 'truncate text-slate-800', render: (r) => r.name || '-' },
   { key: 'price', label: '最新价', width: 60, minWidth: 52, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.price) },
   { key: 'pct_chg', label: '涨幅', width: 64, minWidth: 56, sortable: true, cellClass: 'truncate font-mono font-semibold', render: (r) => <span style={{ color: pctColor(r.pct_chg) }}>{fmt(r.pct_chg, '%')}</span> },
   { key: 'auction_pct', label: '竞价涨幅', width: 64, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => <span style={{ color: pctColor(r.auction_pct) }}>{fmt(r.auction_pct, '%')}</span> },
   { key: 'auction_amount', label: '竞价金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.auction_amount) },
   { key: 'amount', label: '金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.amount) },
   { key: 'float_mv', label: '流值', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
-  { key: 'topics', label: '概念', width: 72, minWidth: 64, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
+  { key: 'topics', label: '概念', width: 72, minWidth: 64, sortable: true, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
   { key: 'content', label: '异动原因', width: 180, minWidth: 100, cellClass: 'truncate text-slate-600', render: (r, cf) => { const c = cf === 'news' ? r.news : r.reason; return <span title={c || ''}>{c || '-'}</span>; } },
 ];
 
 const COL_BY_KEY: Record<string, ColDef> = Object.fromEntries(COLS.map((c) => [c.key, c]));
+// 名称/概念按中文拼音（ICU 排序）比较，数字串按数值比较（"2" < "10"）；时间等 ASCII 串同用。
+const COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 const DEFAULT_ORDER = COLS.map((c) => c.key);
 // 弹性列（异动原因）默认不给宽度：colgroup 不写 width → 固定列占完后剩余空间全给它
 const FLEX_KEYS = new Set(['content']);
@@ -255,8 +257,12 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
   const valueOf = useCallback(
-    (row: BoardRow, key: string): number | string | null | undefined =>
-      defsRef.current.modelKeys.has(key) ? row.model_values?.[key] ?? null : row[key as keyof BoardRow] as number | string | null,
+    (row: BoardRow, key: string): number | string | null | undefined => {
+      if (defsRef.current.modelKeys.has(key)) return row.model_values?.[key] ?? null;
+      // 概念列展示的是首个题材，排序口径与展示保持一致。
+      if (key === 'topics') return row.topics?.[0] ?? null;
+      return row[key as keyof BoardRow] as number | string | null;
+    },
     [],
   );
 
@@ -264,17 +270,16 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
     const visible = hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows;
     const dir = asc ? 1 : -1;
     return [...visible].sort((a, b) => {
-      // 空值（含时间空串）无论升/降一律排最后。
-      if (sort === 'time') {
-        const av = a.time || '';
-        const bv = b.time || '';
-        if (!av || !bv) return !av && !bv ? 0 : !av ? 1 : -1;
-        return av < bv ? -dir : av > bv ? dir : 0;
-      }
       const av = valueOf(a, sort);
       const bv = valueOf(b, sort);
-      if (av == null || bv == null) return av == null && bv == null ? 0 : av == null ? 1 : -1;
-      return av < bv ? -dir : av > bv ? dir : 0;
+      // 空值（null/undefined/空串，含时间空串）无论升/降一律排最后。
+      const aEmpty = av == null || av === '';
+      const bEmpty = bv == null || bv === '';
+      if (aEmpty || bEmpty) return aEmpty && bEmpty ? 0 : aEmpty ? 1 : -1;
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return av < bv ? -dir : av > bv ? dir : 0;
+      }
+      return COLLATOR.compare(String(av), String(bv)) * dir;
     });
   }, [hideHidden, sort, asc, table.rows, valueOf]);
 

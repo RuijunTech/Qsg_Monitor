@@ -165,27 +165,50 @@ def test_update_snapshot_uses_virtual_amount_before_match(monkeypatch, tmp_path)
 
 
 def test_update_snapshot_keeps_when_bid_falls_below_limit(monkeypatch, tmp_path):
-    """09:15–09:25：触涨停入池后跌出涨停价不再删除（只增不删），实时列继续更新。"""
+    """09:20 起触涨停入池后跌出涨停价不再删除（只增不删），实时列继续更新。"""
     path = _db(monkeypatch, tmp_path)
-    # 09:16 触涨停 → 入池
+    # 09:20 触涨停 → 入池
     first_board_auction.update_snapshot(
         "20260915",
-        {"600488.SH": _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0,
+        {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0,
                             bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)},
     )
     assert "600488.SH" in _read(path, "20260915")
-    # 09:18 跌回涨停价下方（bid_p1=5.8 < 5.9）→ 保留，不删除；实时列/金额继续更新
+    # 09:22 跌回涨停价下方（bid_p1=5.8 < 5.9）→ 保留，不删除；实时列/金额继续更新
     first_board_auction.update_snapshot(
         "20260915",
-        {"600488.SH": _snap(_ns(9, 18), price=0.0, pre_close=5.36, amount=0.0,
+        {"600488.SH": _snap(_ns(9, 22), price=0.0, pre_close=5.36, amount=0.0,
                             bid_p1=5.8, upper_limit=5.9, bid_v1=800_000)},
     )
     rows = _read(path, "20260915")
     assert set(rows) == {"600488.SH"}
     row = rows["600488.SH"]
-    assert row["time"] == "09:16:00"  # 冻结在首次入池
+    assert row["time"] == "09:20:00"  # 冻结在首次入池
     assert row["price"] == 5.8
     assert row["amount"] == 5.8 * 800_000
+
+
+def test_auction_entry_ignores_cancellable_phase_before_0920(monkeypatch, tmp_path):
+    """09:15–09:20 可撤单阶段的"假摸板"不作为入池依据；09:20:00 起才判定。"""
+    path = _db(monkeypatch, tmp_path)
+    fake = _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0,
+                 bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
+    first_board_auction.update_snapshot("20260915", {"600488.SH": fake})
+    assert _read(path, "20260915") == {}  # 09:16 摸板不入池
+
+    last_cancellable = _snap(_ns(9, 19, 59), price=0.0, pre_close=5.36, amount=0.0,
+                             bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
+    first_board_auction.update_snapshot("20260915", {"600488.SH": last_cancellable})
+    assert _read(path, "20260915") == {}  # 09:19:59 仍不入池
+
+    first_board_auction.update_snapshot(
+        "20260915",
+        {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0,
+                            bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)},
+    )
+    rows = _read(path, "20260915")
+    assert set(rows) == {"600488.SH"}
+    assert rows["600488.SH"]["time"] == "09:20:00"  # 时间从 09:20 起算
 
 
 def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_path):

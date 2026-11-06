@@ -28,6 +28,11 @@ SNAPSHOT_SEGMENT = os.getenv("MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregatio
 AUCTION_END_NS = (9 * 3600 + 30 * 60) * 1_000_000_000
 # 09:25:00 集合竞价撮合时点：此后以撮合价（`price`）作为入池竞价价
 AUCTION_MATCH_NS = (9 * 3600 + 25 * 60) * 1_000_000_000
+
+
+# 09:20:00 起才判定竞价入池：09:15–09:20 允许撤单，虚拟撮合价频繁「假摸板」，
+# 该阶段的触板不作为入池依据（2026-11-06 决策）。
+AUCTION_ENTRY_START_NS = (9 * 3600 + 20 * 60) * 1_000_000_000
 # 竞价窗口（与 `/market` 的 is_auction 口径一致）：09:15–09:30 开盘竞价、14:57–15:00 收盘竞价
 AUCTION_RANGES_SEC = (
     (9 * 3600 + 15 * 60, 9 * 3600 + 30 * 60),
@@ -375,13 +380,14 @@ def write_auction_snapshot(
     eligible: Any,
     align_price: bool = False,
 ) -> int:
-    """竞价类快照表写入：**只增不删**——`[09:15, 09:30)` 内触到一次涨停即永久留表。
+    """竞价类快照表写入：**只增不删**——`[09:20, 09:30)` 内触到一次涨停即永久留表。
 
     ``eligible(limit_times) -> bool`` 是各表自己的"昨日"池判据（首板 `== 0` / 连板 `>= 1`）。
-    统一判定窗口 `[09:15, 09:30)`，有效价：`<09:25` 用虚拟撮合价 `bid_p1`（无撮合价），
+    统一判定窗口 `[09:20, 09:30)`（09:15–09:20 可撤单，虚拟撮合价频繁假摸板，不判定入池），
+    有效价：`<09:25` 用虚拟撮合价 `bid_p1`（无撮合价），
     `[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）；取到一次 `>= 涨停价` 即入池。
 
-    - `09:15–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
+    - `09:20–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
       累计成交额恒 0）；
     - `09:25–09:30`：仍可新增（用撮合价判定）；对**所有已入表行**把冻结列
       `auction_pct/auction_amount` 更新为**09:25 撮合价 / 真实累计成交额**（即使其
@@ -405,6 +411,8 @@ def write_auction_snapshot(
             known = ts_code in existing
             if not known and tick_ns >= end_ns:
                 continue  # >=09:30 名单冻结：名单外的票一律不新增
+            if not known and tick_ns < AUCTION_ENTRY_START_NS:
+                continue  # 09:15–09:20 可撤单：假摸板不入池
             if tick_ns < end_ns:
                 eff_price, auction_pct, row_amount = auction_fields(
                     tick_ns, price, pre_close, bid_p1, bid_v1, amount
@@ -424,7 +432,7 @@ def write_auction_snapshot(
                 aligned_price_of(tick_ns, price, bid_p1) if align_price else price
             )  # #11 最新价
             if tick_ns < end_ns:
-                # 09:15–09:30：写入/更新实时列 + 冻结列（冻结列 09:25 后定稿为撮合口径）
+                # 09:20–09:30：写入/更新实时列 + 冻结列（冻结列 09:25 后定稿为撮合口径）
                 conn.execute(
                     f"INSERT INTO {table} "
                     "(trade_date, ts_code, time, pct_chg, amount, price, auction_pct, auction_amount) "

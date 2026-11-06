@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ensureFreshToken, redirectToLogin } from '@/lib/authClient';
 import { useBoardPanels } from '@/lib/useBoardPanels';
+import { usePositionAdvice } from '@/lib/usePositionAdvice';
 import BoardTable, { type ContentField } from '@/components/board/BoardTable';
 import BoardToolbar from '@/components/board/BoardToolbar';
 import GroupHeaderBar from '@/components/board/GroupHeaderBar';
@@ -43,6 +44,8 @@ export default function BoardPage() {
   const [hideEmpty, setHideEmpty] = useState(true);
   // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
   const { data, loading, error } = useBoardPanels(ready);
+  const positionAdvice = usePositionAdvice(data?.date);
+  const positionPct = positionAdvice?.position_pct;
 
   // 看板数据本身不鉴权（SSE 开放）；这里只静默续期登录态，续期失败才带 next 跳登录。
   useEffect(() => {
@@ -78,7 +81,7 @@ export default function BoardPage() {
         <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-2 pb-0">
           <h1 className="m-0 text-[16px] leading-6 font-semibold">策略分组监控看板</h1>
         </header>
-        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideEmpty={hideEmpty} onToggleHideEmpty={() => setHideEmpty((v) => !v)} loading={loading} closeCount={closeBlock?.data.length} />
+        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideEmpty={hideEmpty} onToggleHideEmpty={() => setHideEmpty((v) => !v)} loading={loading} closeCount={closeBlock?.data.length} positionPct={positionPct} positionTitle={`${positionAdvice?.count ?? 0} 个指数 base_position 均值 ${positionAdvice?.avg_base_position ?? '-'}（${positionAdvice?.trade_date ?? positionAdvice?.requested_trade_date ?? '-'}）`} />
         {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
       </div>
       {/* 组区：flex-1 吃掉剩余高度，也是唯一的竖向滚动容器（组内容高恒定，超高只在这层滚） */}

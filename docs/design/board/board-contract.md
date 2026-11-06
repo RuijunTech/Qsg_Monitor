@@ -464,17 +464,17 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 | 规则 | 说明 |
 |---|---|
-| 入池判据 | 昨日未涨停（`daily_limit.limit_times == 0`）∧ **`[09:15, 09:30)` 内有效价触到一次 ≥ 涨停价**；有效价：`<09:25` 用虚拟撮合价 `bid_p1`，`[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）。**只在写入端判定，判定输入不入表** |
-| 只增不删 | 触到一次即**永久留表**（`[09:15,09:25)` 不再“跌出即删”、`[09:25,09:30)` 不再“撮合未在涨停即删”）；未满足判据时已入表行不删除，继续更新实时列 |
-| `#1 时间` | **冻结在首次入池**那一刻；后续任何 UPSERT/UPDATE 都不改 `time` |
-| `09:15–09:25` | 金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，累计成交额恒 0）；`bid_v1` 缺失写 NULL |
+| 入池判据 | 昨日未涨停（`daily_limit.limit_times == 0`）∧ **`[09:20, 09:30)` 内有效价触到一次 ≥ 涨停价**；`09:15–09:20` 可撤单，虚拟撮合价频繁“假摸板”，**该阶段的触板不作为入池依据**；有效价：`<09:25` 用虚拟撮合价 `bid_p1`，`[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）。**只在写入端判定，判定输入不入表** |
+| 只增不删 | 触到一次即**永久留表**（`[09:20,09:25)` 不再“跌出即删”、`[09:25,09:30)` 不再“撮合未在涨停即删”）；未满足判据时已入表行不删除，继续更新实时列 |
+| `#1 时间` | **冻结在首次入池**那一刻（起算点 09:20:00）；后续任何 UPSERT/UPDATE 都不改 `time` |
+| `09:20–09:25` | 金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，累计成交额恒 0）；`bid_v1` 缺失写 NULL |
 | `09:25–09:30` | 仍可新增（用撮合价判定）；对**所有已入表行**把冻结列 `auction_pct/auction_amount` 更新为**09:25 撮合价 / 真实累计成交额**（即使其 09:25 有效价 < 涨停也照写） |
 | `tick_time >= 09:30` | **名单冻结（不再新增行）**：只 `UPDATE` 已入表行的实时列 `pct_chg/amount/price`；**不动 `time` 与冻结列** |
 | 缺失语义 | `price <= 0` → `pct_chg/auction_pct` 为 `NULL`（不编造 `-100%`） |
 | 历史 | 只读表 |
 
 **连板竞价05（`consecutive_auction.py`）**：与上表**完全同规则**，仅入池判据改为
-**昨日涨停（`limit_times >= 1`）∧ `[09:15, 09:30)` 内有效价触到一次 ≥ 涨停价**（列/窗口/只增不删/冻结/历史全同）。
+**昨日涨停（`limit_times >= 1`）∧ `[09:20, 09:30)` 内有效价触到一次 ≥ 涨停价**（列/窗口/只增不删/冻结/历史全同）。
 
 **首板盘中03 写入规则（只增不删，`first_board_intraday.py`）**：
 
@@ -534,6 +534,11 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 非 tick 字段在读取时从各自权威来源拼，不进本表。
 （`columns.py` 描述逐列口径；端点逐列映射以本节为准。）
+
+**排序口径**：`time / code / name / price / pct_chg / auction_pct / auction_amount / amount / float_mv / topics`
+及模型列可排序（`content` 不可）。数值列按数值比较；`code/name/topics` 按 `zh-Hans-CN`
+拼音（ICU Collator，数字串按数值，故 6 位代码按数值序）比较，`topics` 取展示用的首个题材；空值（`null`/空串）
+无论升降序**恒排最后**。
 
 ### 6.5 响应信封
 
@@ -621,3 +626,17 @@ model_score_close: {
 按 `limit_date`（昨交易日）从 `daily.amount`（万元）精确取（见 §6.2 注释与 `sector/hist_cache.py`）。
 写入端挂 `_poll_loop`（0.5s），**扫全市场**（不要求有板）筛三条件；只增不删（曾满足即留表），无冻结列。
 `#12/#13` 读取时取 `auction_limit`（见 §6.12）。表 `capacity_mode_snapshot`。
+
+### 6.13 头部「仓位」徽标（`GET /board/position-advice`）
+
+看板页面头部（`frontend/app/board/page.tsx`）展示外部 `market-timing-with-ai` 的仓位建议：
+
+- 上游：`GET {MARKET_TIMING_BASE_URL}/market/position-advice?trade_date=YYYY-MM-DD&limit=N`
+  （默认 base `http://39.101.1.234:7002`，`limit=20`；`trade_date` 兼容 `YYYYMMDD`，转发前转横线格式）；
+- 口径：`items[].base_position`（0~1 小数，按指数一行）取**算术平均** → **平均值保留两位小数**
+  （如 `0.079205 → 0.08`）→ `×100` 得 `position_pct`（如 `8`），页面展示 `仓位 8%`；
+- 返回：`{requested_trade_date, trade_date, count, avg_base_position, position_pct, source}`；
+  上游回退到上一交易日时 `trade_date != requested_trade_date`；
+- 失败不阻断看板：200 + `position_pct=null` + `error`，前端隐藏徽标；结果缓存
+  `MARKET_TIMING_CACHE_S`（默认 60s）。端点**不鉴权**（同 SSE）。
+- 环境变量：`MARKET_TIMING_BASE_URL` / `MARKET_TIMING_TIMEOUT_S`（默认 20s）/ `MARKET_TIMING_CACHE_S`（默认 60s，失败 15s）。

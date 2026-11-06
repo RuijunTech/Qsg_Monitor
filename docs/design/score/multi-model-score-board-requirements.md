@@ -327,11 +327,12 @@ SSE `GET /board/first-board-auction/stream`，事件 `panels`，data 结构（�
   "date": "20261020",
   "columns": [
     {"key": "time",           "label": "时间",     "base": true,  "display_order": 10,  "sortable": true},
-    {"key": "code",           "label": "代码",     "base": true,  "display_order": 20,  "sortable": false},
+    {"key": "code",           "label": "代码",     "base": true,  "display_order": 20,  "sortable": true},
+    {"key": "name",           "label": "名称",     "base": true,  "display_order": 30,  "sortable": true},
     {"key": "float_mv",       "label": "流值",     "base": true,  "display_order": 90,  "sortable": true},
     {"key": "limit_up_v1.score",     "label": "得分值",   "base": false, "display_order": 95, "sortable": true, "format": "float:0", "unit": null},
     {"key": "limit_up_v1.seal_prob", "label": "封板概率", "base": false, "display_order": 96, "sortable": true, "format": "prob",    "unit": null},
-    {"key": "topics",         "label": "概念",     "base": true,  "display_order": 100, "sortable": false}
+    {"key": "topics",         "label": "概念",     "base": true,  "display_order": 100, "sortable": true}
   ],
   "groups": [
     {
