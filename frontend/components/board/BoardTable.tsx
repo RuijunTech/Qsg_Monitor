@@ -34,6 +34,11 @@ export type ContentField = 'reason' | 'news';
 // 排序键：基础列 key + 动态模型列 key（column_key，如 limit_up_v1.score）。
 type SortKey = string;
 
+/** 封板概率跌破该值：行仍展示但整行高亮；勾选「隐藏跌破行」时前端过滤（库不删）。 */
+export const FALLEN_SEAL_PROB = 0.7;
+export const isFallenRow = (row: BoardRow): boolean =>
+  row.seal_prob != null && row.seal_prob <= FALLEN_SEAL_PROB;
+
 // ── 13 列定义：展示顺序/列宽都由此驱动（顺序、宽度可拖拽，见下方 shared store）──
 // 列宽按「内容刚好放得下 + 不横滚」定：单元格内边距只留 px-1(8px)，12 个固定列
 // 合计 758px，文字刚好不被截断（宽度缩 4px 同时内边距也缩 4px，文字可用宽不变）。
@@ -177,6 +182,8 @@ interface Props {
   columns?: BoardColumn[];
   contentField?: ContentField;
   hideHidden?: boolean;
+  /** 隐藏「已跌破 0.7」的行（前端过滤，不动库；与表头计数保持一致）。 */
+  hideFallen?: boolean;
 }
 
 // 可拖拽表头：整格拖动换位（>5px 才算拖动，否则算点击排序）；右缘 handle 拖列宽。
@@ -231,7 +238,7 @@ function SortableTh({
   );
 }
 
-export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true }: Props) {
+export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true, hideFallen = false }: Props) {
   const { order, widths } = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   // 动态列定义（D18）：基础列（内置渲染）+ 模型列（columns 驱动，format 渲染）。
   const colDefs = useMemo(() => {
@@ -267,9 +274,10 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
   );
 
   const rows = useMemo(() => {
-    const visible = hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows;
+    const shown = (hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows)
+      .filter((row) => !(hideFallen && isFallenRow(row)));
     const dir = asc ? 1 : -1;
-    return [...visible].sort((a, b) => {
+    return [...shown].sort((a, b) => {
       const av = valueOf(a, sort);
       const bv = valueOf(b, sort);
       // 空值（null/undefined/空串，含时间空串）无论升/降一律排最后。
@@ -281,7 +289,7 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
       }
       return COLLATOR.compare(String(av), String(bv)) * dir;
     });
-  }, [hideHidden, sort, asc, table.rows, valueOf]);
+  }, [hideHidden, hideFallen, sort, asc, table.rows, valueOf]);
 
   const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
   // 表的最小宽度 = 固定列之和 + 弹性列下限（弹性列本身不写死宽度，吃掉剩余空间）
@@ -394,22 +402,27 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
                 <td colSpan={order.length} className="px-3 py-6 text-center text-slate-400">暂无数据</td>
               </tr>
             ) : (
-              rows.map((row, index) => (
-                <tr
-                  key={row.row_id}
-                  className={`border-b border-slate-100 hover:bg-blue-50/50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}
-                >
-                  {order.map((k) => {
-                    const col = colDefs.byKey[k];
-                    if (!col) return null;
-                    return (
-                      <td key={k} className={`px-1 py-1 ${col.cellClass ?? ''}`}>
-                        {col.render(row, contentField)}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))
+              rows.map((row, index) => {
+                const fallen = isFallenRow(row);
+                return (
+                  <tr
+                    key={row.row_id}
+                    className={`border-b border-slate-100 ${fallen
+                      ? 'bg-amber-200 hover:bg-amber-300'
+                      : `hover:bg-blue-50/50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}`}
+                  >
+                    {order.map((k) => {
+                      const col = colDefs.byKey[k];
+                      if (!col) return null;
+                      return (
+                        <td key={k} className={`px-1 py-1 ${col.cellClass ?? ''}`}>
+                          {col.render(row, contentField)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>

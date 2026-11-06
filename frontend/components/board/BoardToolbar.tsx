@@ -7,9 +7,9 @@ interface Props {
   dataDate?: string | null;
   enabledGroups: Record<string, boolean>;
   onToggleGroup: (id: string) => void;
-  /** 隐藏 0 候选表（竖屏 2560 高下把省下的高度让给满表）。 */
-  hideEmpty?: boolean;
-  onToggleHideEmpty?: () => void;
+  /** 隐藏「已跌破 0.7」的行（仅前端过滤，不与空表相关）。 */
+  hideFallen?: boolean;
+  onToggleHideFallen?: () => void;
   loading?: boolean;
   /** 日终终值表命中标的数；>0 时显示入口。 */
   closeCount?: number;
@@ -30,11 +30,11 @@ const GROUPS: [string, string, string][] = [
 const fmtDate = (value?: string | null) =>
   value && /^\d{8}$/.test(value) ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : '-';
 
-export default function BoardToolbar({ dataDate, enabledGroups, onToggleGroup, hideEmpty = true, onToggleHideEmpty, loading, closeCount, positionPct, positionTitle }: Props) {
+export default function BoardToolbar({ dataDate, enabledGroups, onToggleGroup, hideFallen = false, onToggleHideFallen, loading, closeCount, positionPct, positionTitle }: Props) {
   return <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 pt-1 pb-2 text-[12px]">
     <span className="font-semibold whitespace-nowrap text-slate-700">显示分组：</span>
     {GROUPS.map(([id, name, subtitle]) => <label key={id} className="flex items-center gap-1 whitespace-nowrap"><input type="checkbox" checked={enabledGroups[id] !== false} onChange={() => onToggleGroup(id)} />{name}（{subtitle}）</label>)}
-    <label className="ml-2 flex items-center gap-1 whitespace-nowrap border-l border-slate-200 pl-3"><input type="checkbox" checked={hideEmpty !== false} onChange={() => onToggleHideEmpty?.()} />隐藏空表</label>
+    <label className="ml-2 flex items-center gap-1 whitespace-nowrap border-l border-slate-200 pl-3" title="封板概率已跌破 70% 的已入板行不展示（仅前端过滤，库不删）"><input type="checkbox" checked={hideFallen === true} onChange={() => onToggleHideFallen?.()} />隐藏跌破行</label>
     {positionPct != null && (
       <span className="ml-1 flex items-center gap-1.5 whitespace-nowrap border-l border-slate-200 pl-3" title={positionTitle}>
         <span className="text-[12px] leading-4 text-slate-500">仓位</span>

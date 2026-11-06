@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ensureFreshToken, redirectToLogin } from '@/lib/authClient';
 import { useBoardPanels } from '@/lib/useBoardPanels';
 import { usePositionAdvice } from '@/lib/usePositionAdvice';
-import BoardTable, { type ContentField } from '@/components/board/BoardTable';
+import BoardTable, { isFallenRow, type ContentField } from '@/components/board/BoardTable';
 import BoardToolbar from '@/components/board/BoardToolbar';
 import GroupHeaderBar from '@/components/board/GroupHeaderBar';
 
@@ -35,13 +35,12 @@ const groupKey = (id: string, name: string) => {
   return id;
 };
 
-// 固定分区：单表整行展示，且空表也常显（不参与「隐藏空表」）。
-const FIXED_GROUP_IDS = new Set(['user_strategy']);
-
+// 固定分区：单表整行展示（空表也常显，不再按空表隐藏）。
 export default function BoardPage() {
   const [ready, setReady] = useState(false);
   const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true, user_strategy: true });
-  const [hideEmpty, setHideEmpty] = useState(true);
+  /** 隐藏「封板概率已跌破 0.7」的已入板行（仅前端过滤，库不删）。 */
+  const [hideFallen, setHideFallen] = useState(false);
   // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
   const { data, loading, error } = useBoardPanels(ready);
   const positionAdvice = usePositionAdvice(data?.date);
@@ -63,17 +62,10 @@ export default function BoardPage() {
   const groups = useMemo(() => data?.groups || [], [data]);
   const closeBlock = data?.model_score_close;
   const toggle = (id: string) => setEnabledGroups((old) => ({ ...old, [id]: old[id] === false }));
-  // 竖屏 2560 高：按内容自适应，空表隐藏后把高度让给满表；某组表全空则整组不渲染。
+  // 组内表全部渲染（不再按空表隐藏）；仅按分组开关与「资讯组」过滤。
   const visibleGroups = useMemo(() => groups
     .filter((group) => { const key = groupKey(group.id, group.name); return key !== 'news' && enabledGroups[key] !== false; })
-    .map((group) => {
-      const fixed = FIXED_GROUP_IDS.has(group.id);
-      return {
-        ...group,
-        tables: hideEmpty && !fixed ? group.tables.filter((table) => table.count > 0 || table.rows.length > 0) : group.tables,
-      };
-    })
-    .filter((group) => group.tables.length > 0), [groups, enabledGroups, hideEmpty]);
+    .filter((group) => group.tables.length > 0), [groups, enabledGroups]);
 
   return <main className="flex h-dvh flex-col overflow-hidden bg-slate-100 text-slate-900">
     <div className="mx-auto flex min-h-0 w-full max-w-[1800px] flex-1 flex-col min-[1650px]:max-w-[2400px]">
@@ -81,7 +73,7 @@ export default function BoardPage() {
         <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-2 pb-0">
           <h1 className="m-0 text-[16px] leading-6 font-semibold">策略分组监控看板</h1>
         </header>
-        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideEmpty={hideEmpty} onToggleHideEmpty={() => setHideEmpty((v) => !v)} loading={loading} closeCount={closeBlock?.data.length} positionPct={positionPct} positionTitle={`${positionAdvice?.count ?? 0} 个指数 base_position 均值 ${positionAdvice?.avg_base_position ?? '-'}（${positionAdvice?.trade_date ?? positionAdvice?.requested_trade_date ?? '-'}）`} />
+        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideFallen={hideFallen} onToggleHideFallen={() => setHideFallen((v) => !v)} loading={loading} closeCount={closeBlock?.data.length} positionPct={positionPct} positionTitle={`${positionAdvice?.count ?? 0} 个指数 base_position 均值 ${positionAdvice?.avg_base_position ?? '-'}（${positionAdvice?.trade_date ?? positionAdvice?.requested_trade_date ?? '-'}）`} />
         {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
       </div>
       {/* 组区：flex-1 吃掉剩余高度，也是唯一的竖向滚动容器（组内容高恒定，超高只在这层滚） */}
@@ -90,7 +82,18 @@ export default function BoardPage() {
           <GroupHeaderBar group={group} />
           {/* 表区：单表分区整行展示；多表 <1650 竖排、≥1650 横排（换轴只发生在这一层） */}
           <div className={`flex flex-1 flex-col gap-4${group.tables.length > 1 ? ' min-[1650px]:flex-row' : ''}`}>
-            {group.tables.map((table) => { const field: ContentField = group.id === 'news' ? 'news' : 'reason'; return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm"><div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-1.5 text-[12px] text-slate-500"><span className="text-[11px] leading-4 font-medium text-slate-700">{table.name}</span><span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">{table.count} 只{/* 封板率未实现（后端恒为 null），先注释：· 封板率 {table.seal_rate == null ? '-' : `${table.seal_rate}%`} */}</span></div><BoardTable table={table} columns={data?.columns} contentField={field} /></div>; })}
+            {group.tables.map((table) => {
+              const field: ContentField = group.id === 'news' ? 'news' : 'reason';
+              // 表头计数 = 实际可见行数（勾选隐藏跌破行时扣除）
+              const visibleCount = table.rows.filter((row) => !row.hidden && !(hideFallen && isFallenRow(row))).length;
+              return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm">
+                <div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-1.5 text-[12px] text-slate-500">
+                  <span className="text-[11px] leading-4 font-medium text-slate-700">{table.name}</span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">{visibleCount} 只</span>
+                </div>
+                <BoardTable table={table} columns={data?.columns} contentField={field} hideFallen={hideFallen} />
+              </div>;
+            })}
           </div>
         </section>)}
         {!loading && ready && groups.length === 0 && <div className="p-8 text-center text-slate-400">暂无看板数据</div>}
