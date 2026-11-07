@@ -1062,6 +1062,31 @@ def load_model_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
     return out
 
 
+def close_block_signature(trade_date: str) -> tuple[str, str]:
+    """``model_score_close`` 的轻量变化签名：``(行数, 最新 updated_at)``。
+
+    盘后终值由独立进程 ``close_main`` 直写 immutable.db，不 bump 看板代次；
+    广播（``broadcast``）在「快照代次不变」时用这个签名探测终值表是否变了，
+    变了才强制重建一帧。表为空/无该日数据时返回 ``("0", "")``。
+
+    不走 ``@_read_cached``：签名必须实时反映「跨进程刚写入」的行；调用方
+    （broadcast）自己按 30s 节流，本函数只做一次轻量 ``COUNT/MAX``。
+    """
+    rows = _select(
+        "model_score_close",
+        "COUNT(*) AS n, MAX(updated_at) AS t",
+        "trade_date = ?",
+        (trade_date,),
+    )
+    if not rows:
+        return ("0", "")
+    row = rows[0]
+    n = row["n"]
+    if n is None or int(n) == 0:
+        return ("0", "")
+    return (str(int(n)), str(row["t"] or ""))
+
+
 @_read_cached
 def load_model_close_block(trade_date: str) -> dict[str, Any]:
     """盘后日终终值表整块（``model_score_close``）：看板帧附带、前端弹窗原样展示。
@@ -1091,7 +1116,9 @@ def load_model_close_block(trade_date: str) -> dict[str, Any]:
         if key in seen:
             continue
         seen.add(key)
-        column = configured.get(key) or {}
+        column = configured.get(key)
+        if column is None:
+            continue  # 未配置列的模型输出不进 outputs（与主页面口径一致，隐藏未配置列）
         order = column.get("display_order")
         outputs.append(
             {

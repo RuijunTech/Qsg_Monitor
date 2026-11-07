@@ -6,16 +6,21 @@ import { fmtModel } from './theme';
 
 const CODE_KEY = '__code__';
 
+// 动态列开关：渲染后端 outputs（得分值/封板概率/撤单因子等模型输出列）。
+// 后端照常下发 outputs，此处控制是否渲染动态列。
+const SHOW_DYNAMIC_COLUMNS = true;
+
 /**
  * 日终终值表（`model_score_close`）的纯表格：只做展示/排序，不做门槛或列过滤。
- * 行与列都来自后端附带的整块数据——“表里有什么就能看到什么”（含未在看板
- * 列配置里出现的输出）。
+ * 行来自后端附带的整块数据，列由 `SHOW_DYNAMIC_COLUMNS` 控制：
+ * 当前仅渲染固定列（代码/名称），后端 `outputs` 里的动态模型列暂不展示。
  *
  * 容器负责给高度（`flex-1 min-h-0`），本组件只负责内部滚动。
  */
 export default function CloseScoreTable({ block }: { block: BoardCloseBlock }) {
   const [sortKey, setSortKey] = useState<string>(CODE_KEY);
   const [asc, setAsc] = useState(true);
+  const outputs = SHOW_DYNAMIC_COLUMNS ? block.outputs : [];
 
   const data = useMemo(() => {
     const rows = [...block.data];
@@ -50,7 +55,7 @@ export default function CloseScoreTable({ block }: { block: BoardCloseBlock }) {
               代码{arrow(CODE_KEY)}
             </th>
             <th className="whitespace-nowrap px-2 py-1.5 text-left font-normal">名称</th>
-            {block.outputs.map((out) => (
+            {outputs.map((out) => (
               <th
                 key={out.key}
                 title={out.key}
@@ -68,7 +73,7 @@ export default function CloseScoreTable({ block }: { block: BoardCloseBlock }) {
             <tr key={row.ts_code} className="border-b border-slate-100 hover:bg-slate-50">
               <td className="whitespace-nowrap px-2 py-1 font-mono text-slate-700">{row.ts_code}</td>
               <td className="whitespace-nowrap px-2 py-1 text-slate-800">{row.name || '-'}</td>
-              {block.outputs.map((out) => (
+              {outputs.map((out) => (
                 <td key={out.key} className="whitespace-nowrap px-2 py-1 text-right font-mono text-slate-700">
                   {fmtModel(row.values?.[out.key], out.format)}
                 </td>
