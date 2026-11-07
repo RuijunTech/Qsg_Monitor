@@ -24,13 +24,13 @@ class StockHist:
     """
 
     ts_code: str
-    float_mv: float                  # 流通市值（万元），取最近有效值
+    float_mv: float                  # 流通市值（万元，Tushare daily_basic.circ_mv），取最近有效值
     pct_chg: list[float]             # 近5日涨跌幅 %
-    amount: list[float]              # 近5日成交金额（万元）
+    amount: list[float]              # 近5日成交金额（**千元**，Tushare daily.amount 原值）
     turnover_rate_f: list[float]     # 近5日流通换手率 %
     lu_days: int = 0                 # 昨日连板天数
     limit_type: str = ""             # 'U' / 'D' / 'Z' / ''
-    prev_amount: float = 0.0         # 昨交易日成交额（万元），按 limit_date 精确取
+    prev_amount: float = 0.0         # 昨交易日成交额（**千元**，Tushare daily.amount 原值），按 limit_date 精确取
     float_share: float = 0.0         # 流通股本（万股），取最近有效值（供当日市值现算）
 
     # 派生快捷字段（__post_init__ 计算）
@@ -176,6 +176,7 @@ def _assemble(
         )
         lim = limit_map.get(ts, {})
         prev_row = prev_day.get(ts)
+        # 注意：daily.amount 单位是**千元**（不是万元），元换算在 board/sources.py::load_prev_amount
         result[ts] = StockHist(
             ts_code=ts,
             float_mv=float_mv,
@@ -200,6 +201,7 @@ def _collect_series(
 
     Returns:
         (pct_list, amt_list, turn_list, float_mv, float_share)
+        ``amt_list`` 保留 Tushare ``daily.amount`` 原值（**千元**）；``float_mv`` 单位万元。
     """
     pct_list: list[float] = []
     amt_list: list[float] = []

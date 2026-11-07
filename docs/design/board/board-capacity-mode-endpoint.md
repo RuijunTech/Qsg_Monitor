@@ -30,7 +30,7 @@
 
 ## 3. 关键辨析：「昨日成交额」怎么取
 
-`HistCache.data[ts].amount` 是**近5日成交金额（万元）**，按 `trade_dates`（**降序**）排列：
+`HistCache.data[ts].amount` 是**近5日成交金额（千元，Tushare `daily.amount` 原值）**，按 `trade_dates`（**降序**）排列：
 
 ```
 dates = [今天, 昨交易日, 前交易日, …]        # get_trade_dates(..., end=today) 降序
@@ -47,13 +47,16 @@ amount = [今天的, 昨交易日的, …]             # 但 Tushare daily 收�
 @dataclass
 class StockHist:
     ...
-    prev_amount: float = 0.0   # 昨交易日成交额（万元）
+    prev_amount: float = 0.0   # 昨交易日成交额（千元，Tushare daily.amount 原值）
 
 # _assemble(..., limit_date)：prev_day = daily_by_date.get(limit_date, {})
 #     prev_amount = float(prev_day[ts]["amount"]) if ts in prev_day else 0.0
 ```
 
-`board/sources.py::load_prev_amount()` 再把它换算成**元**（×1e4），与 `load_float_mv()` 同单位。
+`board/sources.py::load_prev_amount()` 再把它换算成**元**（千元 ×1e3），与 `load_float_mv()` 同单位。
+
+> 单位陷阱（2026-11 修正）：Tushare `daily.amount` 是**千元**、`daily_basic.circ_mv` 是**万元**。
+> 早期实现把 `amount` 也当万元（×1e4），导致昨日成交额被放大 10 倍、容量表入池门槛实际只有 5000 万。
 
 **被否决的方案**：(a) 取第一个非零 `amount`（收盘后重建会漂到"今天"）；(b) 固定 `amount[1]`（非交易日启动会取到前天）。
 
@@ -62,7 +65,7 @@ class StockHist:
 | 层 | 文件 |
 |---|---|
 | 昨日成交额字段 | `service/app/sector/hist_cache.py`（`StockHist.prev_amount` + `_assemble(..., limit_date)`） |
-| 读取 helper | `service/app/board/sources.py::load_prev_amount`（万元 → 元） |
+| 读取 helper | `service/app/board/sources.py::load_prev_amount`（千元 → 元，×1e3） |
 | 表结构 | `service/app/persistence/schema.py`（新增 `capacity_mode_snapshot`） |
 | 写入端 | `service/app/board/capacity_mode.py::update_snapshot`（挂 `quote/signal_ingest.py::_poll_loop`） |
 | 读取端 | `service/app/board/capacity_mode.py::build_rows / build_panels` |

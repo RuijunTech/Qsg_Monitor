@@ -37,8 +37,10 @@ logger = logging.getLogger(__name__)
 EVENTS_DB = Path(os.getenv("EVENTS_DB", "/nas/event-stocks-cj/events.db"))
 SNAPSHOT_SEGMENT = os.getenv("MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregation_snapshot")
 
-# Tushare circ_mv 单位为万元，看板列统一为元
+# Tushare circ_mv / float_share 单位为万元，看板列统一为元
 WAN_YUAN = 1e4
+# Tushare daily.amount 单位为**千元**（注意不是万元），看板列统一为元
+QIAN_YUAN = 1e3
 
 
 def today() -> str:
@@ -568,7 +570,11 @@ def with_float_fallback(
 @_scope_cached
 @_read_cached(extra=_sector_engine_key)
 def load_prev_amount() -> dict[str, float]:
-    """昨交易日成交额（元）。来源：HistCache.data[*].prev_amount（万元，按 limit_date 精确取）。"""
+    """昨交易日成交额（元）。
+
+    来源：``HistCache.data[*].prev_amount``——Tushare ``daily.amount`` 原值，单位**千元**
+    （不是万元），按 ``limit_date``（昨交易日）精确取；此处 ×1e3 换算为元。
+    """
     from ..sector import state as sector_state
 
     engine = sector_state.sector_engine
@@ -579,7 +585,7 @@ def load_prev_amount() -> dict[str, float]:
     for ts_code, hist in data.items():
         amount = _number(getattr(hist, "prev_amount", None))
         if amount and amount > 0:
-            result[ts_code] = amount * WAN_YUAN
+            result[ts_code] = amount * QIAN_YUAN
     return result
 
 

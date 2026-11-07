@@ -516,7 +516,7 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 | 数据源 | shm 全市场快照（最新价/涨幅）＋ HistCache（流通市值/昨日成交额） |
 | 候选范围 | **扫全市场**（不要求有板；+7% 的票可能不在原关注集合内） |
 | 入池判据 | **流通市值 ≥ 50亿 ∧ 昨日成交额 ≥ 5亿 ∧ 今日涨幅 ≥ 7%** |
-| 单位 | 流通市值/昨日成交额均换算为**元**；昨日成交额 = `StockHist.prev_amount`（万元×1e4，按 `limit_date` 精确取） |
+| 单位 | 流通市值/昨日成交额均换算为**元**；昨日成交额 = `StockHist.prev_amount`（**千元**×1e3，按 `limit_date` 精确取） |
 | 满足 | UPSERT（`time` 仅首次写入）`pct_chg/amount/price` |
 | `#1 时间` | **冻结在首次入池**；后续只更新 `pct_chg/amount/price` |
 | 不满足 | 已入表行**不删除**，继续更新实时列 |
@@ -630,7 +630,7 @@ model_score_close: {
 **重新定义**（2026-09）：**流通市值 ≥ 50亿 ∧ 昨日成交额 ≥ 5亿 ∧ 今日涨幅 ≥ 7%**（**不要求今日有板**）。
 旧口径（`流通市值 OR 成交额`、可选有板）作废。**数据源仍是 shm 全市场快照**（最新价/涨幅）＋ HistCache：
 流通市值 `circ_mv`、**昨日成交额** `StockHist.prev_amount`——后者是 2026-09 新增字段，在 `HistCache` 构建时
-按 `limit_date`（昨交易日）从 `daily.amount`（万元）精确取（见 §6.2 注释与 `sector/hist_cache.py`）。
+按 `limit_date`（昨交易日）从 `daily.amount`（**千元**，×1e3 换算为元）精确取（见 §6.2 注释与 `sector/hist_cache.py`）。
 写入端挂 `_poll_loop`（0.5s），**扫全市场**（不要求有板）筛三条件；只增不删（曾满足即留表），无冻结列。
 `#12/#13` 读取时取 `auction_limit`（见 §6.12）。表 `capacity_mode_snapshot`。
 
