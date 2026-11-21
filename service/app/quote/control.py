@@ -310,6 +310,13 @@ class QuoteControl:
             await asyncio.to_thread(load_for_trade_date, trade_date)
         except Exception:  # noqa: BLE001
             logger.exception("quote control: 加载回放上下文失败 date=%s", trade_date)
+        # 看板排除名单（ST / 退市整理）按回放日拉取一次：名称必须用当日名称，
+        # 不能用 stock_basic 的“今天”快照（见 board.exclusion_refresh）。
+        from ..board import exclusion_refresh
+        try:
+            await asyncio.to_thread(exclusion_refresh.refresh_for, trade_date, "replay")
+        except Exception:  # noqa: BLE001
+            logger.exception("quote control: 加载回放排除名单失败 date=%s", trade_date)
 
     async def pause(self) -> QuoteModeState:
         """暂停回放（仅 replay 有效）。"""

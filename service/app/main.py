@@ -182,6 +182,7 @@ async def lifespan(app: FastAPI):
         logger.info("scoring: 正式版本 %s 就绪", scoring_startup.release_id)
 
     from .startup_checks import (
+        check_board_exclusions,
         check_prev_limit_data,
         check_stock_names,
         check_sector_engine,
@@ -321,21 +322,22 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         logger.warning("market: 异动原因落库失败(%s)，看板回落 events.db.reason", exc)
 
-    # ST 名单（仅今日；live 直拉、不入库）—— board 页不展示北交所 / ST
+    # ST / 退市整理 排除名单（按交易日作用域）—— board 页不展示北交所 / ST / 退市整理。
+    # live：stock_basic 当日名称（主判据）+ Tushare stock_st；stock_st 为空/失败时
+    # 由监视任务在 09:35 前重试（见 board.exclusion_refresh）。
     try:
-        from .sector.tushare_client import TushareClient, load_token
-        from .board._snapshot_common import set_st_codes
+        from .board import exclusion_refresh
 
         st_date = live_trade_date or _today_str()
-        client_st = TushareClient(load_token())
-        try:
-            st_rows = client_st.stock_st(st_date)
-        finally:
-            client_st.close()
-        set_st_codes(st_date, [r.get("ts_code") for r in st_rows])
-        logger.info("market: ST 名单加载 %d 条（trade_date=%s，来源: Tushare stock_st）", len(st_rows), st_date)
+        st_snapshot = await asyncio.to_thread(exclusion_refresh.refresh_for, st_date, "live")
+        logger.info(
+            "market: 排除名单 ST=%d 退市整理=%d（trade_date=%s，来源: %s）",
+            st_snapshot["st_count"], st_snapshot["delisting_count"],
+            st_snapshot["trade_date"], st_snapshot["source"],
+        )
+        startup_results.extend(check_board_exclusions(st_snapshot))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("market: ST 名单加载失败(%s)，board 不做 ST 过滤", exc)
+        logger.warning("market: 排除名单加载失败(%s)，board 不做 ST/退市整理 过滤", exc)
 
     # 记录启动检查结果
     log_startup_checks(startup_results)
@@ -351,6 +353,10 @@ async def lifespan(app: FastAPI):
     source     = MockAggregationSource(state.bus)
     mock_task  = asyncio.create_task(source.run())
     await state.quote_control.start_initial()
+    # 排除名单监视：交易日切换（跨日 / 回放 seek）时重算；live 空名单 09:35 前重试。
+    from .board import exclusion_refresh
+
+    exclusion_task = asyncio.create_task(exclusion_refresh.watch_forever(), name="board-exclusions")
     # 启动信号摄入（live 模式实时跟随）
     # 信号链路是可选的：quote-ingest 缺失/启动失败不应拖垮整个后端（看板、
     # tick 消费、回放控制仍需可用），失败时降级并记 WARNING。
@@ -366,6 +372,8 @@ async def lifespan(app: FastAPI):
     mock_task.cancel()
     await state.signal_ingest.stop()
     await broadcaster.stop()
+    exclusion_task.cancel()
+    await asyncio.gather(exclusion_task, return_exceptions=True)
     shutdown_multi()
     shutdown_scoring()
     await state.quote_control.shutdown()

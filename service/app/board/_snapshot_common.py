@@ -18,6 +18,17 @@ from pathlib import Path
 from typing import Any
 
 from . import groups, sources
+from .exclusions import (  # noqa: F401 - re-export：保持 `_snapshot_common.is_excluded` 等旧导入路径可用
+    delisting_codes,
+    derive_exclusions,
+    exclusion_sets,
+    is_bj,
+    is_excluded,
+    set_exclusions,
+    set_st_codes,
+    st_codes,
+    version as exclusion_version,
+)
 from ..persistence import snapshot_reader
 from ..persistence.snapshot_reader import MarketSnapshotReader
 
@@ -63,39 +74,6 @@ _admitted_lock = threading.RLock()
 # date -> {table -> {ts_code, ...}}
 _admitted: dict[str, dict[str, set[str]]] = {}
 _ADMITTED_MAX_DATES = 3
-
-
-def is_bj(symbol: str) -> bool:
-    """北交所标的（ts_code 后缀 ``.BJ``）。board 页不展示北交所，统一用此判据剔除。"""
-    return symbol.endswith(".BJ")
-
-
-# ── ST 名单（纯内存，不入库）：main 启动时 live 拉取当日名单后注入 ──────────────
-_st_lock = threading.Lock()
-_st_date = ""
-_st_codes: frozenset[str] = frozenset()
-
-
-def set_st_codes(trade_date: str, codes: Any) -> None:
-    """设置该交易日的 ST 名单（内存；main 启动时 live 拉取 ``stock_st`` 后注入）。"""
-    global _st_date, _st_codes
-    with _st_lock:
-        _st_date = trade_date
-        _st_codes = frozenset(str(c) for c in codes if c)
-
-
-def st_codes(trade_date: str) -> frozenset[str]:
-    """该交易日的 ST 名单；日期不匹配（如回放历史日）返回空集合。"""
-    with _st_lock:
-        return _st_codes if trade_date == _st_date else frozenset()
-
-
-def is_excluded(ts_code: str, trade_date: str, st: frozenset[str] | None = None) -> bool:
-    """board 页不展示的标的：北交所（``.BJ``）或 ST（该交易日名单）。"""
-    if is_bj(ts_code):
-        return True
-    codes = st_codes(trade_date) if st is None else st
-    return ts_code in codes
 
 
 def read_snapshots() -> dict[str, dict[str, Any]]:
@@ -279,11 +257,11 @@ def begin_batch(
         if rows is not None:
             return SnapshotBatch(trade_date, rows)
         snapshots = read_snapshots()  # 列读不可用（无 numpy / 段打不开）→ 退回字典路径
-    st = st_codes(trade_date)
+    st, delisting = exclusion_sets(trade_date)
     rows = []
     append = rows.append
     for ts_code, snap in snapshots.items():
-        if not ts_code or is_excluded(ts_code, trade_date, st):
+        if not ts_code or is_excluded(ts_code, trade_date, st, delisting):
             continue
         row = _make_row(ts_code, snap)
         if row[1] <= 0:
@@ -348,13 +326,18 @@ def _rows_from_columns(trade_date: str, segment_id: str, codes: list[str], cols:
 
 def _keep_mask(trade_date: str, segment_id: str, codes: list[str]) -> Any:
     """非空且非北交所、非 ST 的槽掩码（按段/交易日/ST 名单缓存，段重建即换键）。"""
-    st = st_codes(trade_date)
-    key = (segment_id, len(codes), trade_date, st)
+    st, delisting = exclusion_sets(trade_date)
+    # key 用名单版本号而不是集合本身：每次刷新都会 +1，避免对大 frozenset 反复哈希。
+    key = (segment_id, len(codes), trade_date, exclusion_version())
     mask = _KEEP_MASK_CACHE.get(key)
     if mask is None:
         np = snapshot_reader._np  # noqa: SLF001
         mask = np.array(
-            [bool(code) and not is_bj(code) and code not in st for code in codes], dtype=bool
+            [
+                bool(code) and not is_bj(code) and code not in st and code not in delisting
+                for code in codes
+            ],
+            dtype=bool,
         )
         if len(_KEEP_MASK_CACHE) >= _KEEP_MASK_CACHE_MAX:
             _KEEP_MASK_CACHE.clear()
@@ -680,11 +663,11 @@ def build_rows(
       ``auction_pct/auction_amount``——写入端在 ``<09:30`` 从实时行情（shm）冻结；
     - 其余表（盘中×2 / 翘板 / 容量）：取全市场 09:25 竞价快照 ``auction_limit``。
     """
-    st = st_codes(trade_date)
+    st, delisting = exclusion_sets(trade_date)
     rows = [
         row
         for row in sources._select(table, READ_COLUMNS, "trade_date = ?", (trade_date,))
-        if not is_excluded(str(row["ts_code"]), trade_date, st)
+        if not is_excluded(str(row["ts_code"]), trade_date, st, delisting)
     ]
     if not rows:
         return []

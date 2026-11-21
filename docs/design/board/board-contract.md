@@ -647,3 +647,31 @@ model_score_close: {
 - 失败不阻断看板：200 + `position_pct=null` + `error`，前端隐藏徽标；结果缓存
   `MARKET_TIMING_CACHE_S`（默认 60s）。端点**不鉴权**（同 SSE）。
 - 环境变量：`MARKET_TIMING_BASE_URL` / `MARKET_TIMING_TIMEOUT_S`（默认 20s）/ `MARKET_TIMING_CACHE_S`（默认 60s，失败 15s）。
+
+## 7. 排除口径：北交所 / ST / 退市整理
+
+board 6 张表（含翘板模式逐 tick）在**写入侧与读侧**都剔除以下标的；`/market/*`
+与 `/board/close` **不套用**本口径（保持原样）。实现见 `board/exclusions.py`
+（判据/状态）与 `board/exclusion_refresh.py`（取数/刷新）。
+
+| 类别 | 判据 | 说明 |
+|---|---|---|
+| 北交所 | `ts_code` 后缀 `.BJ` | 一直如此 |
+| ST | 名称匹配 `^(?:\*?ST|S\*?ST|SST)` | 覆盖 `ST` / `*ST` / `SST` / `S*ST` |
+| 退市整理 | 名称 `^退市` 或 `退$` | 「退市XX」/「XX退」；整理期仍可交易，但 Tushare `stock_st` **不返回**，必须单独判据 |
+
+**按交易日作用域**：名单只对注入它的 `trade_date` 生效；回放历史日不会套用今日名单。
+
+**live 取数**：`stock_basic` 当日名称（主判据，同时覆盖 ST 与退市整理）∪ Tushare
+`stock_st`（权威补充）。`stock_st` 返回 0 条或异常时，监视任务在 **09:35 前**每
+2–5 分钟重试；到点仍为空则只保留名称判据并记 WARNING，不再补拉。
+
+**replay 取数**（每个回放日一次，按 `(mode, date)` 缓存）：
+
+- `bak_basic(D)`（`ts_code,name`）→ 当日名称 → ST 判据；
+- `daily(D)`（`ts_code`）− `bak_basic(D)` = 当日**退市整理**股票
+  （`bak_basic` 不含整理期股票；该差集已用 `namechange` 逐只校验，含北交所整理股）；
+- 非交易日跳过；拉取失败记 WARNING 并本日不过滤，同一日期再次 seek 会重试。
+
+**守护**：`tests/test_board_exclusions.py`（判据/作用域/取数/缓存/09:35 截止/
+写侧与读侧剔除）、`tests/test_board_exclude_filter.py`（原有北交所+ST 用例）。
