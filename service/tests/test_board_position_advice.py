@@ -1,4 +1,4 @@
-"""看板头部仓位徽标：market-timing ``/market/position-advice`` 聚合口径。"""
+"""看板头部仓位：``/market/scheme-positions`` → 4 内置 + 1 用户方案 + 下拉。"""
 
 from __future__ import annotations
 
@@ -25,105 +25,152 @@ def _clear_cache():
     position_advice.clear_cache()
 
 
-def _payload(values, trade_date="2026-11-06"):
+def _builtin(scheme_id: str, name: str, avg: float, risk: str = "风险中性") -> dict:
     return {
-        "trade_date": trade_date,
-        "requested_trade_date": trade_date,
-        "items": [
-            {"trade_date": trade_date, "symbol": f"00000{i}.SH", "base_position": v}
-            for i, v in enumerate(values)
-        ],
+        "scheme_id": scheme_id,
+        "name": name,
+        "risk_profile": risk,
+        "positions": {"000001.SH": avg, "000300.SH": avg, "399006.SZ": avg},
+        "avg_position": avg,
     }
 
 
-def test_average_base_position_to_two_decimal_percent(monkeypatch):
-    calls = []
+def _user(scheme_id: str, name: str, avg: float, updated_at: str) -> dict:
+    return {
+        "scheme_id": scheme_id,
+        "name": name,
+        "risk_profile": "收益优先",
+        "updated_at": updated_at,
+        "positions": {"000001.SH": avg, "000300.SH": avg, "399006.SZ": avg},
+        "avg_position": avg,
+    }
 
+
+def _payload(user_count: int = 3, total: int | None = None):
+    users = [
+        _user(f"u{i:02d}", f"用户方案{i}", 0.05 + i * 0.01, f"2026-11-{20 - i:02d}T09:00:00+00:00")
+        for i in range(user_count)
+    ]
+    return {
+        "trade_date": "2026-11-20",
+        "requested_trade_date": "2026-11-20",
+        # 故意乱序，验证后端按固定顺序重排
+        "builtin": [
+            _builtin("technical", "technical", 0.08, "收益优先"),
+            _builtin("balanced", "balanced", 0.05),
+            _builtin("conservative", "conservative", 0.02, "绝对风险厌恶"),
+            _builtin("ma_system", "ma_system", 0.06),
+        ],
+        "user_schemes": users,
+        "user_schemes_total": total if total is not None else user_count,
+        "missing": [],
+    }
+
+
+def _patch(monkeypatch, payload, calls=None):
     def fake_get(url, params=None, timeout=None):
-        calls.append((url, params))
-        return _Resp(_payload([0.0817, 0.0838, 0.0822, 0.0702]))
+        if calls is not None:
+            calls.append((url, dict(params or {})))
+        return _Resp(payload)
 
     monkeypatch.setattr(position_advice.httpx, "get", fake_get)
-    out = position_advice.get_position_advice("20261106", limit=20)
-
-    assert out["position_pct"] == 8.0
-    assert out["avg_base_position"] == 0.08
-    assert out["count"] == 4
-    assert out["trade_date"] == "2026-11-06"
-    assert "error" not in out
-    # 8 位日期转成上游要求的 YYYY-MM-DD
-    assert calls[0][1]["trade_date"] == "2026-11-06"
-    assert calls[0][1]["limit"] == 20
 
 
-def test_bad_items_are_skipped(monkeypatch):
-    payload = _payload([0.10, None, "0.20", 0.30])
-    monkeypatch.setattr(position_advice.httpx, "get", lambda *a, **k: _Resp(payload))
-    out = position_advice.get_position_advice("2026-11-06")
-    assert out["count"] == 3  # None 跳过；0.10 / "0.20" / 0.30
-    assert out["position_pct"] == 20.0
-
-
-def test_upstream_failure_returns_null_without_raising(monkeypatch):
-    def boom(*args, **kwargs):
-        raise position_advice.httpx.ConnectError("boom")
-
-    monkeypatch.setattr(position_advice.httpx, "get", boom)
-    out = position_advice.get_position_advice("20261106")
-    assert out["position_pct"] is None
-    assert out["count"] == 0
-    assert out["error"]
-
-
-def test_empty_items_returns_null(monkeypatch):
-    monkeypatch.setattr(
-        position_advice.httpx, "get", lambda *a, **k: _Resp({"trade_date": "2026-11-06", "items": []})
-    )
-    out = position_advice.get_position_advice("20261106")
-    assert out["position_pct"] is None
-    assert "error" in out
-
-
-def test_result_is_cached(monkeypatch):
+def test_maps_builtin_order_short_names_and_percent(monkeypatch):
     calls = []
+    _patch(monkeypatch, _payload(), calls)
 
-    def fake_get(url, params=None, timeout=None):
-        calls.append(1)
-        return _Resp(_payload([0.08]))
+    data = position_advice.get_position_advice("20261121")
 
-    monkeypatch.setattr(position_advice.httpx, "get", fake_get)
-    first = position_advice.get_position_advice("20261106")
-    second = position_advice.get_position_advice("20261106")
-    assert first == second
+    assert data["trade_date"] == "2026-11-20"
+    assert data["requested_trade_date"] == "2026-11-21"
+    assert calls[0][1] == {"trade_date": "2026-11-21", "user_schemes_limit": 10}
+    assert [item["scheme_id"] for item in data["builtin"]] == [
+        "balanced",
+        "technical",
+        "ma_system",
+        "conservative",
+    ]
+    assert [item["short_name"] for item in data["builtin"]] == ["均衡", "技术", "均线", "保守"]
+    assert [item["position_pct"] for item in data["builtin"]] == [5, 8, 6, 2]
+    assert data["builtin"][0]["positions"]["000001.SH"] == 0.05
+
+
+def test_user_scheme_is_latest_and_more_is_capped(monkeypatch):
+    _patch(monkeypatch, _payload(user_count=12, total=23))
+
+    data = position_advice.get_position_advice("20261121")
+
+    assert data["user_scheme"]["scheme_id"] == "u00"
+    # 总展示上限 10 = 1 常驻 + 9 下拉
+    assert len(data["user_schemes_more"]) == 9
+    assert [item["scheme_id"] for item in data["user_schemes_more"]] == [
+        f"u{i:02d}" for i in range(1, 10)
+    ]
+    assert data["user_schemes_total"] == 23
+
+
+def test_display_name_truncates_over_10_chars(monkeypatch):
+    payload = _payload(user_count=1)
+    payload["user_schemes"][0]["name"] = "这是一个超过十个字的用户方案名称"
+    _patch(monkeypatch, payload)
+
+    data = position_advice.get_position_advice("20261121")
+    item = data["user_scheme"]
+    assert item["name"].startswith("这是一个超过十个字")
+    assert item["display_name"] == "这是一个超过十个字的…"
+    assert len(item["display_name"]) == 11  # 10 字 + 省略号
+
+
+def test_empty_user_schemes_hides_fifth(monkeypatch):
+    _patch(monkeypatch, _payload(user_count=0, total=0))
+    data = position_advice.get_position_advice("20261121")
+    assert data["user_scheme"] is None
+    assert data["user_schemes_more"] == []
+    assert data["user_schemes_total"] == 0
+    assert len(data["builtin"]) == 4
+
+
+def test_cache_avoids_second_request(monkeypatch):
+    calls = []
+    _patch(monkeypatch, _payload(), calls)
+    position_advice.get_position_advice("20261121")
+    position_advice.get_position_advice("20261121")
     assert len(calls) == 1
 
 
-def test_mean_rounds_half_up_to_two_decimals(monkeypatch):
-    """平均值按四舍五入（HALF_UP）保留两位：0.085 → 0.09（不是银行家舍入的 0.08）。"""
-    monkeypatch.setattr(
-        position_advice.httpx, "get", lambda *a, **k: _Resp(_payload([0.085]))
-    )
-    out = position_advice.get_position_advice("20261106")
-    assert out["avg_base_position"] == 0.09
-    assert out["position_pct"] == 9.0
+def test_stale_fallback_keeps_last_good(monkeypatch):
+    calls = []
+    payloads = [_payload(), RuntimeError("upstream down")]
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params)
+        item = payloads.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return _Resp(item)
+
+    monkeypatch.setattr(position_advice.httpx, "get", fake_get)
+
+    first = position_advice.get_position_advice("20261121")
+    assert first.get("stale") is None
+    position_advice._cache.clear()  # 只过期缓存，保留 _last_good
+
+    second = position_advice.get_position_advice("20261121")
+    assert second["stale"] is True
+    assert second["trade_date"] == "2026-11-20"
+    assert second["user_scheme"]["scheme_id"] == "u00"
+    assert "upstream down" in second["error"]
 
 
-def test_failure_falls_back_to_last_good_value(monkeypatch):
-    """上游瞬时超时：回显最近一次成功值（stale=true），不让徽标消失。"""
-    monkeypatch.setattr(position_advice.httpx, "get", lambda *a, **k: _Resp(_payload([0.0792])))
-    ok = position_advice.get_position_advice("20261106")
-    assert ok["position_pct"] == 8.0 and "stale" not in ok
+def test_first_failure_returns_empty(monkeypatch):
+    def fake_get(*args, **kwargs):
+        raise RuntimeError("boom")
 
-    # 让成功缓存过期，再让上游失败
-    with position_advice._lock:
-        for key in list(position_advice._cache):
-            position_advice._cache[key] = (0.0, position_advice._cache[key][1])
+    monkeypatch.setattr(position_advice.httpx, "get", fake_get)
 
-    def boom(*args, **kwargs):
-        raise position_advice.httpx.ReadTimeout("slow")
-
-    monkeypatch.setattr(position_advice.httpx, "get", boom)
-    out = position_advice.get_position_advice("20261106")
-    assert out["position_pct"] == 8.0
-    assert out["stale"] is True
-    assert out["error"]
+    data = position_advice.get_position_advice("20261121")
+    assert data["builtin"] == []
+    assert data["user_scheme"] is None
+    assert data["trade_date"] is None
+    assert "boom" in data["error"]

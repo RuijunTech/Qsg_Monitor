@@ -636,17 +636,28 @@ model_score_close: {
 
 ### 6.13 头部「仓位」徽标（`GET /board/position-advice`）
 
-看板页面头部（`frontend/app/board/page.tsx`）展示外部 `market-timing-with-ai` 的仓位建议：
+看板页面头部（`frontend/app/board/page.tsx`）展示外部 `market-timing-with-ai` 的**择时方案仓位**：
 
-- 上游：`GET {MARKET_TIMING_BASE_URL}/market/position-advice?trade_date=YYYY-MM-DD&limit=N`
-  （默认 base `http://39.101.1.234:7002`，`limit=20`；`trade_date` 兼容 `YYYYMMDD`，转发前转横线格式）；
-- 口径：`items[].base_position`（0~1 小数，按指数一行）取**算术平均** → **平均值保留两位小数**
-  （如 `0.079205 → 0.08`）→ `×100` 得 `position_pct`（如 `8`），页面展示 `仓位 8%`；
-- 返回：`{requested_trade_date, trade_date, count, avg_base_position, position_pct, source}`；
-  上游回退到上一交易日时 `trade_date != requested_trade_date`；
-- 失败不阻断看板：200 + `position_pct=null` + `error`，前端隐藏徽标；结果缓存
-  `MARKET_TIMING_CACHE_S`（默认 60s）。端点**不鉴权**（同 SSE）。
-- 环境变量：`MARKET_TIMING_BASE_URL` / `MARKET_TIMING_TIMEOUT_S`（默认 20s）/ `MARKET_TIMING_CACHE_S`（默认 60s，失败 15s）。
+- 上游：`GET {MARKET_TIMING_BASE_URL}/market/scheme-positions?trade_date=YYYY-MM-DD&user_schemes_limit=N`
+  （公开只读、无 token；`trade_date` 兼容 `YYYYMMDD`，转发前转横线格式）；
+- 返回结构（上游）：
+  - `builtin`：4 个内置方案（`balanced/technical/ma_system/conservative`）各自的逐指数仓位；
+  - `user_schemes`：**跨用户**按 `updated_at` 倒序（同时间按 `scheme_id`）的用户方案，最多 `user_schemes_limit` 条；
+  - `user_schemes_total`：用户方案总数（用于「更多…（共 N 个）」）；
+  - 每项含 `positions`（`{ts_code: 0~1}`）与 `avg_position`；`trade_date` 为解析后的 as-of 日。
+- 看板口径：
+  - **常驻 4 个内置方案**（短名：均衡/技术/均线/保守，固定顺序）+ **1 个 `updated_at` 最新的用户方案**；
+  - 其余用户方案进下拉；**用户方案总展示上限 10 个**（1 常驻 + 9 下拉），超出时下拉底部显示
+    `更多…（共 N 个）`（纯标签、不可点）；
+  - 每方案 `position_pct = round(6 个指数仓位均值 × 100)`；无数据显示 `-`；
+  - 用户方案名超过 10 个字截断为「前 10 字 + …」，全名放 tooltip；
+  - tooltip 同时给出：全名、`risk_profile`、`as_of`（= 上游 `trade_date`）、`updated_at`（转北京时间）、
+    逐指数明细；上游失败回显旧值时标注「缓存」。
+- 失败不阻断看板：首次失败返回 200 + 空 `builtin` + `error`（前端隐藏整块仓位区）；
+  有旧值时 `stale=true` 回显；结果缓存 `MARKET_TIMING_CACHE_S`（默认 60s，失败 15s）。端点**不鉴权**（同 SSE）。
+- 回放：把看板 `trade_date` 透传给上游，按「当前方案配置套历史日数据」计算（与上游一致）。
+- 环境变量：`MARKET_TIMING_BASE_URL` / `MARKET_TIMING_TIMEOUT_S`（默认 20s）/
+  `MARKET_TIMING_CACHE_S`（默认 60s）/ `MARKET_TIMING_USER_SCHEMES_LIMIT`（默认 10）。
 
 ## 7. 排除口径：北交所 / ST / 退市整理
 

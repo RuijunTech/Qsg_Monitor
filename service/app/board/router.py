@@ -10,12 +10,13 @@ router = APIRouter(prefix="/board", tags=["board"])
 
 
 @router.get("/position-advice")
-def board_position_advice(trade_date: str, limit: int = 20) -> dict:
-    """看板头部「仓位」：外部 market-timing 的 items[].base_position 均值（百分比，2 位小数）。
+def board_position_advice(trade_date: str) -> dict:
+    """看板头部「仓位」：外部 market-timing 的择时方案仓位（4 内置 + 最新用户方案 + 下拉）。
 
-    失败时 200 + ``position_pct=None``（前端隐藏徽标），不阻断看板。**不鉴权**同 SSE。
+    失败时 200 + 空列表 + ``error``（前端隐藏整块），不阻断看板。**不鉴权**同 SSE。
+    前端旧参数 ``limit`` 已不再使用（FastAPI 会忽略未知 query 参数）。
     """
-    return get_position_advice(trade_date, limit)
+    return get_position_advice(trade_date)
 
 
 
