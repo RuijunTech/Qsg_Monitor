@@ -380,8 +380,72 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(mock_task, return_exceptions=True)
 
 
+_GZIP_DEFAULT_LEVEL = 1
+_GZIP_DEFAULT_MIN_SIZE = 500
+
+
+def _gzip_exclude_types() -> tuple[str, ...]:
+    """压缩排除表：与 Starlette 默认值一致，**但不排除** text/event-stream。"""
+    try:
+        from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES as defaults
+    except ImportError:  # pragma: no cover - 兼容旧版 Starlette
+        defaults = (
+            "application/gzip",
+            "application/x-gzip",
+            "application/zip",
+            "audio/*",
+            "font/woff",
+            "font/woff2",
+            "image/avif",
+            "image/gif",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "text/event-stream",
+            "video/*",
+        )
+    return tuple(t for t in defaults if t != "text/event-stream")
+
+
+def gzip_options() -> dict | None:
+    """HTTP 压缩配置：``HTTP_GZIP=0`` 关闭；级别/最小体积可调。
+
+    返回 ``None`` 表示不安装 ``GZipMiddleware``（出问题时的急停开关）。
+    """
+    if os.getenv("HTTP_GZIP", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    try:
+        level = int(os.getenv("HTTP_GZIP_LEVEL", str(_GZIP_DEFAULT_LEVEL)))
+    except ValueError:
+        level = _GZIP_DEFAULT_LEVEL
+    try:
+        minimum_size = int(os.getenv("HTTP_GZIP_MIN_SIZE", str(_GZIP_DEFAULT_MIN_SIZE)))
+    except ValueError:
+        minimum_size = _GZIP_DEFAULT_MIN_SIZE
+    return {
+        "minimum_size": max(0, minimum_size),
+        "compresslevel": min(9, max(1, level)),
+        "exclude_content_types": _gzip_exclude_types(),
+    }
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="Qsg_Monitor", version="0.1.0", lifespan=lifespan)
+
+    # HTTP 压缩（看板 SSE + JSON 出流量成本）：
+    # Starlette 默认把 text/event-stream 排除，这里显式去掉；level=1 实测
+    # 106KB 帧 0.56ms（level 9 为 2.09ms、体积只差 ~3 个百分点）。
+    gzip_cfg = gzip_options()
+    if gzip_cfg is not None:
+        from starlette.middleware.gzip import GZipMiddleware
+
+        app.add_middleware(GZipMiddleware, **gzip_cfg)
+        logger.info(
+            "http: gzip 已启用（含 text/event-stream） level=%d min_size=%d",
+            gzip_cfg["compresslevel"], gzip_cfg["minimum_size"],
+        )
+    else:
+        logger.info("http: gzip 已关闭（HTTP_GZIP=0）")
 
     # CORS：允许前端（dev :3001 / main :3000）跨域访问后端
     # 生产环境应收紧为具体域名/IP，开发期放行所有来源
