@@ -933,8 +933,13 @@ class SignalIngestManager:
             from ..board import state as board_state
             from ..board import sources as board_sources
             from ..board._snapshot_common import begin_batch, market_tick_count
+            from ..market import state as market_state
 
             tick = await asyncio.to_thread(market_tick_count)
+            # shm 计数只是「Rust 摄入端有没有新行情」。回放时 Rust 会先把全天 tick 跑完，
+            # 之后 tick_count 冻结、而 Python 消费端（tick_cache）仍在推进；此时只推进
+            # 代次触发帧重建（不重写快照表），否则 prev_pool / 行内最新价会冻在最后一帧。
+            board_state.bump_for_tick_cache(market_state.tick_cache.latest_tick_time)
             if tick >= 0 and tick == self._last_board_tick:
                 return  # 无新行情：省掉读 shm + 5 张表 UPSERT
             if tick >= 0:

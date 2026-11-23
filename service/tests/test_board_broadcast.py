@@ -66,6 +66,8 @@ def test_merge_prefers_the_version_with_rows():
 
 @pytest.mark.asyncio
 async def test_broadcast_pushes_new_frames_and_dedupes(monkeypatch):
+    from app.board import state as board_state
+
     builds = FakeBuilds(
         [
             {"date": "20260915", "seq": 1},
@@ -73,7 +75,14 @@ async def test_broadcast_pushes_new_frames_and_dedupes(monkeypatch):
             {"date": "20260915", "seq": 2},
         ]
     )
-    monkeypatch.setattr(broadcast, "build_panels", builds)
+
+    def build_and_bump() -> dict:
+        # 帧重建由代次门闩决定：每拍构建都代表写入侧推进了一次代次
+        # （真实链路由 shm 快照写入 / tick_cache 推进触发）。
+        board_state.bump()
+        return builds()
+
+    monkeypatch.setattr(broadcast, "build_panels", build_and_bump)
 
     bc = broadcast.BoardBroadcaster(interval=0.01)
     await bc.start()
@@ -212,3 +221,53 @@ def test_old_polling_endpoint_removed():
     paths = {route.path for route in board_routes.routes}
     assert "/board/first-board-auction" not in paths
     assert "/board/first-board-auction/stream" in paths
+
+
+# ── tick_cache 推进也要推进代次（回放里 Rust 先跑完的场景） ─────────────
+
+
+def test_bump_for_tick_cache_only_on_change(monkeypatch):
+    """tick_cache 时间不变→不推进；变化→推进；空值→不推进。"""
+    from app.board import state as board_state
+
+    monkeypatch.setattr(board_state, "_last_cache_time", "")
+    base = board_state.generation()
+
+    assert board_state.bump_for_tick_cache("") is False
+    assert board_state.generation() == base
+
+    assert board_state.bump_for_tick_cache("10:00:00") is True
+    assert board_state.generation() == base + 1
+
+    assert board_state.bump_for_tick_cache("10:00:00") is False
+    assert board_state.generation() == base + 1
+
+    assert board_state.bump_for_tick_cache("10:01:00") is True
+    assert board_state.generation() == base + 2
+
+
+@pytest.mark.asyncio
+async def test_broadcast_rebuilds_when_tick_cache_advances(monkeypatch):
+    """shm 计数冻结（回放里 Rust 摄入端先跑完）时，tick_cache 推进仍要推新帧。
+
+    否则 prev_pool / 行内最新价会冻在最后一帧，前端一直看到旧值。
+    """
+    from app.board import state as board_state
+
+    monkeypatch.setattr(board_state, "_last_cache_time", "")
+    builds = FakeBuilds([{"date": "20260915", "n": 1}, {"date": "20260915", "n": 2}])
+    monkeypatch.setattr(broadcast, "build_panels", builds)
+
+    bc = broadcast.BoardBroadcaster(interval=0.01)
+    monkeypatch.setattr(bc, "_close_block_changed", lambda: False)
+    await bc.start()
+    try:
+        q = bc.subscribe()
+        assert (await _next_frame(q))["n"] == 1
+        await asyncio.sleep(0.1)  # 代次未变：不重建
+        assert builds.calls == 1
+
+        assert board_state.bump_for_tick_cache("10:00:00") is True  # 模拟 Python 消费推进
+        assert (await _next_frame(q))["n"] == 2
+    finally:
+        await bc.stop()
