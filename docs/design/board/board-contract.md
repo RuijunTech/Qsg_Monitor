@@ -239,7 +239,11 @@ DELETE FROM user_strategy_snapshot WHERE trade_date = '20260915';
 - **回退**：某表 D-1 行**没有任何** `next_day_price` 时，按 `kline_bar` 两日最后一根 1min bar 的
   `close` 现算（`close`=D-1 bar close，`next_day_price`=D bar close，`source="kline"`，不复权口径）；
   开关 `PREV_POOL_KL_FALLBACK`（默认开）；kline 只覆盖 20260909 起。
-- **部分库存**：只要该表有任意一行写了 `next_day_price`，就只用库存值，缺行剔除，不混 kline 口径。
+- **部分库存**：库存值覆盖率 `n_valid / n_pool` ≥ `MIN_STORED_COVERAGE`（默认 `0.8`）时只用库存值、
+  缺行剔除、不混 kline 口径；低于阈值视为残缺样本（如 live 只吃到尾部 tick 时写出的 12/88），
+  整表交给 kline 回退。
+- **会话日无样本**：live/回放当下 tick 口径算不出样本（当天启动较晚、盘后重启、回放未到 09:25）时，
+  回落已落库值 → kline，不直接把表头显示成 `-`；09:25 前仍显示 `-`。
 - **live 跨日**：`prev_pool` 检测到 live 日期变化时重置 `tick_cache` 并返回 `-`；
   live 数据源仍按启动日固定，**live 服务需按运维约定每日重启**（跨日热切换不在本需求内）。
 - **失败**：落库 best-effort（WARNING，不重试、不阻塞帧）；指标计算失败只让该表 `prev_pool=null`。

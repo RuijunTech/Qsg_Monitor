@@ -258,15 +258,15 @@ def test_historical_reads_stored_values(monkeypatch, tmp_path):
     }
 
 
-def test_partial_stored_rows_do_not_use_kline(monkeypatch, tmp_path):
+def test_partial_stored_rows_below_coverage_use_kline(monkeypatch, tmp_path):
+    """库存值覆盖率低于阈值（残缺样本，如 12/88）→ 不拿它算均值，整表交给 kline。"""
     path = _db(monkeypatch, tmp_path)
     _seed_pool(
         path,
         ["600000.SH", "600001.SH"],
         close={"600000.SH": 10.0, "600001.SH": 10.0},
-        price={"600000.SH": 11.0},  # 只有一行有库存
+        price={"600000.SH": 11.0},  # 只有一行有库存 → 覆盖率 0.5
     )
-    # kline 有两天数据，但按口径不能混用
     _seed_kline(path, D1, [("600000.SH", "14:59:00", 10.0), ("600001.SH", "14:59:00", 10.0)])
     _seed_kline(path, D, [("600000.SH", "14:59:00", 12.0), ("600001.SH", "14:59:00", 12.0)])
     monkeypatch.setattr(prev_pool, "_is_live", lambda date: False)
@@ -274,8 +274,64 @@ def test_partial_stored_rows_do_not_use_kline(monkeypatch, tmp_path):
     monkeypatch.setattr(prev_pool, "_fallback_enabled", lambda: True)
 
     result = prev_pool.metrics(D, TABLE)
+    assert result["source"] == "kline"
+    assert result["avg_pct"] == 20.0  # 两只都是 10 -> 12
+
+
+def test_stored_rows_at_coverage_threshold_use_stored(monkeypatch, tmp_path):
+    """覆盖率恰好达阈值（4/5）→ 用库存值，缺行剔除。"""
+    path = _db(monkeypatch, tmp_path)
+    codes = [f"60000{i}.SH" for i in range(5)]
+    _seed_pool(
+        path,
+        codes,
+        close={code: 10.0 for code in codes},
+        price={code: 11.0 for code in codes[:4]},
+        updated={code: D + " 15:00:00" for code in codes[:4]},
+    )
+    monkeypatch.setattr(prev_pool, "_is_live", lambda date: False)
+    monkeypatch.setattr(prev_pool, "prev_trade_date", lambda date: D1)
+
+    result = prev_pool.metrics(D, TABLE)
     assert result["source"] == "stored"
-    assert result["avg_pct"] == 10.0  # 只算有库存的那一行
+    assert result["avg_pct"] == 10.0
+
+
+def test_session_without_ticks_falls_back_to_stored(monkeypatch, tmp_path):
+    """会话日但 tick 口径没有样本（盘后重启/当天启动较晚）→ 回落已落库值，而不是 "-"。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_pool(
+        path,
+        ["600000.SH", "600001.SH"],
+        close={"600000.SH": 10.0, "600001.SH": 10.0},
+        price={"600000.SH": 11.0, "600001.SH": 9.5},
+        updated={"600000.SH": D + " 14:59:00", "600001.SH": D + " 14:59:00"},
+    )
+    empty = _Cache({}, latest="")  # 重启后 tick_cache 为空
+    _patch_live(monkeypatch, empty)
+
+    result = prev_pool.metrics(D, TABLE)
+    assert result == {
+        "avg_pct": 2.5,
+        "updated_at": D + " 14:59:00",
+        "source": "stored",
+    }
+
+
+def test_replay_before_0925_does_not_fall_back_to_stored(monkeypatch, tmp_path):
+    """回放 09:25 前仍显示 "-"：不能把上一轮回放留下的库存值提前当成今日收益。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_pool(
+        path,
+        ["600000.SH"],
+        close={"600000.SH": 10.0},
+        price={"600000.SH": 11.0},
+        updated={"600000.SH": D + " 15:00:00"},
+    )
+    cache = _Cache({"600000.SH": _snap(10.0, 11.0, time="09:10:00")}, latest="09:10:00")
+    _patch_replay(monkeypatch, cache)
+
+    assert prev_pool.metrics(D, TABLE) is None
 
 
 def test_kline_fallback_when_no_stored_values(monkeypatch, tmp_path):

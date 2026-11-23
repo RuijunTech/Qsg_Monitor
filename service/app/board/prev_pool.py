@@ -80,6 +80,11 @@ def _fallback_enabled() -> bool:
     }
 
 
+# 库存值最低覆盖率：低于该比例视为残缺样本（如 live 只吃到尾部 tick 时写过 12/88），
+# 不拿它算均值，整表交给 kline 回退。设 0 可关闭该保护。
+MIN_STORED_COVERAGE = 0.8
+
+
 def _connect() -> sqlite3.Connection:
     return sqlite3.connect(sources.immutable_db_path(), timeout=30)
 
@@ -203,12 +208,10 @@ def _in_session(trade_date: str) -> bool:
 
 def _replay_clock_ok() -> bool:
     """回放 09:25 前不显示（与 live 口径一致）。"""
-    from .. import state as app_state
+    if not _is_replay():
+        return True
     from ..market import state as market_state
 
-    sig = getattr(app_state, "signal_ingest", None)
-    if (getattr(sig, "mode", "") or "live") != "replay":
-        return True
     return _hms(getattr(market_state.tick_cache, "latest_tick_time", "")) >= _PRICE_START
 
 
@@ -407,6 +410,16 @@ def _stored_metrics(prev_date: str, table_id: str) -> dict[str, Any] | None:
             values.append((price_v - close_v) / close_v * 100.0)
         if updated and str(updated) > last:
             last = str(updated)
+    n_pool = len(rows)
+    if n_pool and len(values) / n_pool < MIN_STORED_COVERAGE:
+        logger.info(
+            "prev_pool: %s 库存值覆盖率 %d/%d 低于 %.2f，改用 kline 回退",
+            table_id,
+            len(values),
+            n_pool,
+            MIN_STORED_COVERAGE,
+        )
+        return None
     return {
         "avg_pct": round(sum(values) / len(values), 2) if values else None,
         "updated_at": last or None,
@@ -529,13 +542,15 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
     if _in_session(trade_date):
         key = (trade_date, table_id)
         with _lock:
-            cached = _live_latest[key] if key in _live_latest else _MISSING
-        if cached is not _MISSING:
-            return dict(cached) if cached is not None else None
-        live = _live_metrics(trade_date, table_id)
-        if live is not None:
-            return live
-        # 服务当天启动较晚/无 tick（如收盘后重启）：用已落库值或 kline 回退。
+            cached = _live_latest.get(key, _MISSING)
+        if cached is _MISSING:
+            cached = _live_metrics(trade_date, table_id)
+        if cached is not None:
+            return dict(cached)
+        # tick 口径没有有效样本（未到 09:25 / 当天启动较晚 / 盘后重启）：
+        # 回落已落库值 → kline，而不是直接把表头显示成 "-"。
+        if not _replay_clock_ok():
+            return None
         stored = _stored_metrics(prev_date, table_id)
         if stored is not None:
             return stored
