@@ -97,6 +97,16 @@ def _patch_live(monkeypatch, cache):
     monkeypatch.setattr(market_state, "tick_cache", cache)
 
 
+def _patch_replay(monkeypatch, cache):
+    """回放会话：会话日=回放日，tick_cache 即回放时钟。"""
+    from app.market import state as market_state
+
+    monkeypatch.setattr(prev_pool, "_is_replay", lambda: True)
+    monkeypatch.setattr(prev_pool, "_replay_date", lambda: D)
+    monkeypatch.setattr(prev_pool, "prev_trade_date", lambda date: D1)
+    monkeypatch.setattr(market_state, "tick_cache", cache)
+
+
 def test_live_computes_mean_and_persists(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     _seed_pool(path, ["600000.SH", "600001.SH", "600002.SH"])
@@ -155,6 +165,77 @@ def test_live_date_guard_resets_cache(monkeypatch, tmp_path):
 
     assert prev_pool.metrics(D, TABLE) is None
     assert cache.resets == 1
+
+
+def test_replay_writes_close_and_price(monkeypatch, tmp_path):
+    """回放与 live 同口径：09:15 写 close、09:25 起写 next_day_price，落到 D-1 行。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_pool(path, ["600000.SH", "600001.SH", "600002.SH"])
+    cache = _Cache(
+        {
+            "600000.SH": _snap(10.0, 11.0, time="10:30:00"),
+            "600001.SH": _snap(10.0, 9.5, time="10:30:00"),
+            # 600002.SH 无 tick → 剔除
+        },
+        latest="10:30:00",
+    )
+    _patch_replay(monkeypatch, cache)
+
+    result = prev_pool.metrics(D, TABLE)
+
+    assert result == {
+        "avg_pct": 2.5,
+        "updated_at": "2026-11-19 10:30:00",
+        "source": "live",
+    }
+    conn = sqlite3.connect(path)
+    rows = {
+        code: (close, price, updated)
+        for code, close, price, updated in conn.execute(
+            f'SELECT ts_code, "close", next_day_price, next_day_updated_at '
+            f'FROM "{DB_TABLE}" WHERE trade_date = ?',
+            (D1,),
+        )
+    }
+    conn.close()
+    assert rows["600000.SH"] == (10.0, 11.0, "2026-11-19 10:30:00")
+    assert rows["600001.SH"] == (10.0, 9.5, "2026-11-19 10:30:00")
+    assert rows["600002.SH"] == (None, None, None)
+
+
+def test_replay_before_0915_writes_nothing(monkeypatch, tmp_path):
+    """回放 09:15 前不落库（与 live 一致，避免把竞价前的价格当收盘价）。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_pool(path, ["600000.SH"])
+    cache = _Cache({"600000.SH": _snap(10.0, 11.0, time="09:10:00")}, latest="09:10:00")
+    _patch_replay(monkeypatch, cache)
+
+    assert prev_pool.metrics(D, TABLE) is None
+    conn = sqlite3.connect(path)
+    assert conn.execute(
+        f'SELECT COUNT(*) FROM "{DB_TABLE}" '
+        'WHERE next_day_price IS NOT NULL OR "close" IS NOT NULL'
+    ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_replay_date_switch_clears_caches(monkeypatch, tmp_path):
+    """回放日切换时清掉池子/落库节流缓存，避免把上一天的价格写错表。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_pool(path, ["600000.SH"])
+    cache = _Cache({"600000.SH": _snap(10.0, 11.0, time="10:30:00")}, latest="10:30:00")
+    _patch_replay(monkeypatch, cache)
+    prev_pool._last_replay_date = "20261118"  # 模拟上一个回放日
+    prev_pool._last_persist[(TABLE, D1)] = "10:30"  # 上一回放已写过 10:30
+    prev_pool._pool_cache[(TABLE, D1)] = ("600000.SH",)
+
+    assert prev_pool.metrics(D, TABLE)["avg_pct"] == 10.0
+    assert prev_pool._last_persist == {(TABLE, D1): "10:30"}  # 删掉旧节流后重新写入
+    conn = sqlite3.connect(path)
+    assert conn.execute(
+        f'SELECT COUNT(*) FROM "{DB_TABLE}" WHERE next_day_price IS NOT NULL'
+    ).fetchone()[0] == 1
+    conn.close()
 
 
 def test_historical_reads_stored_values(monkeypatch, tmp_path):

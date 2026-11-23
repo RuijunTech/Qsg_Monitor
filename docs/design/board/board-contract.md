@@ -222,15 +222,20 @@ DELETE FROM user_strategy_snapshot WHERE trade_date = '20260915';
   `consecutive_auction` / `consecutive_intraday` / `tipping_mode` / `capacity_mode`）的**全量** `ts_code`；
   不套用 D-1 的展示门槛/latch/冻结集，也不含 `user_strategy`。
 - **收益**：`(D 最新价 − D-1 收盘价) / D-1 收盘价`。
-  - live：`tick.price / tick.pre_close`（`pre_close` 即 D-1 收盘，交易所口径）；
-  - 历史/回放：读 D-1 行上的 3 列。
+  - live / 回放：`tick.price / tick.pre_close`（`pre_close` 即 D-1 收盘，交易所口径）；
+  - 其它历史日：读 D-1 行上的 3 列。
 - **存储（不建新表）**：6 张表各 3 列，写在 **D-1 行**：
   - `"close"`：D-1 收盘价；live 从 09:15 首个 tick 写一次（`COALESCE` 不覆盖）；
   - `next_day_price`：D 最新价；live 从 **09:25** 起每分钟写；
   - `next_day_updated_at`：该价格时间（`YYYY-MM-DD HH:MM:SS`）。
 - **展示**：09:25 起；每张表表头 `昨日池今日 +1.83%`（2 位小数、涨红跌绿、无数据 `-`）；
   停牌/无 tick 剔除，不做有效数展示。
-- **历史/回放**：读最后落库值（回放 09:25 前仍显示 `-`）；**回放中显示的是当日最终值**，不是回放时点值。
+- **历史**：只读落库值，不走 tick 口径。
+- **回放**：与 live 同口径——`tick_cache` 的时间就是回放时钟，`close` 从 09:15、
+  `next_day_price` 从 **09:25** 起按分钟写到 **D-1 行**，因此**被回放过的历史日会被补齐**；
+  回放中显示的是**回放时点值**（放完即当日最终值，提前中断则停在中断时点），09:25 前仍显示 `-`；
+  回放日切换时清空池子/落库节流缓存，避免把上一天的价格写进错误的表。
+  `source` 仍返回 `live`（tick 口径）。
 - **回退**：某表 D-1 行**没有任何** `next_day_price` 时，按 `kline_bar` 两日最后一根 1min bar 的
   `close` 现算（`close`=D-1 bar close，`next_day_price`=D bar close，`source="kline"`，不复权口径）；
   开关 `PREV_POOL_KL_FALLBACK`（默认开）；kline 只覆盖 20260909 起。

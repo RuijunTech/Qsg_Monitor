@@ -11,7 +11,9 @@
   - ``next_day_price``：D 最新价（live 每分钟写；回退取 kline_bar D 最后一根 close）
   - ``next_day_updated_at``：该价格的时间（`YYYY-MM-DD HH:MM:SS`）
 - live：`close` 从 09:15 首个 tick 写一次；`next_day_price` 从 **09:25** 起每分钟写；
-- 历史/回放：读最后落库值；整表没有任何 `next_day_price` 时，允许按 kline_bar 回算
+- 回放：与 live 同一口径——``tick_cache`` 的时间就是回放时钟，同样按分钟把 `close` /
+  `next_day_price` 写到 D-1 行（被回放过的历史日因此被补齐）；
+- 历史：读最后落库值；整表没有任何 `next_day_price` 时，允许按 kline_bar 回算
   （``PREV_POOL_KL_FALLBACK``，默认开；不复权口径）；
 - 停牌/无 tick：剔除出均值；无有效样本 → ``None``（前端显示 ``-``）。
 
@@ -58,6 +60,7 @@ _hist_cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
 _last_persist: dict[tuple[str, str], str] = {}
 _live_latest: dict[tuple[str, str], dict[str, Any] | None] = {}
 _last_live_date = ""
+_last_replay_date = ""
 
 
 def _now() -> datetime:
@@ -156,15 +159,46 @@ def pool_codes(table_id: str, prev_date: str) -> tuple[str, ...]:
     return codes
 
 
-def _is_live(trade_date: str) -> bool:
-    """live：signal_ingest 非 replay，且看板日期就是日历今天。"""
+def _mode() -> str:
+    """当前行情模式：``live`` / ``replay``（无信号链路时按 live）。"""
     from .. import state as app_state
 
     sig = getattr(app_state, "signal_ingest", None)
-    mode = getattr(sig, "mode", "") or "live"
-    if mode == "replay":
+    return getattr(sig, "mode", "") or "live"
+
+
+def _is_replay() -> bool:
+    return _mode() == "replay"
+
+
+def _is_live(trade_date: str) -> bool:
+    """live：signal_ingest 非 replay，且看板日期就是日历今天。"""
+    if _is_replay():
         return False
     return trade_date == _today()
+
+
+def _replay_date() -> str:
+    """回放交易日（与 `sources.panels_trade_date()` / 快照落库日期一致）。"""
+    from .. import state as app_state
+
+    sig = getattr(app_state, "signal_ingest", None)
+    return str(getattr(sig, "date", "") or "") or sources.panels_trade_date()
+
+
+def _session_date() -> str:
+    """当前会话交易日：回放取回放日，实盘取日历今天。"""
+    return _replay_date() if _is_replay() else _today()
+
+
+def _in_session(trade_date: str) -> bool:
+    """该日期是否就是当前会话日——只有会话日才用 tick 口径算并落库。
+
+    live 会话日=日历今天，回放会话日=回放日；其它历史日只读落库值。
+    """
+    if _is_live(trade_date):
+        return True
+    return _is_replay() and trade_date == _replay_date()
 
 
 def _replay_clock_ok() -> bool:
@@ -205,6 +239,30 @@ def _guard_live_date(trade_date: str) -> bool:
         except Exception:  # noqa: BLE001
             logger.warning("prev_pool: tick_cache 重置失败")
         return False
+    return True
+
+
+def _reset_session_caches() -> None:
+    """会话切换（回放日变化）时清进程内缓存，避免把上一天的价格写进错误的表。"""
+    with _lock:
+        _pool_cache.clear()
+        _live_latest.clear()
+        _last_persist.clear()
+        _hist_cache.clear()
+
+
+def _guard_replay_date(trade_date: str) -> bool:
+    """回放跨日守卫：回放日变化时清缓存（tick_cache 由回放端自己重置）。"""
+    global _last_replay_date
+
+    with _lock:
+        previous = _last_replay_date
+        _last_replay_date = trade_date
+    if previous and previous != trade_date:
+        logger.info(
+            "prev_pool: 回放日切换（%s → %s），清空池子/落库节流缓存", previous, trade_date
+        )
+        _reset_session_caches()
     return True
 
 
@@ -264,8 +322,15 @@ def _persist_minute(
 
 
 def _live_metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
-    """live：从 tick_cache 实时算；09:15 写 close，09:25 起写/算 next_day_price。"""
-    if not _guard_live_date(trade_date):
+    """从 tick_cache 实时算；09:15 写 close，09:25 起写/算 next_day_price。
+
+    live 与回放同一口径：回放时 ``tick_cache`` 的时间就是回放时钟，同样把
+    ``close`` / ``next_day_price`` 按分钟写到 D-1 行，回放过的历史日因此被补齐。
+    """
+    if _is_replay():
+        if not _guard_replay_date(trade_date):
+            return None
+    elif not _guard_live_date(trade_date):
         return None
 
     from ..market import state as market_state
@@ -423,16 +488,8 @@ LIVE_INTERVAL_S = 0.5
 _MISSING = object()
 
 
-def _refresh_live(date: str) -> None:
-    """live 后台任务一拍：6 张表各算一次，写入 latest 缓存（并节流落库）。"""
-    from .. import state as app_state
-
-    sig = getattr(app_state, "signal_ingest", None)
-    mode = getattr(sig, "mode", "") or "live"
-    with _lock:
-        if mode == "replay":
-            _live_latest.clear()
-            return
+def _refresh_session(date: str) -> None:
+    """后台任务一拍（live/回放通用）：6 张表各算一次，写入 latest 缓存（并节流落库）。"""
     for table_id in TABLES:
         key = (date, table_id)
         try:
@@ -447,17 +504,17 @@ def _refresh_live(date: str) -> None:
 
 
 async def watch_forever() -> None:
-    """live 后台任务：独立于看板订阅者，保证历史数据一定被写入。"""
-    logger.info("prev_pool: live 任务启动（间隔 %.1fs）", LIVE_INTERVAL_S)
+    """live/回放后台任务：独立于看板订阅者，保证会话日数据一定被写入。"""
+    logger.info("prev_pool: 后台任务启动（间隔 %.1fs）", LIVE_INTERVAL_S)
     try:
         while True:
             await asyncio.sleep(LIVE_INTERVAL_S)
             try:
-                _refresh_live(_today())
+                _refresh_session(_session_date())
             except Exception:  # noqa: BLE001
-                logger.warning("prev_pool: live 任务本拍失败", exc_info=True)
+                logger.warning("prev_pool: 后台任务本拍失败", exc_info=True)
     except asyncio.CancelledError:
-        logger.info("prev_pool: live 任务停止")
+        logger.info("prev_pool: 后台任务停止")
         raise
 
 
@@ -469,7 +526,7 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
     if not prev_date:
         return None
 
-    if _is_live(trade_date):
+    if _in_session(trade_date):
         key = (trade_date, table_id)
         with _lock:
             cached = _live_latest[key] if key in _live_latest else _MISSING
@@ -507,7 +564,7 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
 
 def clear_cache() -> None:
     """清空进程内缓存（测试用）。"""
-    global _last_live_date
+    global _last_live_date, _last_replay_date
     with _lock:
         _prev_cache.clear()
         _pool_cache.clear()
@@ -515,3 +572,4 @@ def clear_cache() -> None:
         _last_persist.clear()
         _live_latest.clear()
         _last_live_date = ""
+        _last_replay_date = ""
