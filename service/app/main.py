@@ -120,6 +120,16 @@ def build_sector_engine():
         return None
 
 
+# 回放轻量消费开关：跳过报警 / 题材引擎 / 分钟 K 线聚合（详见 _consume_tick docstring）。
+# 默认关；**仅建议回放时开启**（live 会失去报警与题材推送）。
+_LIGHT_CONSUME = os.getenv("TICK_CONSUME_LIGHT", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+
 def _consume_tick(tick) -> None:
     """单个 tick 的处理：三条件报警 + market 快照缓存 + 题材引擎 + 集合竞价涨停 + K线聚合。
 
@@ -128,12 +138,21 @@ def _consume_tick(tick) -> None:
 
     热路径：10 倍速回放约 6k tick/s，所有依赖在模块级解析（原来每次调用都做
     5 次 ``from ... import``，占总 CPU 的百分之几）。
+
+    ``TICK_CONSUME_LIGHT=1`` 时跳过只服务页面之外的三个副产品（报警 / 题材引擎 /
+    分钟 K 线聚合），仅用于快速回放。保留项都不能砍：
+
+    - ``tick_cache``：prev_pool（昨日池今日）、看板行内最新价、组级四价；
+    - ``tipping_mode``：翘板模式04 的**唯一**写入路径（shm 那条不含它）；
+    - ``update_auction_limit`` / ``record_auction_snapshot``：看板竞价 3 列来自
+      ``auction_limit``（列契约见 board/columns.py）。
     """
-    try:
-        for alert in state.quote_engine.evaluate(tick):
-            state.bus.publish(alert)
-    except Exception:  # noqa: BLE001
-        pass
+    if not _LIGHT_CONSUME:
+        try:
+            for alert in state.quote_engine.evaluate(tick):
+                state.bus.publish(alert)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         market_state.tick_cache.update(tick)
     except Exception:  # noqa: BLE001
@@ -150,6 +169,8 @@ def _consume_tick(tick) -> None:
         record_auction_snapshot(tick, _current_trade_date())
     except Exception:  # noqa: BLE001
         pass
+    if _LIGHT_CONSUME:
+        return
     if sector_state.sector_engine is not None:
         try:
             sector_state.sector_engine.process(tick)
@@ -166,6 +187,10 @@ async def lifespan(app: FastAPI):
     # 0. 不可变状态库（盘前静态数据 + 盘中事件/K线）先就绪，供排查与后续 Rust 迁移对账
     #    （init 内含多模型打分的建表 + 表空 seed，D15/D28）
     init_immutable_db(immutable_db_path())
+    if _LIGHT_CONSUME:
+        logger.warning(
+            "tick: TICK_CONSUME_LIGHT=1 —— 跳过报警/题材引擎/分钟K聚合（仅回放场景使用）"
+        )
 
     # 0.05 多模型分数消费者（分数段 v2 → model_score_latest；替代旧 consumer_runtime）
     from .scoring.multi_lifecycle import shutdown_multi, startup_multi
