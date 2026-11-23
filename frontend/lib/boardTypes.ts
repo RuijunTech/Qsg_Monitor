@@ -32,6 +32,15 @@ export interface BoardColumn {
   unit?: string | null;
 }
 
+/** 昨日池今日：D-1 池子股票在 D 的等权平均涨幅。 */
+export interface BoardPrevPool {
+  avg_pct: number | null;
+  /** 数据时点（YYYY-MM-DD HH:MM:SS）。 */
+  updated_at: string | null;
+  /** live = 实时；stored = 历史落库；kline = 按日 K 回算（不复权）。 */
+  source: 'live' | 'stored' | 'kline' | string;
+}
+
 export interface BoardTableData {
   id: string;
   name: string;
@@ -39,6 +48,8 @@ export interface BoardTableData {
   seal_rate: number | null;
   count: number;
   rows: BoardRow[];
+  /** 昨日池今日；null/缺省表示无数据。 */
+  prev_pool?: BoardPrevPool | null;
 }
 
 export interface BoardGroup {

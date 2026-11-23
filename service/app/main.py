@@ -357,6 +357,10 @@ async def lifespan(app: FastAPI):
     from .board import exclusion_refresh
 
     exclusion_task = asyncio.create_task(exclusion_refresh.watch_forever(), name="board-exclusions")
+    # 昨日池今日：独立于看板订阅者的 live 落库任务（历史日靠它写库）
+    from .board import prev_pool
+
+    prev_pool_task = asyncio.create_task(prev_pool.watch_forever(), name="board-prev-pool")
     # 启动信号摄入（live 模式实时跟随）
     # 信号链路是可选的：quote-ingest 缺失/启动失败不应拖垮整个后端（看板、
     # tick 消费、回放控制仍需可用），失败时降级并记 WARNING。
@@ -374,6 +378,8 @@ async def lifespan(app: FastAPI):
     await broadcaster.stop()
     exclusion_task.cancel()
     await asyncio.gather(exclusion_task, return_exceptions=True)
+    prev_pool_task.cancel()
+    await asyncio.gather(prev_pool_task, return_exceptions=True)
     shutdown_multi()
     shutdown_scoring()
     await state.quote_control.shutdown()

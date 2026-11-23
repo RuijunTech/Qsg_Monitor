@@ -7,6 +7,7 @@ import { usePositionAdvice } from '@/lib/usePositionAdvice';
 import BoardTable, { isFallenRow, type ContentField } from '@/components/board/BoardTable';
 import BoardToolbar from '@/components/board/BoardToolbar';
 import GroupHeaderBar from '@/components/board/GroupHeaderBar';
+import { pctColor } from '@/components/board/theme';
 
 // ── 高度/宽度分派：纯 flex 布局 ──────────────────────────────────────
 // 高度：main 锁定 h-dvh → 标题/工具栏 shrink-0、组区 flex-1（唯一竖向滚动容器）。
@@ -36,6 +37,13 @@ const groupKey = (id: string, name: string) => {
 };
 
 // 固定分区：单表整行展示（空表也常显，不再按空表隐藏）。
+/** `YYYY-MM-DD HH:MM:SS` → `HH:MM`；无法解析时原样返回。 */
+function fmtUpdatedAt(value?: string | null): string {
+  if (!value) return '-';
+  const match = /^\d{4}-\d{2}-\d{2} (\d{2}:\d{2})/.exec(value);
+  return match ? match[1] : value;
+}
+
 export default function BoardPage() {
   const [ready, setReady] = useState(false);
   const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true, user_strategy: true });
@@ -85,10 +93,24 @@ export default function BoardPage() {
               const field: ContentField = group.id === 'news' ? 'news' : 'reason';
               // 表头计数 = 实际可见行数（勾选隐藏跌破行时扣除）
               const visibleCount = table.rows.filter((row) => !row.hidden && !(hideFallen && isFallenRow(row))).length;
+              // 昨日池今日：D-1 池子股票在今日的等权平均涨幅（后端 prev_pool）
+              const pp = table.prev_pool;
+              const ppText =
+                pp?.avg_pct == null
+                  ? '-'
+                  : `${pp.avg_pct > 0 ? '+' : ''}${pp.avg_pct.toFixed(2)}%`;
+              const ppTitle = pp
+                ? `昨日池今日 · 数据截至 ${fmtUpdatedAt(pp.updated_at)}${
+                    pp.source === 'kline' ? ' · 按日K回算（不复权）' : ''
+                  }`
+                : '暂无上一交易日池数据';
               return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm">
                 <div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-1.5 text-[12px] text-slate-500">
                   <span className="text-[11px] leading-4 font-medium text-slate-700">{table.name}</span>
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">{visibleCount} 只</span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4" title={ppTitle}>
+                    昨日池今日 <b className="font-normal" style={{ color: pctColor(pp?.avg_pct ?? null) }}>{ppText}</b>
+                  </span>
                 </div>
                 <BoardTable table={table} columns={data?.columns} contentField={field} hideFallen={hideFallen} />
               </div>;

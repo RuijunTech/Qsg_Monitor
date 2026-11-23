@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import groups, sources
+from . import groups, prev_pool, sources
 from .exclusions import (  # noqa: F401 - re-export：保持 `_snapshot_common.is_excluded` 等旧导入路径可用
     delisting_codes,
     derive_exclusions,
@@ -834,6 +834,13 @@ def envelope(date: str, rows_by_table: dict[str, list[dict[str, Any]]]) -> dict[
     result_groups: list[dict[str, Any]] = []
     for group_id, group_name, subtitle, table_ids in groups.GROUP_LAYOUT:
         tables = [strategy_table(table_id, rows_by_table.get(table_id, [])) for table_id in table_ids]
+        for table in tables:
+            if table["id"] in prev_pool.TABLES:
+                try:
+                    table["prev_pool"] = prev_pool.metrics(date, table["id"])
+                except Exception:  # noqa: BLE001 - 指标失败不能拖垮整帧
+                    logger.warning("board: 计算 %s 的 prev_pool 失败", table["id"], exc_info=True)
+                    table["prev_pool"] = None
         result_groups.append(
             {
                 "id": group_id,

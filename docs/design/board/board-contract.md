@@ -103,6 +103,7 @@
 | `tables[].count` | 同上 | 可见标的数 |
 | `rows[].row_id` | 各来源 ts_code | 行主键（前端选中 / K线抽屉） |
 | `rows[].hidden` | **无产出方（恒 false）** | 前端"隐藏记录"开关据此过滤；当前没有来源产出该标记，开关筛不掉任何行 |
+| `tables[].prev_pool` | `board/prev_pool.py`（D-1 六张 `*_snapshot` 全量 × D 最新价 / D-1 收盘） | 表级「**昨日池今日**」：`{avg_pct, updated_at, source}`；`avg_pct` = D 有效样本等权平均涨幅（%），无数据 `null`；`source ∈ live/stored/kline`；详见 §3.1 |
 | `rows[].news` | `events.db.title`（缺失回落 `topic_name`） | 资讯组"新闻事件"列（替代"异动原因"） |
 
 **组级「高开低收」的两条已知局限**（来自取数源 `stock_status` 的写入时机，不是实现缺陷）：
@@ -214,6 +215,29 @@ DELETE FROM user_strategy_snapshot WHERE trade_date = '20260915';
 > 2026-09-30 产品决定，取代旧规则（取 `immutable.db` 三张按日表 `MAX(trade_date) <= 今日` 的最大值）。
 
 ---
+
+### 3.1 表级「昨日池今日」（`tables[].prev_pool`）
+
+- **池子**：D-1 的 6 张 `*_snapshot` 表（`first_board_auction` / `first_board_intraday` /
+  `consecutive_auction` / `consecutive_intraday` / `tipping_mode` / `capacity_mode`）的**全量** `ts_code`；
+  不套用 D-1 的展示门槛/latch/冻结集，也不含 `user_strategy`。
+- **收益**：`(D 最新价 − D-1 收盘价) / D-1 收盘价`。
+  - live：`tick.price / tick.pre_close`（`pre_close` 即 D-1 收盘，交易所口径）；
+  - 历史/回放：读 D-1 行上的 3 列。
+- **存储（不建新表）**：6 张表各 3 列，写在 **D-1 行**：
+  - `"close"`：D-1 收盘价；live 从 09:15 首个 tick 写一次（`COALESCE` 不覆盖）；
+  - `next_day_price`：D 最新价；live 从 **09:25** 起每分钟写；
+  - `next_day_updated_at`：该价格时间（`YYYY-MM-DD HH:MM:SS`）。
+- **展示**：09:25 起；每张表表头 `昨日池今日 +1.83%`（2 位小数、涨红跌绿、无数据 `-`）；
+  停牌/无 tick 剔除，不做有效数展示。
+- **历史/回放**：读最后落库值（回放 09:25 前仍显示 `-`）；**回放中显示的是当日最终值**，不是回放时点值。
+- **回退**：某表 D-1 行**没有任何** `next_day_price` 时，按 `kline_bar` 两日最后一根 1min bar 的
+  `close` 现算（`close`=D-1 bar close，`next_day_price`=D bar close，`source="kline"`，不复权口径）；
+  开关 `PREV_POOL_KL_FALLBACK`（默认开）；kline 只覆盖 20260909 起。
+- **部分库存**：只要该表有任意一行写了 `next_day_price`，就只用库存值，缺行剔除，不混 kline 口径。
+- **live 跨日**：`prev_pool` 检测到 live 日期变化时重置 `tick_cache` 并返回 `-`；
+  live 数据源仍按启动日固定，**live 服务需按运维约定每日重启**（跨日热切换不在本需求内）。
+- **失败**：落库 best-effort（WARNING，不重试、不阻塞帧）；指标计算失败只让该表 `prev_pool=null`。
 
 ## 4. 首板竞价快照（`first_board_auction_snapshot`）
 
