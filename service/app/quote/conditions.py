@@ -10,13 +10,21 @@ PCT_CHANGE_THRESHOLD = 0.08
 
 
 class QuoteConditionEngine:
-    def __init__(self, prev_limit_up: dict[str, int] | None = None):
-        self._prev_limit_up = prev_limit_up or {}
+    def __init__(self, prev_limit_up: dict[str, object] | set[str] | None = None):
+        self._prev_limit_up: set[str] = set()
+        self.set_prev_limit_up(prev_limit_up or {})
         self._reported: dict[str, set[AlertKind]] = {}
 
-    def set_prev_limit_up(self, mapping: dict[str, int]) -> None:
-        """Update the previous-day limit-up mapping (public setter for startup wiring)."""
-        self._prev_limit_up = mapping
+    def set_prev_limit_up(self, mapping: dict[str, object] | set[str] | list[str]) -> None:
+        """设置昨日涨停集合（只关心代码是否存在，不关心板数）。
+
+        兼容旧调用：传 dict（``{ts_code: limit_times}``）时取 keys；
+        传 set/list 时直接使用。
+        """
+        if isinstance(mapping, dict):
+            self._prev_limit_up = set(mapping)
+        else:
+            self._prev_limit_up = set(mapping)
 
     def reset(self) -> None:
         self._reported = {}
@@ -36,12 +44,11 @@ class QuoteConditionEngine:
             alerts.append(QuoteAlert(code=tick.code, kind=AlertKind.OPEN_BOARD,
                                      price=tick.price, pct=pct, time=tick.time))
 
-        prev = self._prev_limit_up.get(to_ts_code(tick.code))
-        if (AlertKind.CONSECUTIVE not in reported and prev is not None
+        prev_limit_up = to_ts_code(tick.code) in self._prev_limit_up
+        if (AlertKind.CONSECUTIVE not in reported and prev_limit_up
                 and tick.upper_limit > 0 and tick.price >= tick.upper_limit):
             reported.add(AlertKind.CONSECUTIVE)
             alerts.append(QuoteAlert(code=tick.code, kind=AlertKind.CONSECUTIVE,
-                                     price=tick.price, pct=pct,
-                                     limit_times=prev + 1, time=tick.time))
+                                     price=tick.price, pct=pct, time=tick.time))
 
         return alerts

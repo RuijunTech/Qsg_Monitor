@@ -18,6 +18,9 @@ export interface BoardRow {
   auction_pct: number | null;
   auction_amount: number | null;
   hidden?: boolean | null;
+  /** 当前是否封板（`stock_status.is_sealed`；无封板事件为 false）。表头封板率按可见行自算。 */
+  is_sealed?: boolean | null;
+  /** 上一交易日涨跌幅（%，`daily[limit_date].pct_chg`）；缺失为 null。表头「昨日收益」按可见行等权平均。 */
 }
 
 /** 看板列描述（D18）：columns 响应项，驱动列序/列名/格式/排序。 */

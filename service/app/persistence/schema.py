@@ -38,6 +38,37 @@ DDL = [
         stage TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
+    # 每只股票「最近一个实际交易日是否涨停」的最新状态（跳过停牌）。
+    # 由 app.market.limit_state 维护：daily 有行=当天交易过，limit_list_d limit='U'=涨停；
+    # daily 无行=停牌/未交易，不更新，保留上次交易日的状态。
+    """CREATE TABLE IF NOT EXISTS stock_last_limit (
+        ts_code TEXT PRIMARY KEY,
+        last_trade_date TEXT,
+        is_limit_up INTEGER,
+        source TEXT NOT NULL DEFAULT 'unknown',
+        updated_at TEXT NOT NULL
+    )""",
+    # 通用同步进度（limit_state 用它记录 state_as_of / 初始化参数）。
+    """CREATE TABLE IF NOT EXISTS sync_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    # 竞价表 09:30 冻结：meta 标记该表已冻结（空列表也需要标记）+ 冻结成员。
+    """CREATE TABLE IF NOT EXISTS auction_freeze_meta (
+        trade_date TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        frozen_at TEXT NOT NULL,
+        row_count INTEGER NOT NULL,
+        PRIMARY KEY (trade_date, table_name)
+    )""",
+    """CREATE TABLE IF NOT EXISTS auction_frozen (
+        trade_date TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        ts_code TEXT NOT NULL,
+        frozen_at TEXT NOT NULL,
+        PRIMARY KEY (trade_date, table_name, ts_code)
+    )""",
     # 竞价涨停（09:25 固定）
     """CREATE TABLE IF NOT EXISTS auction_limit (
         trade_date TEXT,

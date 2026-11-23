@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from app.board import broadcast, columns, first_board_auction, sources
+from app.board import _snapshot_common, broadcast, columns, first_board_auction, sources
 from app.persistence.schema import init_immutable_db
 
 
@@ -165,9 +165,9 @@ def test_update_snapshot_uses_virtual_amount_before_match(monkeypatch, tmp_path)
 
 
 def test_update_snapshot_keeps_when_bid_falls_below_limit(monkeypatch, tmp_path):
-    """09:20 起触涨停入池后跌出涨停价不再删除（只增不删），实时列继续更新。"""
+    """09:15 起触涨停入池后跌出涨停价不再删除（只增不删），实时列继续更新。"""
     path = _db(monkeypatch, tmp_path)
-    # 09:20 触涨停 → 入池
+    # 09:15 起触涨停 → 入池
     first_board_auction.update_snapshot(
         "20260915",
         {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0,
@@ -188,27 +188,20 @@ def test_update_snapshot_keeps_when_bid_falls_below_limit(monkeypatch, tmp_path)
     assert row["amount"] == 5.8 * 800_000
 
 
-def test_auction_entry_ignores_cancellable_phase_before_0920(monkeypatch, tmp_path):
-    """09:15–09:20 可撤单阶段的"假摸板"不作为入池依据；09:20:00 起才判定。"""
+def test_auction_entry_starts_at_0915(monkeypatch, tmp_path):
+    """09:15:00 起才判定竞价入池；09:14:59 之前不判定。"""
     path = _db(monkeypatch, tmp_path)
-    fake = _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0,
-                 bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
-    first_board_auction.update_snapshot("20260915", {"600488.SH": fake})
-    assert _read(path, "20260915") == {}  # 09:16 摸板不入池
+    before = _snap(_ns(9, 14, 59), price=0.0, pre_close=5.36, amount=0.0,
+                   bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
+    first_board_auction.update_snapshot("20260915", {"600488.SH": before})
+    assert _read(path, "20260915") == {}  # 09:14:59 尚未进入竞价判定窗口
 
-    last_cancellable = _snap(_ns(9, 19, 59), price=0.0, pre_close=5.36, amount=0.0,
-                             bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
-    first_board_auction.update_snapshot("20260915", {"600488.SH": last_cancellable})
-    assert _read(path, "20260915") == {}  # 09:19:59 仍不入池
-
-    first_board_auction.update_snapshot(
-        "20260915",
-        {"600488.SH": _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0,
-                            bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)},
-    )
+    at_start = _snap(_ns(9, 15), price=0.0, pre_close=5.36, amount=0.0,
+                     bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
+    first_board_auction.update_snapshot("20260915", {"600488.SH": at_start})
     rows = _read(path, "20260915")
     assert set(rows) == {"600488.SH"}
-    assert rows["600488.SH"]["time"] == "09:20:00"  # 时间从 09:20 起算
+    assert rows["600488.SH"]["time"] == "09:15:00"
 
 
 def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_path):
@@ -246,7 +239,7 @@ def test_update_snapshot_keeps_transient_flash_at_match(monkeypatch, tmp_path):
 
 
 def test_update_snapshot_keeps_confirmed_match_at_limit(monkeypatch, tmp_path):
-    """09:20 入池、09:25 撮合价仍 ≥ 涨停价 → 保留，且冻结列用撮合口径。"""
+    """09:15 起入池、09:25 撮合价仍 ≥ 涨停价 → 保留，且冻结列用撮合口径。"""
     path = _db(monkeypatch, tmp_path)
     first_board_auction.update_snapshot(
         "20260915",
@@ -457,3 +450,77 @@ def test_envelope_group_metrics_use_day_prices_and_row_price(monkeypatch, tmp_pa
             continue
         assert group["metrics"]["open_pct"] is None
         assert group["metrics"]["close_pct"] is None
+
+
+def test_first_board_auction_time_based_seal_prob_threshold(monkeypatch, tmp_path):
+    """首板竞价：09:15–09:20 用更高门槛，09:20 后用更低门槛。"""
+    path = _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
+    monkeypatch.setattr(_snapshot_common, "AUCTION_EARLY_MIN_SEAL_PROB", 0.82)
+    monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.70)
+
+    early = _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
+    late = _snap(_ns(9, 21), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
+    first_board_auction.update_snapshot(
+        "20260915",
+        {
+            "600001.SH": early,   # 09:16, prob 0.75 -> 早盘低概率，隐藏
+            "600002.SH": early,   # 09:16, prob 0.85 -> 早盘高概率，展示
+            "600003.SH": late,    # 09:21, prob 0.65 -> 晚盘低概率，隐藏
+            "600004.SH": late,    # 09:21, prob 0.75 -> 晚盘达标，展示
+        },
+    )
+    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.75)
+    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.85)
+    _seed_seal_prob(path, "20260915", ["600003.SH"], 0.65)
+    _seed_seal_prob(path, "20260915", ["600004.SH"], 0.75)
+
+    rows = first_board_auction.build_rows("20260915")
+    assert {row["row_id"] for row in rows} == {"600002.SH", "600004.SH"}
+
+
+def test_auction_threshold_applies_to_both_auction_tables(monkeypatch):
+    monkeypatch.setattr(_snapshot_common, "AUCTION_EARLY_MIN_SEAL_PROB", 0.82)
+    monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.70)
+    for table in (
+        "first_board_auction_snapshot",
+        "consecutive_auction_snapshot",
+    ):
+        assert _snapshot_common.auction_min_seal_prob(table, "09:15:05") == 0.82
+        assert _snapshot_common.auction_min_seal_prob(table, "09:20:00") == 0.70
+    assert _snapshot_common.auction_min_seal_prob(
+        "first_board_intraday_snapshot", "09:15:05"
+    ) == _snapshot_common.MIN_SEAL_PROB
+
+
+def test_auction_freeze_at_0930_keeps_membership(monkeypatch, tmp_path):
+    """首板竞价 09:30 冻结：后续新增/分数下降都不改变展示成员。"""
+    path = _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
+    monkeypatch.setattr(_snapshot_common, "AUCTION_EARLY_MIN_SEAL_PROB", 0.82)
+    monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.70)
+
+    early = _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
+    first_board_auction.update_snapshot("20260915", {"600001.SH": early})
+    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.90)
+
+    _snapshot_common.freeze_auction_tables("20260915")
+    assert sources.load_auction_frozen(
+        "first_board_auction_snapshot", "20260915"
+    ) == frozenset({"600001.SH"})
+
+    # 冻结后：新增一只高概率票，不进入展示
+    late = _snap(_ns(9, 25), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
+    first_board_auction.update_snapshot("20260915", {"600002.SH": late})
+    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.99)
+    # 冻结成员分数跌到 0.1，仍保留
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "UPDATE strategy_score SET seal_prob = 0.1 "
+        "WHERE trade_date = '20260915' AND ts_code = '600001.SH'"
+    )
+    conn.commit()
+    conn.close()
+
+    rows = first_board_auction.build_rows("20260915")
+    assert {row["row_id"] for row in rows} == {"600001.SH"}

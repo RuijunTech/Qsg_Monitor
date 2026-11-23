@@ -49,11 +49,6 @@ def update_auction_limit(tick: Tick) -> None:
         
         # 竞价涨停判断：bid_p1 >= upper_limit 且有买单
         if tick.bid_p1 > 0 and tick.upper_limit > 0 and tick.bid_p1 >= tick.upper_limit and tick.bid_v1 > 0:
-            # 检查是否为昨日涨停（连板）
-            prev_limit_times = None
-            if ts_code in market_state.prev_limit_up:
-                prev_limit_times = market_state.prev_limit_up[ts_code].get("limit_times")
-            
             market_state.auction_limit_up[ts_code] = {
                 "ts_code": ts_code,
                 "name": market_state.stock_names.get(ts_code, tick.code),
@@ -61,7 +56,8 @@ def update_auction_limit(tick: Tick) -> None:
                 "bid_v": tick.bid_v1,
                 "upper_limit": tick.upper_limit,
                 "time": tick.time,
-                "prev_limit_times": prev_limit_times,  # None 或昨日连板数
+                # 最近实际交易日是否涨停：1/0/None（None=未知）
+                "is_limit_up": market_state.prev_limit_state.get(ts_code),
             }
         # bid_p1 跌破涨停价 → 移出
         elif ts_code in market_state.auction_limit_up and tick.bid_p1 < tick.upper_limit:

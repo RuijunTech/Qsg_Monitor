@@ -118,11 +118,41 @@ def load_for_trade_date(trade_date: str) -> None:
 
     prev = prev_trade_date(trade_date)
     if prev:
-        prev_up_times = load_prev_limit(prev)
+        # 旧链路仍需要 market_state.prev_limit_up / daily_limit（兼容接口/历史查询）。
+        load_prev_limit(prev)
+        # 首板/连板状态必须按“回放日的前一交易日”取，不能读最新表（可能是未来数据）。
+        # 快路径：stock_last_limit.state_as_of 正好等于 prev → 直接读表；
+        # 否则只读回看（含停牌 carry），不写 stock_last_limit。
         try:
-            app_state.quote_engine.set_prev_limit_up(prev_up_times)
+            from . import limit_state as limit_state_mod
+
+            table_as_of = limit_state_mod.get_meta(limit_state_mod.META_STATE_AS_OF)
+            if table_as_of == prev:
+                state_map = limit_state_mod.load_limit_up_map()
+                source = "table"
+            else:
+                state_map = limit_state_mod.build_limit_state_map(prev)
+                source = "resolver"
+            market_state.prev_limit_state = state_map
+            market_state.prev_limit_state_date = prev
+            app_state.quote_engine.set_prev_limit_up(
+                {code for code, value in state_map.items() if value == 1}
+            )
+            logger.info(
+                "context: 首板/连板状态 as_of=%s 来源=%s 数量=%d 涨停=%d",
+                prev,
+                source,
+                len(state_map),
+                sum(1 for value in state_map.values() if value == 1),
+            )
         except Exception:  # noqa: BLE001
-            logger.warning("context: 写入 quote_engine 连板集合失败")
+            logger.exception("context: 首板/连板状态加载失败，按 unknown 处理")
+            market_state.prev_limit_state = {}
+            market_state.prev_limit_state_date = ""
+            try:
+                app_state.quote_engine.set_prev_limit_up(set())
+            except Exception:  # noqa: BLE001
+                pass
         _persist_daily_limit(trade_date)
 
     _rebuild_sector_engine(trade_date)

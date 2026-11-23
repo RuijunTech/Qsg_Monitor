@@ -42,5 +42,6 @@ class QuoteAlert(BaseModel):
     kind: AlertKind
     price: float
     pct: float
+    # @deprecated 首板/连板只存二值状态，不再输出板数；保留字段兼容旧前端。
     limit_times: int = 0
     time: str

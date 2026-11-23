@@ -83,12 +83,51 @@ def fetch_stock_basic() -> list[dict]:
     return _call("stock_basic", {"list_status": "L"}, STOCK_BASIC_FIELDS)
 
 
+def fetch_stock_basic_listed() -> list[dict]:
+    """全市场当前上市 A 股（含停牌；带 list_date/delist_date）。
+
+    用于 limit_state 初始化：`list_date > as_of` 的股票视为「尚未上市」。
+    注意 ``stock_basic`` 默认只返回 ``list_status='L'``，不含已退市股票。
+    """
+    return _call(
+        "stock_basic",
+        {"list_status": "L"},
+        "ts_code,name,list_date,delist_date",
+    )
+
+
 def fetch_daily_close(trade_date: str) -> list[dict]:
     """某交易日全市场日线收盘与昨收（``daily`` 的 close/pre_close）。
 
     供看板「昨日池今日」的历史回退使用：一次请求覆盖全市场，比逐股 kline 扫描快。
     """
     return _call("daily", {"trade_date": trade_date}, "ts_code,close,pre_close")
+
+
+def fetch_daily_codes(trade_date: str) -> list[dict]:
+    """某交易日实际有行情的股票（daily）。停牌/未上市股票不会返回。"""
+    return _call("daily", {"trade_date": trade_date}, "ts_code")
+
+
+def fetch_limit_up_codes(trade_date: str) -> list[dict]:
+    """某交易日涨跌停列表的 ts_code + limit（limit_list_d）。"""
+    return _call("limit_list_d", {"trade_date": trade_date}, "ts_code,limit")
+
+
+def fetch_trade_dates(start_date: str, end_date: str) -> list[str]:
+    """[start_date, end_date] 内的交易日（YYYYMMDD，降序）。"""
+    rows = _call(
+        "trade_cal",
+        {
+            "exchange": "SSE",
+            "start_date": start_date,
+            "end_date": end_date,
+            "is_open": "1",
+        },
+        "cal_date",
+    )
+    return sorted((str(row["cal_date"]) for row in rows), reverse=True)
+
 
 def fetch_limit_list_ths(trade_date: str) -> list[dict]:
     """同花顺涨停池（limit_list_ths），用于异动原因 lu_desc。"""

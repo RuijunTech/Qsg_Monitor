@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from app.board import broadcast, columns, consecutive_intraday, sources
+from app.board import _snapshot_common, broadcast, columns, consecutive_intraday, sources
 from app.persistence.schema import init_immutable_db
 
 
@@ -128,3 +128,24 @@ def test_build_panels_merges_consecutive_intraday(monkeypatch, tmp_path):
     assert set(columns.FIELDS) <= set(row)
     assert row["time"] == "10:00:00"
     assert row["auction_pct"] is None and row["auction_amount"] is None
+
+
+def test_consecutive_intraday_uses_080_entry_threshold(monkeypatch, tmp_path):
+    """连板盘中：新进列表要求 seal_prob >= 0.82。"""
+    path = _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
+    monkeypatch.setattr(_snapshot_common, "INTRADAY_MIN_SEAL_PROB", 0.82)
+    _seed_daily_limit(path, "20260915", {"600001.SH": 1, "600002.SH": 1})
+
+    consecutive_intraday.update_snapshot(
+        "20260915",
+        {
+            "600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0),
+            "600002.SH": _snap(_ns(10, 1), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0),
+        },
+    )
+    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.81)
+    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.83)
+
+    rows = consecutive_intraday.build_rows("20260915")
+    assert {row["row_id"] for row in rows} == {"600002.SH"}

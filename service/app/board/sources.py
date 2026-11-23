@@ -132,6 +132,8 @@ class BoardFacts:
     name: str = ""
     # 盘前（Tushare limit_list_d / daily_basic / stock_basic）
     prev_limit_times: int = 0
+    # 首板/连板判定：最近实际交易日是否涨停（1/0/None）
+    prev_limit_up: int | None = 0
     prev_limit_type: str = ""
     prev_close: float | None = None
     float_mv: float | None = None  # 元
@@ -389,6 +391,103 @@ def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
         }
         for ts, meta in market_state.prev_limit_up.items()
     }
+
+
+class _DefaultZeroMap(dict[str, int | None]):
+    """历史回放回退：缺失股票按 0（未涨停）处理，而不是 None。"""
+
+    def get(self, key: str, default: int | None = None) -> int | None:
+        return super().get(key, 0 if default is None else default)
+
+
+@_scope_cached
+def load_limit_state(trade_date: str) -> dict[str, int | None]:
+    """首板/连板判定的二值状态：``{ts_code: 1 | 0 | None}``。
+
+    - 内存中有 ``market_state.prev_limit_state``（live 由 stock_last_limit 装载，
+      replay 由 load_for_trade_date 派生）→ 直接使用。
+    - 内存为空且是历史/回放日期 → 回退旧的 ``daily_limit`` 语义：
+      有 U 行=1，其余（含缺失/ D / Z）=0。
+    - 内存为空且是今日 → 返回空 map（unknown），避免数据未就绪时误判首板。
+
+    历史回退返回 ``defaultdict(int)``：缺失股票按 0 处理，与旧版
+    ``limit_times`` 缺失=0 的口径一致；live 表则包含全市场行，缺失=unknown。
+    """
+    from ..market import state as market_state
+
+    if market_state.prev_limit_state and market_state.prev_limit_state_date:
+        return market_state.prev_limit_state
+    if trade_date == today():
+        return {}
+
+    result: dict[str, int | None] = _DefaultZeroMap()
+    for code, row in load_prev_limit(trade_date).items():
+        result[code] = 1 if row.get("limit_type") == "U" else 0
+    return result
+
+
+@_read_cached
+def _auction_freeze_meta(table: str, trade_date: str) -> bool:
+    rows = _select(
+        "auction_freeze_meta",
+        "row_count",
+        "trade_date = ? AND table_name = ?",
+        (trade_date, table),
+    )
+    return bool(rows)
+
+
+@_read_cached
+def _auction_frozen_codes(table: str, trade_date: str) -> frozenset[str]:
+    rows = _select(
+        "auction_frozen",
+        "ts_code",
+        "trade_date = ? AND table_name = ?",
+        (trade_date, table),
+    )
+    return frozenset(str(row["ts_code"]) for row in rows)
+
+
+@_scope_cached
+def load_auction_frozen(table: str, trade_date: str) -> frozenset[str] | None:
+    """竞价表 09:30 冻结成员；未冻结返回 None（空集合=已冻结且为空）。"""
+    if not _auction_freeze_meta(table, trade_date):
+        return None
+    return _auction_frozen_codes(table, trade_date)
+
+
+def save_auction_frozen(
+    table: str,
+    trade_date: str,
+    codes: Iterable[str],
+) -> int:
+    """写入竞价表冻结成员（幂等：同 (table, trade_date) 整体替换）。"""
+    code_list = sorted({str(code) for code in codes if code})
+    now = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    conn = sqlite3.connect(immutable_db_path(), timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM auction_frozen WHERE trade_date = ? AND table_name = ?",
+                (trade_date, table),
+            )
+            conn.executemany(
+                "INSERT INTO auction_frozen (trade_date, table_name, ts_code, frozen_at) "
+                "VALUES (?, ?, ?, ?)",
+                [(trade_date, table, code, now) for code in code_list],
+            )
+            conn.execute(
+                "INSERT INTO auction_freeze_meta "
+                "(trade_date, table_name, frozen_at, row_count) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(trade_date, table_name) DO UPDATE SET "
+                "frozen_at=excluded.frozen_at, row_count=excluded.row_count",
+                (trade_date, table, now, len(code_list)),
+            )
+    finally:
+        conn.close()
+    invalidate_board_reads()
+    return len(code_list)
 
 
 @_read_cached
@@ -1181,6 +1280,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
     """汇总当日全部看板事实（关注集合内，逐列取数）。"""
     live = trade_date == today()
     prev_limit = load_prev_limit(trade_date)
+    limit_state = load_limit_state(trade_date)
     names = load_names(trade_date)
     lu_desc = load_lu_desc()
     auction = load_auction(trade_date)
@@ -1211,6 +1311,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
             _build_facts(
                 ts_code,
                 prev_limit,
+                limit_state,
                 names,
                 lu_desc,
                 auction,
@@ -1230,6 +1331,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
 def _build_facts(
     ts_code: str,
     prev_limit: dict[str, dict[str, Any]],
+    limit_state: dict[str, int | None],
     names: dict[str, str],
     lu_desc: dict[str, str],
     auction: dict[str, dict[str, Any]],
@@ -1296,6 +1398,7 @@ def _build_facts(
         code=ts_code.split(".")[0],
         name=names.get(ts_code) or str(prev.get("name") or "") or ts_code.split(".")[0],
         prev_limit_times=_int(prev.get("limit_times")),
+        prev_limit_up=limit_state.get(ts_code),
         prev_limit_type=str(prev.get("limit_type") or ""),
         prev_close=_first(snap.get("pre_close"), (day_prices.get(ts_code) or {}).get("pre_close"), seal.get("pre_close"), prev.get("close")),
         float_mv=float_mv.get(ts_code),

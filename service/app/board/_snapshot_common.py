@@ -41,9 +41,8 @@ AUCTION_END_NS = (9 * 3600 + 30 * 60) * 1_000_000_000
 AUCTION_MATCH_NS = (9 * 3600 + 25 * 60) * 1_000_000_000
 
 
-# 09:20:00 起才判定竞价入池：09:15–09:20 允许撤单，虚拟撮合价频繁「假摸板」，
-# 该阶段的触板不作为入池依据（2026-11-06 决策）。
-AUCTION_ENTRY_START_NS = (9 * 3600 + 20 * 60) * 1_000_000_000
+# 09:15:00 起判定竞价入池：与集合竞价窗口起点一致。
+AUCTION_ENTRY_START_NS = (9 * 3600 + 15 * 60) * 1_000_000_000
 # 竞价窗口（与 `/market` 的 is_auction 口径一致）：09:15–09:30 开盘竞价、14:57–15:00 收盘竞价
 AUCTION_RANGES_SEC = (
     (9 * 3600 + 15 * 60, 9 * 3600 + 30 * 60),
@@ -56,6 +55,32 @@ READ_COLUMNS = "ts_code, time, pct_chg, amount, price, auction_pct, auction_amou
 # 展示门槛：只有封板概率（seal_prob，[0,1]）>= 该值的行才进看板。
 # 翘板模式除外——其池规则是「触板未封」，与封板概率门槛天然冲突（见 SEAL_PROB_EXEMPT_TABLES）。
 MIN_SEAL_PROB = float(os.getenv("BOARD_MIN_SEAL_PROB", "0.75"))
+
+# 竞价表（首板竞价01 / 连板竞价05）按“首次入池时间”分档设置封板概率门槛：
+#   09:15–09:20 属早盘虚拟撮合，噪音大 → 更高门槛；
+#   >=09:20 后撮合更接近真实 → 放宽。
+# 阈值可用环境变量调整，不重启代码即可改配置（重启进程生效）。
+# 新变量名：BOARD_AUCTION_*；旧的 BOARD_FIRST_AUCTION_* 仍兼容。
+AUCTION_TABLES: frozenset[str] = frozenset(
+    {"first_board_auction_snapshot", "consecutive_auction_snapshot"}
+)
+AUCTION_EARLY_CUTOFF = "09:20:00"
+AUCTION_EARLY_MIN_SEAL_PROB = float(
+    os.getenv("BOARD_AUCTION_EARLY_MIN_SEAL_PROB")
+    or os.getenv("BOARD_FIRST_AUCTION_EARLY_MIN_SEAL_PROB", "0.82")
+)
+AUCTION_LATE_MIN_SEAL_PROB = float(
+    os.getenv("BOARD_AUCTION_LATE_MIN_SEAL_PROB")
+    or os.getenv("BOARD_FIRST_AUCTION_LATE_MIN_SEAL_PROB", "0.70")
+)
+
+# 盘中表（首板盘中03 / 连板盘中06）：新进看板要求更高封板概率。
+INTRADAY_TABLES: frozenset[str] = frozenset(
+    {"first_board_intraday_snapshot", "consecutive_intraday_snapshot"}
+)
+INTRADAY_MIN_SEAL_PROB = float(os.getenv("BOARD_INTRADAY_MIN_SEAL_PROB", "0.82"))
+
+
 # 固定来源表（用户策略）不走口径：表里有什么就展示什么（写入链路待接口），无封板概率门槛。
 SEAL_PROB_EXEMPT_TABLES: frozenset[str] = frozenset({"tipping_mode_snapshot", "user_strategy_snapshot"})
 # 已入板记档（latch，2026-10-19）：门槛只决定「能不能**新进**看板」，
@@ -187,7 +212,7 @@ class SnapshotBatch:
         "trade_date",
         "rows",
         "_conn",
-        "_prev_limit",
+        "_limit_state",
         "_existing",
         "_float_mv",
         "_prev_amount",
@@ -197,7 +222,7 @@ class SnapshotBatch:
         self.trade_date = trade_date
         self.rows = rows
         self._conn: sqlite3.Connection | None = None
-        self._prev_limit: dict[str, Any] | None = None
+        self._limit_state: dict[str, int | None] | None = None
         self._existing: dict[str, set[str]] = {}
         self._float_mv: dict[str, float] | None = None
         self._prev_amount: dict[str, float] | None = None
@@ -209,11 +234,11 @@ class SnapshotBatch:
         return self._conn
 
     @property
-    def prev_limit(self) -> dict[str, Any]:
-        """昨日涨停（`limit_times`）—— 5 张表共用，只查一次。"""
-        if self._prev_limit is None:
-            self._prev_limit = sources.load_prev_limit(self.trade_date)
-        return self._prev_limit
+    def limit_state(self) -> dict[str, int | None]:
+        """首板/连板二值状态（最近实际交易日是否涨停）—— 5 张表共用，只查一次。"""
+        if self._limit_state is None:
+            self._limit_state = sources.load_limit_state(self.trade_date)
+        return self._limit_state
 
     @property
     def float_mv(self) -> dict[str, float]:
@@ -363,14 +388,15 @@ def write_auction_snapshot(
     eligible: Any,
     align_price: bool = False,
 ) -> int:
-    """竞价类快照表写入：**只增不删**——`[09:20, 09:30)` 内触到一次涨停即永久留表。
+    """竞价类快照表写入：**只增不删**——`[09:15, 09:30)` 内触到一次涨停即永久留表。
 
-    ``eligible(limit_times) -> bool`` 是各表自己的"昨日"池判据（首板 `== 0` / 连板 `>= 1`）。
-    统一判定窗口 `[09:20, 09:30)`（09:15–09:20 可撤单，虚拟撮合价频繁假摸板，不判定入池），
+    ``eligible(is_limit_up) -> bool`` 是各表自己的"昨日"池判据（首板 `== 0` / 连板 `== 1`；
+    ``None``=未知，两边都不进）。
+    统一判定窗口 `[09:15, 09:30)`，与集合竞价窗口起点一致。
     有效价：`<09:25` 用虚拟撮合价 `bid_p1`（无撮合价），
     `[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）；取到一次 `>= 涨停价` 即入池。
 
-    - `09:20–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
+    - `09:15–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
       累计成交额恒 0）；
     - `09:25–09:30`：仍可新增（用撮合价判定）；对**所有已入表行**把冻结列
       `auction_pct/auction_amount` 更新为**09:25 撮合价 / 真实累计成交额**（即使其
@@ -386,7 +412,7 @@ def write_auction_snapshot(
     batch, owned = coerce_batch(trade_date, snapshots)
     written = 0
     try:
-        prev_limit = batch.prev_limit
+        limit_state = batch.limit_state
         conn = batch.conn
         existing = batch.existing(table)
         end_ns = AUCTION_END_NS
@@ -395,7 +421,7 @@ def write_auction_snapshot(
             if not known and tick_ns >= end_ns:
                 continue  # >=09:30 名单冻结：名单外的票一律不新增
             if not known and tick_ns < AUCTION_ENTRY_START_NS:
-                continue  # 09:15–09:20 可撤单：假摸板不入池
+                continue  # 09:15 前不判定竞价入池
             if tick_ns < end_ns:
                 eff_price, auction_pct, row_amount = auction_fields(
                     tick_ns, price, pre_close, bid_p1, bid_v1, amount
@@ -408,14 +434,14 @@ def write_auction_snapshot(
                 and eff_price
                 and eff_price > 0
                 and eff_price >= upper_limit
-                and eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
+                and eligible(limit_state.get(ts_code))
             ):
                 continue  # 只增不删：仅「触到涨停」的票入池
             shown_price = (
                 aligned_price_of(tick_ns, price, bid_p1) if align_price else price
             )  # #11 最新价
             if tick_ns < end_ns:
-                # 09:20–09:30：写入/更新实时列 + 冻结列（冻结列 09:25 后定稿为撮合口径）
+                # 09:15–09:30：写入/更新实时列 + 冻结列（冻结列 09:25 后定稿为撮合口径）
                 conn.execute(
                     f"INSERT INTO {table} "
                     "(trade_date, ts_code, time, pct_chg, amount, price, auction_pct, auction_amount) "
@@ -466,7 +492,7 @@ def write_intraday_snapshot(
     batch, owned = coerce_batch(trade_date, snapshots)
     written = 0
     try:
-        prev_limit = batch.prev_limit
+        limit_state = batch.limit_state
         conn = batch.conn
         existing = batch.existing(table)
         end_ns = AUCTION_END_NS
@@ -480,7 +506,7 @@ def write_intraday_snapshot(
                 upper_limit
                 and upper_limit > 0
                 and price >= upper_limit
-                and eligible(int_(prev_limit.get(ts_code, {}).get("limit_times")))
+                and eligible(limit_state.get(ts_code))
             )
             if not known and not qualifies:
                 # 名单外：只有「此刻价 ≥ 涨停价」才可能入池（榜单外绝大多数票在此丢弃）
@@ -651,6 +677,64 @@ def reset_admitted_cache() -> None:
         _admitted.clear()
 
 
+def auction_min_seal_prob(table: str, row_time: Any) -> float:
+    """竞价表按首次入池时间返回封板概率门槛；其它表用全局 MIN_SEAL_PROB。
+
+    适用于 ``first_board_auction_snapshot`` 与 ``consecutive_auction_snapshot``：
+
+    - time < 09:20:00 → ``BOARD_AUCTION_EARLY_MIN_SEAL_PROB``（默认 0.82）
+    - time >= 09:20:00 或缺失 → ``BOARD_AUCTION_LATE_MIN_SEAL_PROB``（默认 0.70）
+    """
+    if table not in AUCTION_TABLES:
+        return MIN_SEAL_PROB
+    text = str(row_time or "")
+    if text and text < AUCTION_EARLY_CUTOFF:
+        return AUCTION_EARLY_MIN_SEAL_PROB
+    return AUCTION_LATE_MIN_SEAL_PROB
+
+
+def min_seal_prob_for(table: str, row_time: Any) -> float:
+    """按表类型返回封板概率准入门槛。
+
+    - 竞价表（首板竞价/连板竞价）：按首次入池时间分档（0.82 / 0.70）
+    - 盘中表（首板盘中/连板盘中）：固定 ``BOARD_INTRADAY_MIN_SEAL_PROB``（默认 0.82）
+    - 其它表：``BOARD_MIN_SEAL_PROB``（默认 0.75）
+    """
+    if table in AUCTION_TABLES:
+        return auction_min_seal_prob(table, row_time)
+    if table in INTRADAY_TABLES:
+        return INTRADAY_MIN_SEAL_PROB
+    return MIN_SEAL_PROB
+
+
+def freeze_auction_tables(trade_date: str) -> dict[str, int]:
+    """09:30 冻结两张竞价表的展示成员（幂等；已冻结的表跳过）。
+
+    冻结的是“当时可见的 row_id 集合”，不是快照表所有行。冻结后：
+    - 不再按后续 seal_prob 增减成员（09:25 后的分数不再影响竞价列表）
+    - 空列表也会写 meta，表示该表已冻结且为空
+    """
+    from . import consecutive_auction, first_board_auction
+
+    result: dict[str, int] = {}
+    for table, builder in (
+        (first_board_auction.TABLE, first_board_auction),
+        (consecutive_auction.TABLE, consecutive_auction),
+    ):
+        if sources.load_auction_frozen(table, trade_date) is not None:
+            continue
+        rows = builder.build_rows(trade_date)
+        codes = [str(row["row_id"]) for row in rows if row.get("row_id")]
+        result[table] = sources.save_auction_frozen(table, trade_date, codes)
+        logger.info(
+            "board: 竞价表 09:30 冻结 table=%s date=%s rows=%d",
+            table,
+            trade_date,
+            len(codes),
+        )
+    return result
+
+
 def build_rows(
     table: str,
     trade_date: str,
@@ -669,6 +753,10 @@ def build_rows(
         for row in sources._select(table, READ_COLUMNS, "trade_date = ?", (trade_date,))
         if not is_excluded(str(row["ts_code"]), trade_date, st, delisting)
     ]
+    # 竞价表 09:30 冻结后只展示冻结成员；不再按后续 seal_prob 增减。
+    frozen = sources.load_auction_frozen(table, trade_date) if table in AUCTION_TABLES else None
+    if frozen is not None:
+        rows = [row for row in rows if str(row["ts_code"]) in frozen]
     if not rows:
         return []
     names = sources.load_names(trade_date)
@@ -687,13 +775,17 @@ def build_rows(
     # ts_code 补一次 daily_basic（只补市值/股本，不回写 HistCache，不影响打分）。
     float_mv, float_shares = sources.with_float_fallback(float_mv, float_shares, codes)
     events = sources.load_event_contexts(codes)
+    # 行级「当前是否封板」：stock_status.is_sealed（首封/回封=1，炸板=0）。
+    # 无行 = 当日没产生过封板事件 = 未封。只供前端算表头封板率，不做后端预聚合。
+    seal_status = sources.load_seal_status(trade_date)
     manual_topics = sources.load_manual_topics()
     # 同花顺兜底是「当前」板块归属，历史日期不适用（避免把今天的题材贴到旧帧上）。
     fallback_topics = (
         sources.load_fallback_topics(codes) if trade_date == sources.today() else {}
     )
-    # 已入板记档：门槛只决定「能不能新进」，已展示过的不再因跌破门槛而消失
-    latch = table not in SEAL_PROB_EXEMPT_TABLES
+    # 已入板记档：门槛只决定「能不能新进」，已展示过的不再因跌破门槛而消失。
+    # 竞价表一旦 09:30 冻结，成员固定，不再走门槛/latch。
+    latch = table not in SEAL_PROB_EXEMPT_TABLES and frozen is None
     admitted = admitted_codes(table, trade_date) if latch else frozenset()
     newly_admitted: list[str] = []
 
@@ -708,7 +800,8 @@ def build_rows(
         seal_prob = number(model_values.get(admission_key or "limit_up_v1.seal_prob"))
         if seal_prob is None:
             seal_prob = number(score.get("seal_prob"))
-        if latch and (seal_prob is None or seal_prob < MIN_SEAL_PROB) and ts_code not in admitted:
+        min_seal_prob = min_seal_prob_for(table, row["time"])
+        if latch and (seal_prob is None or seal_prob < min_seal_prob) and ts_code not in admitted:
             # 无封板概率（尚未出分）或低于门槛，且从未上过看板 → 不出现在看板。
             continue
         if latch and ts_code not in admitted:
@@ -758,6 +851,8 @@ def build_rows(
                 "auction_pct": auction_pct,
                 "auction_amount": auction_amount,
                 "hidden": False,
+                # 当前仍封（炸板后回落为 False）；前端按「过滤后的可见行」算封板率
+                "is_sealed": bool((seal_status.get(ts_code) or {}).get("is_sealed")),
             }
         )
     if newly_admitted:

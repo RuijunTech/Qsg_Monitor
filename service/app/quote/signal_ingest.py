@@ -932,7 +932,12 @@ class SignalIngestManager:
             )
             from ..board import state as board_state
             from ..board import sources as board_sources
-            from ..board._snapshot_common import begin_batch, market_tick_count
+            from ..board._snapshot_common import (
+                AUCTION_END_NS,
+                begin_batch,
+                freeze_auction_tables,
+                market_tick_count,
+            )
             from ..market import state as market_state
 
             tick = await asyncio.to_thread(market_tick_count)
@@ -955,22 +960,31 @@ class SignalIngestManager:
             )
             date = self._date
 
-            def _update_tables() -> int:
+            def _update_tables() -> tuple[int, bool]:
                 # 一轮 5 张表共用：列式读 shm（不组装逐槽 dict）+ 共享列只算一次 +
-                # 一个连接、一次 commit（见 begin_batch）。返回写入行数。
+                # 一个连接、一次 commit（见 begin_batch）。返回写入行数 + 是否已过 09:30。
                 with board_sources.read_scope():
                     batch = begin_batch(date)
                     try:
                         if not batch.rows:
-                            return 0
+                            return 0, False
+                        after_auction = any(row[1] >= AUCTION_END_NS for row in batch.rows)
                         for updater in updaters:
                             updater(date, batch)
                         batch.commit()
-                        return len(batch.rows)
+                        return len(batch.rows), after_auction
                     finally:
                         batch.close()
 
-            if await asyncio.to_thread(_update_tables):
+            written, after_auction = await asyncio.to_thread(_update_tables)
+            if after_auction:
+                # 09:30 后首次更新：冻结两张竞价表的展示成员。
+                # 冻结在独立线程/连接里做，失败不影响快照表写入。
+                try:
+                    await asyncio.to_thread(freeze_auction_tables, date)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("signal ingest: 竞价表冻结失败 date=%s: %s", date, exc)
+            if written:
                 board_state.bump()  # 通知广播：看板数据已变
         except Exception as exc:  # noqa: BLE001
             logger.warning("signal ingest: 策略表快照更新失败 %s", exc)

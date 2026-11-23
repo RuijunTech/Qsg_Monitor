@@ -288,6 +288,45 @@ async def lifespan(app: FastAPI):
         logger.error("market: ⚠️  无法确定昨日日期，跳过昨日涨跌停加载")
         startup_results.extend(check_prev_limit_data(None, 0, 0))
 
+    # 2.1 首板/连板状态表：启动时维护到「日历上的上一个交易日」。
+    #     - 已处理过 → state_as_of 命中，零 Tushare 请求；
+    #     - 漏跑 → 按交易日逐日补；
+    #     - 多进程同时启动 → limit_state 内部 flock 串行化。
+    #     - 失败时内存 map 留空：首板/连板都按 unknown 处理，不误判。
+    if prev_date:
+        try:
+            from .market import limit_state as limit_state_mod
+
+            stats = await asyncio.to_thread(
+                limit_state_mod.maintain_as_of, prev_date, immutable_db_path()
+            )
+            logger.info("market: limit_state 维护完成 %s", stats)
+            limit_up_map = await asyncio.to_thread(
+                limit_state_mod.load_limit_up_map, immutable_db_path()
+            )
+            market_state.prev_limit_state = limit_up_map
+            market_state.prev_limit_state_date = prev_date
+            state.quote_engine.set_prev_limit_up(
+                {code for code, value in limit_up_map.items() if value == 1}
+            )
+            logger.info(
+                "market: 首板/连板状态 %d 只（known=%d, limit_up=%d）",
+                len(limit_up_map),
+                sum(1 for value in limit_up_map.values() if value is not None),
+                sum(1 for value in limit_up_map.values() if value == 1),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "market: ❌ limit_state 维护失败(%s)，首板/连板按 unknown 处理", exc
+            )
+            market_state.prev_limit_state = {}
+            market_state.prev_limit_state_date = ""
+            state.quote_engine.set_prev_limit_up(set())
+    else:
+        market_state.prev_limit_state = {}
+        market_state.prev_limit_state_date = ""
+        state.quote_engine.set_prev_limit_up(set())
+
     # 全市场股票名称（Tushare 远程）
     try:
         name_rows = await asyncio.to_thread(fetch_stock_basic)

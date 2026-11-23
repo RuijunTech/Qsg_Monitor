@@ -100,7 +100,10 @@ function MoreSchemes({ advice }: { advice: PositionAdvice }) {
       <summary className="cursor-pointer rounded border border-slate-300 px-2 py-0.5 text-[12px] text-slate-600 hover:bg-slate-50">
         更多方案
       </summary>
-      <div className="absolute right-0 z-20 mt-1 max-h-80 w-72 overflow-auto rounded-md border border-slate-200 bg-white p-1 shadow-lg">
+      {/* z-40 必须高于组区的 sticky 元素：GroupHeaderBar 是 z-20、表头 thead 是 z-10。
+          同名 z-20 会按 DOM 顺序判胜负——组头在工具栏之后，于是下拉的首项被「首板组」
+          标题条盖住。调这里之前先看这两个 z，别再降回 20。 */}
+      <div className="absolute right-0 z-40 mt-1 max-h-80 w-72 overflow-auto rounded-md border border-slate-200 bg-white p-1 shadow-lg">
         {more.map((scheme) => (
           <div
             key={scheme.scheme_id}

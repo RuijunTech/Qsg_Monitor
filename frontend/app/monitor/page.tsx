@@ -153,9 +153,6 @@ export default function MonitorPage() {
                         <span style={{ color: '#c0392b', fontWeight: 'bold' }}>{a.code}</span>
                         &nbsp;{a.price.toFixed(2)}&nbsp;
                         <span style={{ color: '#c0392b' }}>{(a.pct * 100).toFixed(1)}%</span>
-                        {a.kind === 'consecutive_board' && (
-                          <span style={{ color: '#e67e22' }}>&nbsp;{a.limit_times}板</span>
-                        )}
                         <span style={{ color: '#aaa', fontSize: 11 }}>&nbsp;{a.time}</span>
                       </div>
                     ))

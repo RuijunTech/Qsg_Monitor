@@ -9,6 +9,12 @@ tick_cache = TickSnapshotCache()
 # 昨日涨停 / 跌停（由 main.py lifespan 加载，{ts_code: {limit_times, limit, name, close}}）
 prev_limit_up:   dict[str, dict] = {}   # ts_code → row  (limit='U')
 prev_limit_down: dict[str, dict] = {}   # ts_code → row  (limit='D')
+# 首板/连板判定用的二值状态（最近实际交易日是否涨停）：
+#   {ts_code: 1 | 0 | None}；None=未知（数据未就绪/超长停牌等）。
+# live 由 main.py 从 stock_last_limit 装载；replay 由 load_for_trade_date 从昨日涨停集合派生。
+prev_limit_state: dict[str, int | None] = {}
+# 上述 map 对应的“最近实际交易日”（YYYYMMDD）；空=未装载。
+prev_limit_state_date: str = ""
 
 # 全市场股票名称字典（由 main.py lifespan 加载，{ts_code: name}）
 stock_names: dict[str, str] = {}        # ts_code → 中文名称

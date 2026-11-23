@@ -48,10 +48,14 @@ echo "  前端 PID=$FRONTEND_PID  http://localhost:7000"
 # 不放在 uvicorn 进程里：它不跟随 --reload 重启，避免盘中反复重建分数段。
 echo "▶ 启动多模型打分 Runner ..."
 cd "$REPO_ROOT/service"
-if pgrep -f "app.runner.multi_main" >/dev/null 2>&1; then
+# 用锚定正则匹配真正在跑的 python 进程：直接 pgrep -f "app.runner.multi_main"
+# 会误伤任何命令行里带这段字样的 shell（例如外部用一条 bash -c 拉起本脚本时），
+# 结果是 Runner 被「已有实例」跳过、根本没启动，看板得分列静默空白。
+RUNNER_PAT='^[^ ]*/python[0-9.]* -m app\.runner\.multi_main$'
+if pgrep -f "$RUNNER_PAT" >/dev/null 2>&1; then
     # 单实例：两个 Runner 会同时往同一分数段追加，帧序号互相打架
     RUNNER_PID=""
-    echo "  已有 Runner 在跑（$(pgrep -f 'app.runner.multi_main' | tr '\n' ' ')），跳过"
+    echo "  已有 Runner 在跑（$(pgrep -f "$RUNNER_PAT" | tr '\n' ' ')），跳过"
 else
     # QSG_MODELS_ROOT 默认值 "service/models" 是相对 cwd 的，这里显式给绝对路径
     QSG_MODELS_ROOT="${QSG_MODELS_ROOT:-$REPO_ROOT/service/models}" \

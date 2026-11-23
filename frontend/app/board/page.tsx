@@ -46,9 +46,9 @@ function fmtUpdatedAt(value?: string | null): string {
 
 export default function BoardPage() {
   const [ready, setReady] = useState(false);
-  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true, user_strategy: true });
-  /** 隐藏「封板概率已跌破 0.7」的已入板行（仅前端过滤，库不删）。 */
-  const [hideFallen, setHideFallen] = useState(false);
+  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true });
+  /** 隐藏「封板概率已跌破 FALLEN_SEAL_PROB（0.77）」的已入板行（仅前端过滤，库不删）；默认勾选。 */
+  const [hideFallen, setHideFallen] = useState(true);
   // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
   const { data, loading, error } = useBoardPanels(ready);
   const positionAdvice = usePositionAdvice(data?.date);
@@ -69,9 +69,9 @@ export default function BoardPage() {
   const groups = useMemo(() => data?.groups || [], [data]);
   const closeBlock = data?.model_score_close;
   const toggle = (id: string) => setEnabledGroups((old) => ({ ...old, [id]: old[id] === false }));
-  // 组内表全部渲染（不再按空表隐藏）；仅按分组开关与「资讯组」过滤。
+  // 组内表全部渲染（不再按空表隐藏）；仅按分组开关与「资讯组」「用户策略组」过滤。
   const visibleGroups = useMemo(() => groups
-    .filter((group) => { const key = groupKey(group.id, group.name); return key !== 'news' && enabledGroups[key] !== false; })
+    .filter((group) => { const key = groupKey(group.id, group.name); return key !== 'news' && key !== 'user_strategy' && enabledGroups[key] !== false; })
     .filter((group) => group.tables.length > 0), [groups, enabledGroups]);
 
   return <main className="flex h-dvh flex-col overflow-hidden bg-slate-100 text-slate-900">
@@ -92,7 +92,12 @@ export default function BoardPage() {
             {group.tables.map((table) => {
               const field: ContentField = group.id === 'news' ? 'news' : 'reason';
               // 表头计数 = 实际可见行数（勾选隐藏跌破行时扣除）
-              const visibleCount = table.rows.filter((row) => !row.hidden && !(hideFallen && isFallenRow(row))).length;
+              const visibleRows = table.rows.filter((row) => !row.hidden && !(hideFallen && isFallenRow(row)));
+              const visibleCount = visibleRows.length;
+              // 封板率 = 当前仍封的行 / 可见行（空表 → 前端 '-'）；与旁边「N 只」同口径
+              const sealRate = visibleCount
+                ? `${((visibleRows.filter((row) => row.is_sealed).length / visibleCount) * 100).toFixed(1)}%`
+                : '-';
               // 昨日池今日：D-1 池子股票在今日的等权平均涨幅（后端 prev_pool）
               const pp = table.prev_pool;
               const ppText =
@@ -108,6 +113,7 @@ export default function BoardPage() {
                 <div className="flex shrink-0 flex-wrap items-center gap-x-2 rounded-t-lg border border-b-0 border-slate-200 bg-white px-3 py-1.5 text-[12px] text-slate-500">
                   <span className="text-[11px] leading-4 font-medium text-slate-700">{table.name}</span>
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">{visibleCount} 只</span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4">封板率 {sealRate}</span>
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] leading-4" title={ppTitle}>
                     昨日池今日 <b className="font-normal" style={{ color: pctColor(pp?.avg_pct ?? null) }}>{ppText}</b>
                   </span>

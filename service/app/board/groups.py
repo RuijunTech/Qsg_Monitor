@@ -40,10 +40,10 @@ class StrategyTableSpec:
 
 
 STRATEGY_TABLES: tuple[StrategyTableSpec, ...] = (
-    StrategyTableSpec("first_board_auction", "首板竞价01", lambda f: f.prev_limit_times == 0 and _auction_at_limit(f), "auction"),
-    StrategyTableSpec("first_board_intraday", "首板盘中03", lambda f: f.prev_limit_times == 0 and f.is_touched, "seal"),
-    StrategyTableSpec("consecutive_auction", "连板竞价05", lambda f: f.prev_limit_times >= 1 and _auction_at_limit(f), "auction"),
-    StrategyTableSpec("consecutive_intraday", "连板盘中06", lambda f: f.prev_limit_times >= 1 and f.is_touched, "seal"),
+    StrategyTableSpec("first_board_auction", "首板竞价01", lambda f: f.prev_limit_up == 0 and _auction_at_limit(f), "auction"),
+    StrategyTableSpec("first_board_intraday", "首板盘中03", lambda f: f.prev_limit_up == 0 and f.is_touched, "seal"),
+    StrategyTableSpec("consecutive_auction", "连板竞价05", lambda f: f.prev_limit_up == 1 and _auction_at_limit(f), "auction"),
+    StrategyTableSpec("consecutive_intraday", "连板盘中06", lambda f: f.prev_limit_up == 1 and f.is_touched, "seal"),
     StrategyTableSpec("tipping_mode", "翘板模式04", lambda f: f.is_touched and not f.is_sealed, "seal"),
     StrategyTableSpec(
         "capacity_mode",

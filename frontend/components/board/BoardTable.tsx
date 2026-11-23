@@ -34,10 +34,11 @@ export type ContentField = 'reason' | 'news';
 // 排序键：基础列 key + 动态模型列 key（column_key，如 limit_up_v1.score）。
 type SortKey = string;
 
-/** 封板概率跌破该值：行仍展示但整行高亮；勾选「隐藏跌破行」时前端过滤（库不删）。 */
-export const FALLEN_SEAL_PROB = 0.7;
+/** 封板概率低于该值：默认由「隐藏跌破行」前端过滤（库不删）。
+ *  与后端「盘中表准入门槛」无关，是独立的展示口径（2026-11-11 由 0.82 下调到 0.77）。 */
+export const FALLEN_SEAL_PROB = 0.77;
 export const isFallenRow = (row: BoardRow): boolean =>
-  row.seal_prob != null && row.seal_prob <= FALLEN_SEAL_PROB;
+  row.seal_prob != null && row.seal_prob < FALLEN_SEAL_PROB;
 
 // ── 13 列定义：展示顺序/列宽都由此驱动（顺序、宽度可拖拽，见下方 shared store）──
 // 列宽按「内容刚好放得下 + 不横滚」定：单元格内边距只留 px-1(8px)，12 个固定列
@@ -182,7 +183,7 @@ interface Props {
   columns?: BoardColumn[];
   contentField?: ContentField;
   hideHidden?: boolean;
-  /** 隐藏「已跌破 0.7」的行（前端过滤，不动库；与表头计数保持一致）。 */
+  /** 隐藏「已跌破 FALLEN_SEAL_PROB」的行（前端过滤，不动库；与表头计数保持一致）。 */
   hideFallen?: boolean;
 }
 
@@ -407,8 +408,10 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
                 return (
                   <tr
                     key={row.row_id}
+                    // 跌破行底色固定 #F5E6B8（hover 加深一档，保持有反馈）：视觉口径，
+                    // 判定阈值仍是 FALLEN_SEAL_PROB，两处一起改要同步本注释。
                     className={`border-b border-slate-100 ${fallen
-                      ? 'bg-amber-200 hover:bg-amber-300'
+                      ? 'bg-[#F5E6B8] hover:bg-[#EFDCA3]'
                       : `hover:bg-blue-50/50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}`}
                   >
                     {order.map((k) => {
