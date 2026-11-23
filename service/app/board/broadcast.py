@@ -20,7 +20,7 @@ import logging
 import os
 import time
 
-from . import sources
+from . import prev_pool, sources
 from . import state as board_state
 from ._snapshot_common import metrics_from_tables
 from .capacity_mode import build_panels as build_capacity_mode_panels
@@ -89,6 +89,13 @@ def _merge_panels(trade_date: str, payloads: list[dict]) -> dict:
     groups = []
     for group in base["groups"]:
         tables = [chosen.get(table["id"], table) for table in group["tables"]]
+        for table in tables:
+            if table["id"] in prev_pool.TABLES and "prev_pool" not in table:
+                try:
+                    table["prev_pool"] = prev_pool.metrics(trade_date, table["id"])
+                except Exception:  # noqa: BLE001 - 指标失败不能拖垮整帧
+                    logger.warning("board: 计算 %s 的 prev_pool 失败", table["id"], exc_info=True)
+                    table["prev_pool"] = None
         groups.append(
             {**group, "tables": tables, "metrics": metrics_from_tables(tables, day_prices)}
         )

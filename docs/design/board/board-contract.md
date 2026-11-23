@@ -103,7 +103,7 @@
 | `tables[].count` | 同上 | 可见标的数 |
 | `rows[].row_id` | 各来源 ts_code | 行主键（前端选中 / K线抽屉） |
 | `rows[].hidden` | **无产出方（恒 false）** | 前端"隐藏记录"开关据此过滤；当前没有来源产出该标记，开关筛不掉任何行 |
-| `tables[].prev_pool` | `board/prev_pool.py`（D-1 六张 `*_snapshot` 全量 × D 最新价 / D-1 收盘） | 表级「**昨日池今日**」：`{avg_pct, updated_at, source}`；`avg_pct` = D 有效样本等权平均涨幅（%），无数据 `null`；`source ∈ live/stored/kline`；详见 §3.1 |
+| `tables[].prev_pool` | `board/prev_pool.py`（D-1 六张 `*_snapshot` 全量 × D 最新价 / D-1 收盘） | 表级「**昨日池今日**」：`{avg_pct, updated_at, source}`；`avg_pct` = D 有效样本等权平均涨幅（%），无数据 `null`；`source ∈ live/stored/daily/kline`；详见 §3.1 |
 | `rows[].news` | `events.db.title`（缺失回落 `topic_name`） | 资讯组"新闻事件"列（替代"异动原因"） |
 
 **组级「高开低收」的两条已知局限**（来自取数源 `stock_status` 的写入时机，不是实现缺陷）：
@@ -236,9 +236,12 @@ DELETE FROM user_strategy_snapshot WHERE trade_date = '20260915';
   回放中显示的是**回放时点值**（放完即当日最终值，提前中断则停在中断时点），09:25 前仍显示 `-`；
   回放日切换时清空池子/落库节流缓存，避免把上一天的价格写进错误的表。
   `source` 仍返回 `live`（tick 口径）。
-- **回退**：某表 D-1 行**没有任何** `next_day_price` 时，按 `kline_bar` 两日最后一根 1min bar 的
-  `close` 现算（`close`=D-1 bar close，`next_day_price`=D bar close，`source="kline"`，不复权口径）；
-  开关 `PREV_POOL_KL_FALLBACK`（默认开）；kline 只覆盖 20260909 起。
+- **回退**：某表 D-1 行**没有任何** `next_day_price` 时：
+  1. 先用 Tushare `daily(D)` 的 `pre_close`/`close`（`source="daily"`，与 live 的 `pre_close` 同口径，
+     一次请求覆盖全市场；开关 `PREV_POOL_DAILY_FALLBACK`，默认开）；
+  2. `daily` 不可用（如当天未发布/网络失败）时，再按 `kline_bar` 两日最后一根 1min bar 的
+     `close` 现算（`source="kline"`，不复权口径；开关 `PREV_POOL_KL_FALLBACK`，默认开；
+     kline 只覆盖 20260909 起）。
 - **部分库存**：库存值覆盖率 `n_valid / n_pool` ≥ `MIN_STORED_COVERAGE`（默认 `0.8`）时只用库存值、
   缺行剔除、不混 kline 口径；低于阈值视为残缺样本（如 live 只吃到尾部 tick 时写出的 12/88），
   整表交给 kline 回退。

@@ -51,12 +51,18 @@ _AUCTION_START = "09:15:00"
 _PRICE_START = "09:25:00"
 
 _CACHE_TTL_S = 60.0
+# 历史日期不会再变：缓存 1 小时，避免回放每 60s 重算一次 kline 回退。
+_HIST_TTL_STATIC = 3600.0
 _CACHE_MAX = 8
 
 _lock = threading.RLock()
 _prev_cache: dict[str, str] = {}
 _pool_cache: dict[tuple[str, str], tuple[str, ...]] = {}
 _hist_cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+# (trade_date, ts_code) → (close, bar_time)：kline 最后一根 bar 的缓存（历史日静态）。
+_bars_cache: dict[tuple[str, str], tuple[float, str]] = {}
+# trade_date → {ts_code: (close, pre_close)}（Tushare daily，历史回退用）
+_daily_cache: dict[str, tuple[float, dict[str, tuple[float, float]]]] = {}
 _last_persist: dict[tuple[str, str], str] = {}
 _live_latest: dict[tuple[str, str], dict[str, Any] | None] = {}
 _last_live_date = ""
@@ -73,6 +79,15 @@ def _today() -> str:
 
 def _fallback_enabled() -> bool:
     return os.getenv("PREV_POOL_KL_FALLBACK", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _daily_enabled() -> bool:
+    return os.getenv("PREV_POOL_DAILY_FALLBACK", "1").strip().lower() not in {
         "0",
         "false",
         "no",
@@ -428,37 +443,96 @@ def _stored_metrics(prev_date: str, table_id: str) -> dict[str, Any] | None:
 
 
 def _last_bars(trade_date: str, codes: tuple[str, ...]) -> dict[str, tuple[float, str]]:
-    """每只股票当天最后一根 1min bar 的 (close, bar_time)。"""
+    """每只股票当天最后一根 1min bar 的 (close, bar_time)。
+
+    用 ``_bars_cache`` 按 ``(trade_date, ts_code)`` 缓存；缺失的代码一次 SQL 取全部 bar
+    再在 Python 里取 max，避免 kline 大表 join/窗口排序。
+    """
     if not codes:
         return {}
-    placeholders = ",".join("?" for _ in codes)
-    try:
-        with _connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT k.ts_code, k.bar_time, k.close
-                FROM kline_bar k
-                JOIN (
-                    SELECT ts_code, MAX(bar_time) AS mt
-                    FROM kline_bar
-                    WHERE trade_date = ? AND timeframe = '1min'
-                      AND ts_code IN ({placeholders})
-                    GROUP BY ts_code
-                ) m ON m.ts_code = k.ts_code AND m.mt = k.bar_time
-                WHERE k.trade_date = ? AND k.timeframe = '1min'
-                """,
-                (trade_date, *codes, trade_date),
-            ).fetchall()
-    except sqlite3.Error as exc:
-        logger.warning("prev_pool: 读取 %s kline 失败 (%s)", trade_date, exc)
-        return {}
-    out: dict[str, tuple[float, str]] = {}
-    for code, bar_time, close in rows:
+    with _lock:
+        cached = {c: _bars_cache[(trade_date, c)] for c in codes if (trade_date, c) in _bars_cache}
+    missing = [c for c in codes if (trade_date, c) not in cached]
+    if missing:
+        placeholders = ",".join("?" for _ in missing)
         try:
-            out[str(code)] = (float(close), str(bar_time))
-        except (TypeError, ValueError):
-            continue
-    return out
+            with _connect() as conn:
+                rows = conn.execute(
+                    f"SELECT ts_code, bar_time, close FROM kline_bar "
+                    f"WHERE trade_date = ? AND timeframe = '1min' "
+                    f"AND ts_code IN ({placeholders})",
+                    (trade_date, *missing),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning("prev_pool: 读取 %s kline 失败 (%s)", trade_date, exc)
+            rows = []
+        fresh: dict[str, tuple[float, str]] = {}
+        for code, bar_time, close in rows:
+            try:
+                value = (float(close), str(bar_time))
+            except (TypeError, ValueError):
+                continue
+            key = str(code)
+            current = fresh.get(key)
+            if current is None or value[1] > current[1]:
+                fresh[key] = value
+        with _lock:
+            for code, value in fresh.items():
+                _bars_cache[(trade_date, code)] = value
+        cached.update(fresh)
+    return cached
+
+
+def _daily_map(trade_date: str) -> dict[str, tuple[float, float]]:
+    """Tushare ``daily`` 的 {ts_code: (close, pre_close)}（历史缓存 1h，今日 60s）。"""
+    now = time.monotonic()
+    with _lock:
+        cached = _daily_cache.get(trade_date)
+        if cached and now < cached[0]:
+            return cached[1]
+    data: dict[str, tuple[float, float]] = {}
+    try:
+        from ..market.tushare_remote import fetch_daily_close
+
+        for row in fetch_daily_close(trade_date):
+            code = str(row.get("ts_code") or "")
+            try:
+                close = float(row.get("close"))
+                pre = float(row.get("pre_close"))
+            except (TypeError, ValueError):
+                continue
+            if code and close > 0 and pre > 0:
+                data[code] = (close, pre)
+    except Exception as exc:  # noqa: BLE001 - 网络失败交给 kline 回退
+        logger.warning("prev_pool: 读取 %s daily 失败 (%s)", trade_date, exc)
+    ttl = _CACHE_TTL_S if trade_date == _today() else _HIST_TTL_STATIC
+    with _lock:
+        if len(_daily_cache) >= _CACHE_MAX * 2:
+            _daily_cache.clear()
+        _daily_cache[trade_date] = (now + ttl, data)
+    return data
+
+
+def _daily_metrics(trade_date: str, table_id: str, prev_date: str) -> dict[str, Any] | None:
+    """回退：Tushare ``daily`` 的 close/pre_close（与 live 的 pre_close 同口径）。"""
+    if not _daily_enabled():
+        return None
+    data = _daily_map(trade_date)
+    if not data:
+        return None
+    codes = pool_codes(table_id, prev_date)
+    values = [
+        (data[code][0] - data[code][1]) / data[code][1] * 100.0
+        for code in codes
+        if code in data
+    ]
+    if not values:
+        return None
+    return {
+        "avg_pct": round(sum(values) / len(values), 2),
+        "updated_at": _iso(trade_date, "15:00:00"),
+        "source": "daily",
+    }
 
 
 def _kline_metrics(trade_date: str, table_id: str, prev_date: str) -> dict[str, Any] | None:
@@ -554,7 +628,12 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
         stored = _stored_metrics(prev_date, table_id)
         if stored is not None:
             return stored
-        return _kline_metrics(trade_date, table_id, prev_date)
+        daily = _daily_metrics(trade_date, table_id, prev_date)
+        if daily is not None:
+            return daily
+        # live 不再做重 kline 回退（kline 全表扫描首次可能数秒，避免卡看板）；
+        # 历史日期才走 kline 兜底。
+        return None
 
     if not _replay_clock_ok():
         return None
@@ -568,13 +647,27 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
 
     result = _stored_metrics(prev_date, table_id)
     if result is None:
+        result = _daily_metrics(trade_date, table_id, prev_date)
+    if result is None:
         result = _kline_metrics(trade_date, table_id, prev_date)
 
+    ttl = _CACHE_TTL_S if trade_date == _today() else _HIST_TTL_STATIC
     with _lock:
         if len(_hist_cache) >= _CACHE_MAX * len(TABLES):
             _hist_cache.clear()
-        _hist_cache[key] = (now + _CACHE_TTL_S, dict(result) if result else None)
+        _hist_cache[key] = (now + ttl, dict(result) if result else None)
     return result
+
+
+def prewarm(trade_date: str) -> None:
+    """回放切日时预热：把 6 张表的历史值算进缓存，避免首帧卡住。"""
+    if not trade_date or _is_live(trade_date):
+        return
+    for table_id in TABLES:
+        try:
+            metrics(trade_date, table_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("prev_pool: 预热 %s %s 失败", trade_date, table_id, exc_info=True)
 
 
 def clear_cache() -> None:
@@ -584,6 +677,8 @@ def clear_cache() -> None:
         _prev_cache.clear()
         _pool_cache.clear()
         _hist_cache.clear()
+        _bars_cache.clear()
+        _daily_cache.clear()
         _last_persist.clear()
         _live_latest.clear()
         _last_live_date = ""

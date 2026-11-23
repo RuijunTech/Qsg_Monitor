@@ -18,8 +18,10 @@ DB_TABLE = f"{TABLE}_snapshot"
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
     prev_pool.clear_cache()
+    # 默认不走 Tushare daily（离线）；daily 用例自己覆盖
+    monkeypatch.setattr(prev_pool, "_daily_map", lambda date: {})
     yield
     prev_pool.clear_cache()
 
@@ -402,3 +404,22 @@ def test_watch_forever_populates_live_cache(monkeypatch, tmp_path):
     asyncio.run(run())
     assert prev_pool._live_latest[(D, TABLE)]["avg_pct"] == 10.0
     assert prev_pool.metrics(D, TABLE)["source"] == "live"
+
+
+def test_daily_fallback_prefers_pre_close(monkeypatch, tmp_path):
+    """无库存值时，daily 回退用 Tushare 的 close/pre_close（与 live 同口径）。"""
+    path = _db(monkeypatch, tmp_path)
+    _seed_pool(path, ["600000.SH", "600001.SH"])
+    monkeypatch.setattr(prev_pool, "_is_live", lambda date: False)
+    monkeypatch.setattr(prev_pool, "prev_trade_date", lambda date: D1)
+    monkeypatch.setattr(
+        prev_pool,
+        "_daily_map",
+        lambda date: {"600000.SH": (11.0, 10.0), "600001.SH": (9.5, 10.0)},
+    )
+    result = prev_pool._daily_metrics(D, TABLE, D1)
+    assert result == {
+        "avg_pct": 2.5,
+        "updated_at": "2026-11-19 15:00:00",
+        "source": "daily",
+    }

@@ -128,6 +128,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 首板盘中快照（shm 行情 → 表 → 合并进看板 SSE 流）。
@@ -142,6 +145,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 连板竞价05 快照（与首板竞价对称，池判据改为「昨日涨停」）。
@@ -154,6 +160,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 连板盘中06 快照（与首板盘中对称，池判据改为「昨日涨停」；实时视图）。
@@ -166,6 +175,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 翘板模式04 快照（今日曾跌停 ∧ 已撬开；实时视图）。数据源：Python tick 流（挂 _consume_tick）。
@@ -178,6 +190,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 容量模式02 快照（流通市值≥50亿 ∧ 昨日成交额≥5亿 ∧ 今日涨幅≥7%；实时视图）。
@@ -190,6 +205,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 用户策略快照（固定来源；看板「用户策略组」整行展示，不受封板概率门槛限制）。
@@ -290,6 +308,24 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("strategy_score", "release_id", "TEXT"),
     ("strategy_score", "task_id", "TEXT"),
     ("strategy_score", "activation_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("first_board_auction_snapshot", "close", "REAL"),
+    ("first_board_auction_snapshot", "next_day_price", "REAL"),
+    ("first_board_auction_snapshot", "next_day_updated_at", "TEXT"),
+    ("first_board_intraday_snapshot", "close", "REAL"),
+    ("first_board_intraday_snapshot", "next_day_price", "REAL"),
+    ("first_board_intraday_snapshot", "next_day_updated_at", "TEXT"),
+    ("consecutive_auction_snapshot", "close", "REAL"),
+    ("consecutive_auction_snapshot", "next_day_price", "REAL"),
+    ("consecutive_auction_snapshot", "next_day_updated_at", "TEXT"),
+    ("consecutive_intraday_snapshot", "close", "REAL"),
+    ("consecutive_intraday_snapshot", "next_day_price", "REAL"),
+    ("consecutive_intraday_snapshot", "next_day_updated_at", "TEXT"),
+    ("tipping_mode_snapshot", "close", "REAL"),
+    ("tipping_mode_snapshot", "next_day_price", "REAL"),
+    ("tipping_mode_snapshot", "next_day_updated_at", "TEXT"),
+    ("capacity_mode_snapshot", "close", "REAL"),
+    ("capacity_mode_snapshot", "next_day_price", "REAL"),
+    ("capacity_mode_snapshot", "next_day_updated_at", "TEXT"),
 ]
 
 

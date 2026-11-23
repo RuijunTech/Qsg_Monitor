@@ -835,7 +835,7 @@ def envelope(date: str, rows_by_table: dict[str, list[dict[str, Any]]]) -> dict[
     for group_id, group_name, subtitle, table_ids in groups.GROUP_LAYOUT:
         tables = [strategy_table(table_id, rows_by_table.get(table_id, [])) for table_id in table_ids]
         for table in tables:
-            if table["id"] in prev_pool.TABLES:
+            if table["id"] in prev_pool.TABLES and table["id"] in rows_by_table:
                 try:
                     table["prev_pool"] = prev_pool.metrics(date, table["id"])
                 except Exception:  # noqa: BLE001 - 指标失败不能拖垮整帧

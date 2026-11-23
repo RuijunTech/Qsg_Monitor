@@ -83,6 +83,13 @@ def fetch_stock_basic() -> list[dict]:
     return _call("stock_basic", {"list_status": "L"}, STOCK_BASIC_FIELDS)
 
 
+def fetch_daily_close(trade_date: str) -> list[dict]:
+    """某交易日全市场日线收盘与昨收（``daily`` 的 close/pre_close）。
+
+    供看板「昨日池今日」的历史回退使用：一次请求覆盖全市场，比逐股 kline 扫描快。
+    """
+    return _call("daily", {"trade_date": trade_date}, "ts_code,close,pre_close")
+
 def fetch_limit_list_ths(trade_date: str) -> list[dict]:
     """同花顺涨停池（limit_list_ths），用于异动原因 lu_desc。"""
     return _call("limit_list_ths", {"trade_date": trade_date}, THS_LIMIT_FIELDS)

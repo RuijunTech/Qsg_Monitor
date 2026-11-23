@@ -101,7 +101,7 @@ export default function BoardPage() {
                   : `${pp.avg_pct > 0 ? '+' : ''}${pp.avg_pct.toFixed(2)}%`;
               const ppTitle = pp
                 ? `昨日池今日 · 数据截至 ${fmtUpdatedAt(pp.updated_at)}${
-                    pp.source === 'kline' ? ' · 按日K回算（不复权）' : ''
+                    pp.source === 'kline' ? ' · 按日K回算（不复权）' : pp.source === 'daily' ? ' · 按日线收盘回算' : ''
                   }`
                 : '暂无上一交易日池数据';
               return <div key={table.id} className="flex min-w-0 flex-1 flex-col shadow-sm">

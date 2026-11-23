@@ -317,6 +317,12 @@ class QuoteControl:
             await asyncio.to_thread(exclusion_refresh.refresh_for, trade_date, "replay")
         except Exception:  # noqa: BLE001
             logger.exception("quote control: 加载回放排除名单失败 date=%s", trade_date)
+        # 昨日池今日：预热历史缓存（kline 回退首次查询较慢），避免回放首帧卡住。
+        from ..board import prev_pool
+        try:
+            await asyncio.to_thread(prev_pool.prewarm, trade_date)
+        except Exception:  # noqa: BLE001
+            logger.exception("quote control: 预热昨日池今日失败 date=%s", trade_date)
 
     async def pause(self) -> QuoteModeState:
         """暂停回放（仅 replay 有效）。"""
