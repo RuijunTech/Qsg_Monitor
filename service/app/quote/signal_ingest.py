@@ -199,6 +199,13 @@ QSG_SIGNAL_LIVE_ROUND_BATCHES = os.getenv(
 QSG_SIGNAL_LIVE_ROUND_SPAN_MS = os.getenv(
     "QSG_SIGNAL_LIVE_ROUND_SPAN_MS", ""
 ).strip()
+# 起始读位置（透传宿主 `--start-tick` / `--start-order`）：空 = 从当日第一条读。
+# 用途：盘中重启跳过历史。宿主没有断点续传（读位置不落盘），所以想「不重放」
+# 时由外部把当前读到的 ticks/orders 填进来；信号状态会从该点冷启动。
+QSG_SIGNAL_LIVE_START_TICK = os.getenv("QSG_SIGNAL_LIVE_START_TICK", "").strip()
+QSG_SIGNAL_LIVE_START_ORDER = os.getenv("QSG_SIGNAL_LIVE_START_ORDER", "").strip()
+# 配速（透传宿主 `--speed`）：空 = 全速。给 1 = 按 1 倍实时节奏睡，压 CPU 用。
+QSG_SIGNAL_LIVE_SPEED = os.getenv("QSG_SIGNAL_LIVE_SPEED", "").strip()
 
 # ── 链路三：进程内打分（factor_store → limit_up 模型 → strategy_score）────────
 # 灰度开关（P4-07）：runner = 旧进程内打分关闭，正式输出由 supervisor/Runner 负责；
@@ -444,6 +451,15 @@ class SignalIngestManager:
             cmd += ["--round-batches", QSG_SIGNAL_LIVE_ROUND_BATCHES]
         if QSG_SIGNAL_LIVE_ROUND_SPAN_MS:
             cmd += ["--round-span-ms", QSG_SIGNAL_LIVE_ROUND_SPAN_MS]
+        # 配速（透传宿主 `--speed`；0/空=全速）。live 下给 1 = 按 1 倍实时跟随。
+        if QSG_SIGNAL_LIVE_SPEED:
+            cmd += ["--speed", QSG_SIGNAL_LIVE_SPEED]
+        # 起始读位置（透传宿主 `--start-tick` / `--start-order`；空=从当日第一条）。
+        # 盘中重启时填当前读到的 ticks/orders 即可跳过历史（不重放）。
+        if QSG_SIGNAL_LIVE_START_TICK:
+            cmd += ["--start-tick", QSG_SIGNAL_LIVE_START_TICK]
+        if QSG_SIGNAL_LIVE_START_ORDER:
+            cmd += ["--start-order", QSG_SIGNAL_LIVE_START_ORDER]
         if QSG_SIGNAL_LIVE_NO_CLOSE_CHECK:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
