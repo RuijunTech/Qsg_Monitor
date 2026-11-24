@@ -153,6 +153,11 @@ def _get_name(ts_code: str) -> str:
     return mkt.stock_names.get(ts_code, "") or mkt.prev_limit_up.get(ts_code, {}).get("name", "")
 
 
+def _limit_up_state(ts_code: str) -> int | None:
+    """最近实际交易日是否涨停：1/0/None（None=未知，两边都不进）。"""
+    return mkt.prev_limit_state.get(ts_code)
+
+
 def _get_manual_topics(ts_code: str) -> list[str]:
     """手工补录概念（覆盖 events.db.layer）；读不到时按无补录处理。"""
     try:
@@ -268,8 +273,10 @@ def _snap_to_dict(snap) -> dict:
 @router.get("/yesterday-first-board")
 def yesterday_first_board():
     """
-    昨日首板（limit_times=1）的股票，今日实时表现。
-    按今日涨幅降序，不与连板标的重叠。
+    [legacy] 昨日首板（Tushare limit_times=1）的股票，今日实时表现。
+
+    首板/连板分类已切到 ``is_limit_up``；本接口保留 limit_times 语义，
+    因为“昨日首板”本身需要 1 板与 2+ 板的区分。
     """
     cache  = mkt.tick_cache.get_all()
     result = []
@@ -302,8 +309,9 @@ def yesterday_first_board():
 @router.get("/yesterday-consecutive")
 def yesterday_consecutive():
     """
-    昨日连板（limit_times≥2）的股票，今日实时表现。
-    按昨日板数降序，同板数按今日涨幅降序。不与首板重叠。
+    [legacy] 昨日连板（Tushare limit_times>=2）的股票，今日实时表现。
+
+    首板/连板分类已切到 ``is_limit_up``；本接口保留 limit_times 语义。
     """
     cache  = mkt.tick_cache.get_all()
     result = []
@@ -360,7 +368,7 @@ def touched_today():
         result.append({
             **_snap_to_dict(snap),
             "name":        _get_name(ts),
-            "limit_times": mkt.prev_limit_up.get(ts, {}).get("limit_times") or 0,
+            "is_limit_up": _limit_up_state(ts),
         })
     result.sort(key=lambda x: x["pct_chg"], reverse=True)
     return {"stocks": result, "total": len(result)}
@@ -381,7 +389,7 @@ def one_word_board():
         result.append({
             **_snap_to_dict(snap),
             "name":        _get_name(ts),
-            "limit_times": mkt.prev_limit_up.get(ts, {}).get("limit_times") or 0,
+            "is_limit_up": _limit_up_state(ts),
             "topics":      topics,
             "news":        news,
         })
@@ -392,29 +400,26 @@ def one_word_board():
 @router.get("/consecutive-board")
 def consecutive_board():
     """
-    今日连板成功的股票（昨日涨停 + 今日触板）。
-    按连板天数降序（多板的排前面），同板数按涨幅降序。
-    展示连板状态如「1进2」「2进3」等。
+    今日连板成功的股票（最近实际交易日涨停 + 今日触板）。
+
+    只判断二值状态，不再区分 1进2 / 2进3；按今日涨幅降序。
     """
     cache       = mkt.tick_cache.get_all()
     touched_set = {ts for ts, snap in cache.items() if snap.is_touched}
 
     result = []
-    for ts, meta in mkt.prev_limit_up.items():
-        if ts not in touched_set:
-            continue                       # 昨日涨停但今日未触板，连板失败
-        snap       = cache.get(ts)
-        prev_times = meta.get("limit_times") or 1
-        today_n    = prev_times + 1       # 今日目标板数
-        stage      = f"{prev_times}进{today_n}"
+    for ts, state in mkt.prev_limit_state.items():
+        if state != 1 or ts not in touched_set:
+            continue
+        snap = cache.get(ts)
         topics, news = _get_topics_and_news(ts)
+        meta = mkt.prev_limit_up.get(ts) or {}
         result.append({
             "ts_code":      ts,
             "name":         _get_name(ts),
-            "prev_times":   prev_times,   # 昨日板数
-            "today_n":      today_n,       # 今日目标板数
-            "stage":        stage,         # 展示字符串
-            "prev_close":   meta.get("close") or 0.0,
+            "is_limit_up":  1,
+            "stage":        "连板",
+            "prev_close":   meta.get("close") or (snap.pre_close if snap else 0.0),
             "price":        snap.price        if snap else 0.0,
             "pct_chg":      snap.pct_chg      if snap else 0.0,
             "upper_limit":  snap.upper_limit  if snap else 0.0,
@@ -429,8 +434,7 @@ def consecutive_board():
             "news":         news,
         })
 
-    # 按昨日板数降序，同板数按涨幅降序
-    result.sort(key=lambda x: (x["prev_times"], x["pct_chg"]), reverse=True)
+    result.sort(key=lambda x: x["pct_chg"], reverse=True)
     return {"stocks": result, "total": len(result)}
 
 
@@ -588,21 +592,18 @@ def _build_stock_row(ts_code: str, snap, rt, status: dict | None = None, snapsho
         "is_touched": bool(_field("first_touch_time", "")) or (snap.is_touched if snap else False),
         "is_sealed": bool(snapshot.get("is_sealed")) if snapshot else (bool(status.get("is_sealed")) if status else (snap.is_sealed if snap else False)),
         "is_one_word": bool(snapshot.get("is_one_word")) if snapshot else (bool(status.get("is_one_word")) if status else (snap.is_one_word if snap else False)),
-        # 连板
-        "limit_times": mkt.prev_limit_up.get(ts_code, {}).get("limit_times") or 0,
+        # 首板/连板：最近实际交易日是否涨停（1/0/None）
+        "is_limit_up": _limit_up_state(ts_code),
         "prev_close_hist": mkt.prev_limit_up.get(ts_code, {}).get("close") or 0.0,
     }
 
-    # 进板阶段（昨日连板 + 今日触板 → N进M）
-    prev_times = row["limit_times"]
-    if prev_times >= 1:
-        today_n = prev_times + 1
-        row["prev_times"] = prev_times
-        row["today_n"] = today_n
-        row["stage"] = f"{prev_times}进{today_n}" if row["is_touched"] else f"昨日{prev_times}板"
+    # 展示阶段：只区分首板/连板，不展示 N进N+1。
+    is_limit_up = row["is_limit_up"]
+    if is_limit_up == 1:
+        row["stage"] = "连板" if row["is_touched"] else "昨日涨停"
+    elif is_limit_up == 0:
+        row["stage"] = "首板" if row["is_touched"] else ""
     else:
-        row["prev_times"] = 0
-        row["today_n"] = 0
         row["stage"] = ""
 
     # 竞价涨停状态（issue #55：Python 端根据快照 tick 时间戳 + bid_p1 判断；fallback 内存集合）

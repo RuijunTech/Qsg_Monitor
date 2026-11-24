@@ -29,7 +29,8 @@ export interface QuoteAlert {
   kind: 'pct_change_8' | 'open_board' | 'consecutive_board';
   price: number;
   pct: number;
-  limit_times: number;
+  /** @deprecated 不再使用；首板/连板由 kind 区分 */
+  limit_times?: number;
   time: string;
 }
 

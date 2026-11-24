@@ -48,7 +48,7 @@ def test_consecutive_board_hit_uses_prev_limit_up():
     alerts = engine.evaluate(_tick(code="000019", price=8.46, pre_close=7.69,
                                    open=7.50, upper_limit=8.46))
     consec = [a for a in alerts if a.kind == AlertKind.CONSECUTIVE]
-    assert consec and consec[0].limit_times == 2
+    assert len(consec) == 1
 
 
 def test_consecutive_not_hit_without_prev_limit():

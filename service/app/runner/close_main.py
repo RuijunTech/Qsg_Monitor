@@ -2,9 +2,9 @@
 
 一次执行的链路：
 
-1. 启动前校验（fail fast，不重试类）：manifest 存在且因子名与
-   ``FACTOR_NAMES`` 一致；隔离段名不得与实时段（因子/分数）相同；日期必须是
-   当日（Q5：``--date`` 仅用于运维手动重跑当日）；
+1. 启动前校验（fail fast，不重试类）：因子目录内存在覆盖 ``FACTOR_NAMES`` 的
+   ``.so``；隔离段名不得与实时段（因子/分数）相同；日期必须是当日
+   （Q5：``--date`` 仅用于运维手动重跑当日）；
 2. 拉起 ``qsg-signal-live`` 收盘截止回放（``--catchup --speed 0 --close-tick-time
    15:00:00 --close-grace-ms 30000``），读到 EOF、只喂 <= 15:00:30 的事件；
 3. 读 marker：``saw_close=false``（当日未见收盘 tick）→ 不写表、exit 2（重试类）；
@@ -19,7 +19,7 @@
 - 2 数据不完整（saw_close=false / 因子进程 rc≠0 / marker 缺失）——重试类
 - 3 推理异常（模型失败/无输出帧）——重试类
 - 4 当日池为空——不重试
-- 5 配置非法（manifest/段名/日期）——不重试
+- 5 配置非法（因子目录/段名/日期）——不重试
 
 环境变量（默认值与实时链路对齐）：
 
@@ -41,6 +41,7 @@ import fcntl
 import json
 import logging
 import os
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -96,6 +97,8 @@ class CloseDeps:
     signal_live_bin: str = ""
     mdbx_root: str = ""
     capacity: int = mc.DEFAULT_V2_CAPACITY
+    # 由 _validate 扫描因子目录填充；spawn 阶段按此列表传 `--signal`。
+    factor_files: tuple[Path, ...] = ()
     # 注入点：因子阶段（默认真实子进程）；时钟（判定"当日"）。
     spawn_factor: Callable[[], FactorPhase] = None  # type: ignore[assignment]
     now: Callable[[], datetime] = lambda: datetime.now(CST)
@@ -133,12 +136,18 @@ def _default_spawn_factor(deps: CloseDeps) -> Callable[[], FactorPhase]:
     """默认因子阶段：拉起 qsg-signal-live 收盘截止回放，读回 marker。"""
 
     def spawn() -> FactorPhase:
+        if not deps.factor_files:
+            logger.error("close: 因子文件列表为空（未扫描因子目录？）")
+            return FactorPhase(rc=-1, marker=None)
         marker_path = deps.status_dir / f"close_{deps.date}_marker.json"
         cmd = [
             deps.signal_live_bin,
             "--db-root", deps.mdbx_root,
             "--date", deps.date,
-            "--manifest", str(deps.factor_dir / "factor-manifest.json"),
+        ]
+        for path in deps.factor_files:
+            cmd += ["--signal", str(path)]
+        cmd += [
             "--segment", str(deps.factor_flink),
             "--segment-name", deps.factor_shm_name,
             "--catchup", "--speed", "0",
@@ -182,26 +191,123 @@ def _task_uuid(date: str) -> str:
     return str(_uuid.uuid5(_uuid.NAMESPACE_URL, f"qsg:close:{date}"))
 
 
+def _close_excluded_models(deps: CloseDeps) -> set[str]:
+    """Q3=a：日终因子段列集 vs 各模型登记的 input_factors，缺列的模型跳过。
+
+    列集 = 裸信号名（``value`` 字段）+ ``signal.field``；未登记 input_factors
+    的模型不排除（照常跑，缺列由适配器/模型自行报错——与实时链路同语义）。
+    """
+    from .factor_snapshot import FactorSnapshot, FactorSnapshotError
+    from .multi import load_registry
+
+    try:
+        with FactorSnapshot(deps.factor_flink) as snapshot:
+            reading = snapshot.read()
+    except (FactorSnapshotError, OSError) as exc:
+        logger.warning("close: 读日终因子段列集失败（不排除模型）：%s", exc)
+        return set()
+    columns: set[str] = set()
+    for value in reading.values.values():
+        signal = value.signal
+        columns.add(signal)
+        payload = value.payload if isinstance(value.payload, dict) else {}
+        fields = payload.get("values")
+        if isinstance(fields, dict):
+            columns.update(f"{signal}.{k}" for k in fields)
+        elif isinstance(fields, list):
+            for item in fields:
+                if isinstance(item, (list, tuple)) and item:
+                    columns.add(f"{signal}.{item[0]}")
+
+    excluded: set[str] = set()
+    try:
+        conn = sqlite3.connect(f"file:{deps.immutable_db}?mode=ro", uri=True, timeout=30)
+        try:
+            specs = load_registry(conn, deps.models_root)
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.warning("close: 读 registry 失败（不排除模型）：%s", exc)
+        return set()
+    for spec in specs:
+        if not spec.input_factors:
+            continue
+        missing = [f for f in spec.input_factors if f not in columns]
+        if missing:
+            excluded.add(spec.model_id)
+            logger.info(
+                "close: 模型 %s 需要因子列 %s 不在日终因子段中，本轮跳过",
+                spec.model_id, missing,
+            )
+    return excluded
+
+
+def _factor_name_from_file(path: Path) -> str:
+    """文件名 → 因子名：``libfoo_signal.so`` / ``foo.so`` 都归一为 ``foo``。"""
+    stem = path.stem
+    if stem.startswith("lib"):
+        stem = stem[3:]
+    if stem.endswith("_signal"):
+        stem = stem[:-7]
+    return stem
+
+
+def _scan_factor_files(factor_dir: Path) -> tuple[Path, ...]:
+    """读取目录下全部 ``*.so``（排序保证加载顺序确定）。"""
+    try:
+        entries = list(factor_dir.iterdir())
+    except OSError:
+        return ()
+    return tuple(
+        sorted(
+            (p for p in entries if p.is_file() and p.suffix == ".so"),
+            key=lambda p: (p.name, str(p)),
+        )
+    )
+
+
+def _factor_release_id(files: tuple[Path, ...]) -> str:
+    """目录内容派生稳定 release_id（无 manifest 时用于追踪）。"""
+    import hashlib
+    import uuid as _uuid
+
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(path.name.encode("utf-8"))
+        digest.update(b"\x00")
+        try:
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        except OSError:
+            digest.update(b"<unreadable>")
+    return str(_uuid.uuid5(_uuid.NAMESPACE_URL, f"qsg:close-factors:{digest.hexdigest()}"))
+
+
 def _validate(deps: CloseDeps, date: str) -> Optional[int]:
     """启动前校验；返回退出码（None = 通过）。"""
     if date != deps.now().strftime("%Y%m%d"):
         logger.error("close: --date 只允许当日（%s != 今日），历史回填不支持", date)
         return RC_CONFIG
-    manifest_path = deps.factor_dir / "factor-manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        logger.error("close: 因子 manifest 缺失/非法（%s）：%s", manifest_path, exc)
+    files = _scan_factor_files(deps.factor_dir)
+    if not files:
+        logger.error("close: 因子目录下没有 .so：%s", deps.factor_dir)
         return RC_CONFIG
-    names = {str(f.get("name", "")) for f in manifest.get("factors", [])}
-    if names != set(FACTOR_NAMES):
-        logger.error(
-            "close: manifest 因子名与 FACTOR_NAMES 不一致（缺 %s / 多 %s）",
-            sorted(set(FACTOR_NAMES) - names) or "无",
-            sorted(names - set(FACTOR_NAMES)) or "无",
-        )
+    inferred = [_factor_name_from_file(p) for p in files]
+    duplicates = sorted({name for name in inferred if inferred.count(name) > 1})
+    if duplicates:
+        logger.error("close: 因子文件名重复映射到同一因子：%s", duplicates)
         return RC_CONFIG
-    deps.release_id = str(manifest.get("factor_release_id") or "")
+    names = set(inferred)
+    missing = sorted(set(FACTOR_NAMES) - names)
+    if missing:
+        logger.error("close: 因子目录缺少必要 .so（按文件名推断）：%s", missing)
+        return RC_CONFIG
+    extra = sorted(names - set(FACTOR_NAMES))
+    if extra:
+        logger.warning("close: 因子目录含未在 FACTOR_NAMES 中的 .so，将一并加载：%s", extra)
+    deps.factor_files = files
+    deps.release_id = _factor_release_id(files)
     if not deps.signal_live_bin or not os.access(deps.signal_live_bin, os.X_OK):
         logger.error("close: 因子宿主不可执行：%r", deps.signal_live_bin)
         return RC_CONFIG
@@ -313,6 +419,8 @@ def run_close(date: str, deps: CloseDeps) -> int:
             return RC_INCOMPLETE
 
         # ── 阶段 2：单轮推理 ────────────────────────────────────────────
+        # Q3=a：日终因子段缺列的模型（如引用非 8 因子列的 qlib 模型）跳过。
+        excluded_models = _close_excluded_models(deps)
         try:
             init_immutable_db(deps.immutable_db)
             create_segment(deps.score_segment, capacity=deps.capacity)
@@ -326,6 +434,7 @@ def run_close(date: str, deps: CloseDeps) -> int:
                 registry_refresh_s=0.0,
                 status_path=deps.status_dir / f"close_{date}_runner.json",
                 pool_trade_date=date,
+                exclude_models=excluded_models,
             )
             report = runner.run_round()
             runner.close()
@@ -362,6 +471,7 @@ def run_close(date: str, deps: CloseDeps) -> int:
             "date": date, "rc": rc, "stage": "done",
             "release_id": deps.release_id, "task_id": f"close_{date}",
             "pool_size": report.pool_size, "input_rows": report.input_rows,
+            "excluded_models": sorted(excluded_models),
             "models_ok": report.models_ok, "models_failed": report.models_failed,
             "frames": len(frames), "written": written, "errors": failed,
             "elapsed_s": round(time.monotonic() - started, 1), "marker": marker,

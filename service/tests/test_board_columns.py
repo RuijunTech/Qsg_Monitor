@@ -68,6 +68,15 @@ def test_base_order_uses_reserved_display_orders():
     assert all(column["base"] and "format" not in column for column in payload)
 
 
+def test_text_columns_are_sortable():
+    """代码/名称/概念参与排序；content 不排序，避免与现有交互不一致。"""
+    flags = {key: sortable for key, _label, sortable in columns._BASE_ORDER}
+    assert flags["code"] is True
+    assert flags["name"] is True
+    assert flags["topics"] is True
+    assert flags["content"] is False
+
+
 # ── 全量列序（代码 + DB seed）────────────────────────────────────────────────
 
 

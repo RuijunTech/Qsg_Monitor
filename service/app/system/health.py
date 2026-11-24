@@ -212,6 +212,42 @@ def get_system_health() -> dict:
         "details": {"multi_score_ok": multi_ok},
     })
 
+    # 6. 看板排除名单（ST / 退市整理，按交易日作用域）
+    try:
+        from ..board import exclusion_refresh
+
+        snap = exclusion_refresh.snapshot()
+        if not snap.get("trade_date"):
+            excl_status = "degraded"
+            excl_message = "未加载（ST/退市整理不过滤）"
+        elif snap.get("st_count", 0) or snap.get("delisting_count", 0):
+            excl_status = "healthy"
+            excl_message = (
+                f"ST={snap['st_count']} 退市整理={snap['delisting_count']} "
+                f"（{snap.get('trade_date')}，来源: {snap.get('source') or '-'}）"
+            )
+        elif "非交易日" in str(snap.get("source") or ""):
+            excl_status = "healthy"
+            excl_message = f"非交易日（{snap.get('trade_date')}），无需过滤"
+        elif snap.get("ready"):
+            excl_status = "degraded"
+            excl_message = "名单为空"
+        else:
+            excl_status = "degraded"
+            excl_message = "名单未就绪（09:35 前重试）"
+        checks.append({
+            "component": "board_exclusions",
+            "status": excl_status,
+            "message": excl_message,
+            "details": snap,
+        })
+    except Exception as e:  # noqa: BLE001 - 健康检查自身不可报错
+        checks.append({
+            "component": "board_exclusions",
+            "status": "error",
+            "message": f"Failed to check: {e}",
+        })
+
     for check in checks:
         check_status = check.get('status', 'unknown')
         if status_priority.get(check_status, 0) > status_priority.get(overall_status, 0):

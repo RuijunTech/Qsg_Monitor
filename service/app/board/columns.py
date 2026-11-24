@@ -84,15 +84,15 @@ NEWS_FIELD = "news"
 #: 由前端按分组切换渲染）。
 _BASE_ORDER: tuple[tuple[str, str, bool], ...] = (
     ("time", "时间", True),
-    ("code", "代码", False),
-    ("name", "名称", False),
+    ("code", "代码", True),
+    ("name", "名称", True),
     ("price", "最新价", True),
     ("pct_chg", "涨幅", True),
     ("auction_pct", "竞价涨幅", True),
     ("auction_amount", "竞价金额", True),
     ("amount", "金额", True),
     ("float_mv", "流值", True),
-    ("topics", "概念", False),
+    ("topics", "概念", True),
     ("content", "异动原因", False),
 )
 

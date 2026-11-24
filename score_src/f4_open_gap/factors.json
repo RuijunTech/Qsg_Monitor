@@ -1,0 +1,39 @@
+{
+  "merged_folder": "f4_open_gap",
+  "code_file": "f4_open_gap.py",
+  "factor_code_version_id": "7e2da13f-bb98-4350-b207-ed259ce66e94",
+  "code_version": 3,
+  "factor_count": 3,
+  "factors": [
+    {
+      "factor_name": "f4_intraday_ret",
+      "factor_id": "4c405e69-1450-4356-9d86-2eba0add84e0",
+      "output_field": "f4_intraday_ret",
+      "category": "momentum",
+      "input_data_types": [
+        "daily"
+      ],
+      "description": "前一日收盘价 / 当日开盘价 - 1（按确认口径）"
+    },
+    {
+      "factor_name": "f4_open_gap",
+      "factor_id": "550ec559-90fb-4889-a74f-bbc96fdb6ad0",
+      "output_field": "f4_open_gap",
+      "category": "momentum",
+      "input_data_types": [
+        "daily"
+      ],
+      "description": "开盘价 / 前一日收盘价 - 1"
+    },
+    {
+      "factor_name": "f4_open_gap_band",
+      "factor_id": "ade65217-ed1b-49ab-b8b9-c38061fa8891",
+      "output_field": "f4_open_gap_band",
+      "category": "momentum",
+      "input_data_types": [
+        "daily"
+      ],
+      "description": "开盘高开幅度位于 0.5% 至 3% 之间（1/0）"
+    }
+  ]
+}

@@ -37,10 +37,9 @@ export interface StockRow {
   is_touched: boolean;
   is_sealed: boolean;
   is_one_word: boolean;
-  limit_times: number;
+  /** 最近实际交易日是否涨停：1=连板候选，0=首板候选，null=未知 */
+  is_limit_up: number | null;
   prev_close_hist: number;
-  prev_times: number;
-  today_n: number;
   stage: string;
   auction_status: boolean;
   // #49 集合竞价挂单强弱
@@ -124,11 +123,11 @@ const NewsCell = ({ news }: { news?: string }) =>
 
 const StageTag = ({ stage }: { stage?: string }) => {
   if (!stage) return <span className="text-gray-300">-</span>;
-  const isToday = /\d+进\d+/.test(stage);
+  const color = stage === '连板' ? '#c0392b' : stage === '首板' ? '#e67e22' : '#b5895a';
   return (
     <span
       className="inline-block rounded px-1.5 py-0.5 text-[11px] font-bold text-white whitespace-nowrap"
-      style={{ background: isToday ? '#c0392b' : '#b5895a' }}
+      style={{ background: color }}
     >
       {stage}
     </span>
@@ -277,7 +276,7 @@ function matchFilter(row: StockRow, f: FilterKey): boolean {
   switch (f) {
     case 'sealed': return row.is_sealed;
     case 'oneword': return row.is_one_word;
-    case 'consecutive': return row.limit_times >= 1;
+    case 'consecutive': return row.is_limit_up === 1;
     case 'touched': return row.is_touched;
     case 'zhaban': return row.seal_state?.includes('炸板') || false;
     case 'auction': return row.auction_status;

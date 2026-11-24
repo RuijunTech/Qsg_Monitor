@@ -38,6 +38,37 @@ DDL = [
         stage TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
+    # 每只股票「最近一个实际交易日是否涨停」的最新状态（跳过停牌）。
+    # 由 app.market.limit_state 维护：daily 有行=当天交易过，limit_list_d limit='U'=涨停；
+    # daily 无行=停牌/未交易，不更新，保留上次交易日的状态。
+    """CREATE TABLE IF NOT EXISTS stock_last_limit (
+        ts_code TEXT PRIMARY KEY,
+        last_trade_date TEXT,
+        is_limit_up INTEGER,
+        source TEXT NOT NULL DEFAULT 'unknown',
+        updated_at TEXT NOT NULL
+    )""",
+    # 通用同步进度（limit_state 用它记录 state_as_of / 初始化参数）。
+    """CREATE TABLE IF NOT EXISTS sync_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    # 竞价表 09:30 冻结：meta 标记该表已冻结（空列表也需要标记）+ 冻结成员。
+    """CREATE TABLE IF NOT EXISTS auction_freeze_meta (
+        trade_date TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        frozen_at TEXT NOT NULL,
+        row_count INTEGER NOT NULL,
+        PRIMARY KEY (trade_date, table_name)
+    )""",
+    """CREATE TABLE IF NOT EXISTS auction_frozen (
+        trade_date TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        ts_code TEXT NOT NULL,
+        frozen_at TEXT NOT NULL,
+        PRIMARY KEY (trade_date, table_name, ts_code)
+    )""",
     # 竞价涨停（09:25 固定）
     """CREATE TABLE IF NOT EXISTS auction_limit (
         trade_date TEXT,
@@ -128,6 +159,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 首板盘中快照（shm 行情 → 表 → 合并进看板 SSE 流）。
@@ -142,6 +176,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 连板竞价05 快照（与首板竞价对称，池判据改为「昨日涨停」）。
@@ -154,6 +191,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 连板盘中06 快照（与首板盘中对称，池判据改为「昨日涨停」；实时视图）。
@@ -166,6 +206,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 翘板模式04 快照（今日曾跌停 ∧ 已撬开；实时视图）。数据源：Python tick 流（挂 _consume_tick）。
@@ -178,6 +221,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 容量模式02 快照（流通市值≥50亿 ∧ 昨日成交额≥5亿 ∧ 今日涨幅≥7%；实时视图）。
@@ -190,6 +236,9 @@ DDL = [
         price REAL,
         auction_pct REAL,
         auction_amount REAL,
+        "close" REAL,
+        next_day_price REAL,
+        next_day_updated_at TEXT,
         PRIMARY KEY(trade_date, ts_code)
     )""",
     # 用户策略快照（固定来源；看板「用户策略组」整行展示，不受封板概率门槛限制）。
@@ -290,6 +339,24 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("strategy_score", "release_id", "TEXT"),
     ("strategy_score", "task_id", "TEXT"),
     ("strategy_score", "activation_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("first_board_auction_snapshot", "close", "REAL"),
+    ("first_board_auction_snapshot", "next_day_price", "REAL"),
+    ("first_board_auction_snapshot", "next_day_updated_at", "TEXT"),
+    ("first_board_intraday_snapshot", "close", "REAL"),
+    ("first_board_intraday_snapshot", "next_day_price", "REAL"),
+    ("first_board_intraday_snapshot", "next_day_updated_at", "TEXT"),
+    ("consecutive_auction_snapshot", "close", "REAL"),
+    ("consecutive_auction_snapshot", "next_day_price", "REAL"),
+    ("consecutive_auction_snapshot", "next_day_updated_at", "TEXT"),
+    ("consecutive_intraday_snapshot", "close", "REAL"),
+    ("consecutive_intraday_snapshot", "next_day_price", "REAL"),
+    ("consecutive_intraday_snapshot", "next_day_updated_at", "TEXT"),
+    ("tipping_mode_snapshot", "close", "REAL"),
+    ("tipping_mode_snapshot", "next_day_price", "REAL"),
+    ("tipping_mode_snapshot", "next_day_updated_at", "TEXT"),
+    ("capacity_mode_snapshot", "close", "REAL"),
+    ("capacity_mode_snapshot", "next_day_price", "REAL"),
+    ("capacity_mode_snapshot", "next_day_updated_at", "TEXT"),
 ]
 
 

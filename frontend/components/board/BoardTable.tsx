@@ -27,19 +27,18 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import type { BoardColumn, BoardRow, BoardTableData } from '@/lib/boardTypes';
-import { fmt, fmtProb, pctColor } from './theme';
+import { amount, fmt, fmtModel, fmtProb, pctColor } from './theme';
 
 export type ContentField = 'reason' | 'news';
 
 // 排序键：基础列 key + 动态模型列 key（column_key，如 limit_up_v1.score）。
 type SortKey = string;
 
-const amount = (value: number | null) => {
-  if (value == null) return '-';
-  if (Math.abs(value) >= 100000000) return `${(value / 100000000).toFixed(2)}亿`;
-  if (Math.abs(value) >= 10000) return `${(value / 10000).toFixed(1)}万`;
-  return value.toFixed(0);
-};
+/** 封板概率低于该值：默认由「隐藏跌破行」前端过滤（库不删）。
+ *  与后端「盘中表准入门槛」无关，是独立的展示口径（2026-11-11 由 0.82 下调到 0.77）。 */
+export const FALLEN_SEAL_PROB = 0.77;
+export const isFallenRow = (row: BoardRow): boolean =>
+  row.seal_prob != null && row.seal_prob < FALLEN_SEAL_PROB;
 
 // ── 13 列定义：展示顺序/列宽都由此驱动（顺序、宽度可拖拽，见下方 shared store）──
 // 列宽按「内容刚好放得下 + 不横滚」定：单元格内边距只留 px-1(8px)，12 个固定列
@@ -58,19 +57,21 @@ type ColDef = {
 
 const COLS: ColDef[] = [
   { key: 'time', label: '时间', width: 68, minWidth: 60, sortable: true, cellClass: 'truncate font-mono text-slate-500', render: (r) => r.time?.slice(0, 8) || '-' },
-  { key: 'code', label: '代码', width: 56, minWidth: 48, cellClass: 'truncate font-mono font-semibold text-slate-700', render: (r) => r.code || '-' },
-  { key: 'name', label: '名称', width: 72, minWidth: 64, cellClass: 'truncate text-slate-800', render: (r) => r.name || '-' },
+  { key: 'code', label: '代码', width: 56, minWidth: 48, sortable: true, cellClass: 'truncate font-mono font-semibold text-slate-700', render: (r) => r.code || '-' },
+  { key: 'name', label: '名称', width: 72, minWidth: 64, sortable: true, cellClass: 'truncate text-slate-800', render: (r) => r.name || '-' },
   { key: 'price', label: '最新价', width: 60, minWidth: 52, sortable: true, cellClass: 'truncate font-mono', render: (r) => fmt(r.price) },
   { key: 'pct_chg', label: '涨幅', width: 64, minWidth: 56, sortable: true, cellClass: 'truncate font-mono font-semibold', render: (r) => <span style={{ color: pctColor(r.pct_chg) }}>{fmt(r.pct_chg, '%')}</span> },
   { key: 'auction_pct', label: '竞价涨幅', width: 64, minWidth: 56, sortable: true, cellClass: 'truncate font-mono', render: (r) => <span style={{ color: pctColor(r.auction_pct) }}>{fmt(r.auction_pct, '%')}</span> },
   { key: 'auction_amount', label: '竞价金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.auction_amount) },
   { key: 'amount', label: '金额', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.amount) },
   { key: 'float_mv', label: '流值', width: 62, minWidth: 54, sortable: true, cellClass: 'truncate font-mono', render: (r) => amount(r.float_mv) },
-  { key: 'topics', label: '概念', width: 72, minWidth: 64, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
+  { key: 'topics', label: '概念', width: 72, minWidth: 64, sortable: true, cellClass: 'truncate text-slate-600', render: (r) => { const t = r.topics?.[0]; return <span title={t || ''}>{t || '-'}</span>; } },
   { key: 'content', label: '异动原因', width: 180, minWidth: 100, cellClass: 'truncate text-slate-600', render: (r, cf) => { const c = cf === 'news' ? r.news : r.reason; return <span title={c || ''}>{c || '-'}</span>; } },
 ];
 
 const COL_BY_KEY: Record<string, ColDef> = Object.fromEntries(COLS.map((c) => [c.key, c]));
+// 名称/概念按中文拼音（ICU 排序）比较，数字串按数值比较（"2" < "10"）；时间等 ASCII 串同用。
+const COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 const DEFAULT_ORDER = COLS.map((c) => c.key);
 // 弹性列（异动原因）默认不给宽度：colgroup 不写 width → 固定列占完后剩余空间全给它
 const FLEX_KEYS = new Set(['content']);
@@ -80,25 +81,6 @@ const DEFAULT_WIDTHS: Record<string, number> = Object.fromEntries(
 // 动态模型列的默认宽度/最小宽度（得分/概率类窄列）
 const MODEL_WIDTH = 58;
 const MODEL_MIN_WIDTH = 48;
-
-// ── 模型列渲染（§5.5 format 词表；未知 format 按 float:2 兑底）──────────────
-const fmtModel = (value: number | null | undefined, format?: string | null): string => {
-  if (value == null) return '-';
-  const [kind, arg] = (format || 'float:2').split(':');
-  const digits = Number.isFinite(Number(arg)) ? Math.max(0, Math.min(6, Number(arg))) : 2;
-  switch (kind) {
-    case 'int':
-      return value.toFixed(0);
-    case 'pct':
-      return `${(value * 100).toFixed(digits)}%`;
-    case 'prob':
-      return `${(value * 100).toFixed(1)}%`;
-    case 'amount':
-      return amount(value);
-    default:
-      return value.toFixed(digits);
-  }
-};
 
 const modelColDef = (col: BoardColumn): ColDef => ({
   key: col.key,
@@ -112,8 +94,10 @@ const modelColDef = (col: BoardColumn): ColDef => ({
 
 // ── 列顺序/列宽的共享存档（6~7 张表共用一份；localStorage 持久化）──────────────
 type Prefs = { order: string[]; widths: Record<string, number> };
-// v6：多模型动态列切换（score/seal_prob 移出基础列），旧存档一律作废。
-const STORAGE_KEY = 'qsg:board:columns:v6';
+// v7：动态模型列改为按后端 payload 位置落位（概念列之前）；v6 存档里的模型列键
+// 丢弃（基础列顺序/列宽保留），由 ensureColumns 按 payload 重新插入。
+const STORAGE_KEY = 'qsg:board:columns:v7';
+const LEGACY_STORAGE_KEYS = ['qsg:board:columns:v6'];
 const DEFAULT_PREFS: Prefs = { order: DEFAULT_ORDER, widths: DEFAULT_WIDTHS };
 
 function sanitizePrefs(raw: unknown, known: Set<string>): Prefs {
@@ -139,7 +123,10 @@ function sanitizePrefs(raw: unknown, known: Set<string>): Prefs {
 function loadPrefs(): Prefs {
   if (typeof window === 'undefined') return DEFAULT_PREFS;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    // 新键优先；旧键（v6）读出来同样过一遍清洗：清洗只认基础列，模型列键（含
+    // '.'）不进存档 → 首帧由 ensureColumns 按 payload 位置插入。
+    const legacy = LEGACY_STORAGE_KEYS.map((key) => window.localStorage.getItem(key)).find(Boolean);
+    const raw = window.localStorage.getItem(STORAGE_KEY) || legacy || null;
     // 模块加载时尚无动态列信息，先用基础列集合清洗；动态列由 ensureColumns 合入。
     return raw ? sanitizePrefs(JSON.parse(raw), new Set(DEFAULT_ORDER)) : DEFAULT_PREFS;
   } catch {
@@ -196,7 +183,8 @@ interface Props {
   columns?: BoardColumn[];
   contentField?: ContentField;
   hideHidden?: boolean;
-  onSelect?: (row: BoardRow, contentField: ContentField) => void;
+  /** 隐藏「已跌破 FALLEN_SEAL_PROB」的行（前端过滤，不动库；与表头计数保持一致）。 */
+  hideFallen?: boolean;
 }
 
 // 可拖拽表头：整格拖动换位（>5px 才算拖动，否则算点击排序）；右缘 handle 拖列宽。
@@ -251,7 +239,7 @@ function SortableTh({
   );
 }
 
-export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true, onSelect }: Props) {
+export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true, hideFallen = false }: Props) {
   const { order, widths } = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   // 动态列定义（D18）：基础列（内置渲染）+ 模型列（columns 驱动，format 渲染）。
   const colDefs = useMemo(() => {
@@ -277,28 +265,32 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
   const valueOf = useCallback(
-    (row: BoardRow, key: string): number | string | null | undefined =>
-      defsRef.current.modelKeys.has(key) ? row.model_values?.[key] ?? null : row[key as keyof BoardRow] as number | string | null,
+    (row: BoardRow, key: string): number | string | null | undefined => {
+      if (defsRef.current.modelKeys.has(key)) return row.model_values?.[key] ?? null;
+      // 概念列展示的是首个题材，排序口径与展示保持一致。
+      if (key === 'topics') return row.topics?.[0] ?? null;
+      return row[key as keyof BoardRow] as number | string | null;
+    },
     [],
   );
 
   const rows = useMemo(() => {
-    const visible = hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows;
+    const shown = (hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows)
+      .filter((row) => !(hideFallen && isFallenRow(row)));
     const dir = asc ? 1 : -1;
-    return [...visible].sort((a, b) => {
-      // 空值（含时间空串）无论升/降一律排最后。
-      if (sort === 'time') {
-        const av = a.time || '';
-        const bv = b.time || '';
-        if (!av || !bv) return !av && !bv ? 0 : !av ? 1 : -1;
-        return av < bv ? -dir : av > bv ? dir : 0;
-      }
+    return [...shown].sort((a, b) => {
       const av = valueOf(a, sort);
       const bv = valueOf(b, sort);
-      if (av == null || bv == null) return av == null && bv == null ? 0 : av == null ? 1 : -1;
-      return av < bv ? -dir : av > bv ? dir : 0;
+      // 空值（null/undefined/空串，含时间空串）无论升/降一律排最后。
+      const aEmpty = av == null || av === '';
+      const bEmpty = bv == null || bv === '';
+      if (aEmpty || bEmpty) return aEmpty && bEmpty ? 0 : aEmpty ? 1 : -1;
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return av < bv ? -dir : av > bv ? dir : 0;
+      }
+      return COLLATOR.compare(String(av), String(bv)) * dir;
     });
-  }, [hideHidden, sort, asc, table.rows, valueOf]);
+  }, [hideHidden, hideFallen, sort, asc, table.rows, valueOf]);
 
   const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
   // 表的最小宽度 = 固定列之和 + 弹性列下限（弹性列本身不写死宽度，吃掉剩余空间）
@@ -411,23 +403,29 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
                 <td colSpan={order.length} className="px-3 py-6 text-center text-slate-400">暂无数据</td>
               </tr>
             ) : (
-              rows.map((row, index) => (
-                <tr
-                  key={row.row_id}
-                  onClick={() => onSelect?.(row, contentField)}
-                  className={`cursor-pointer border-b border-slate-100 hover:bg-blue-50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}
-                >
-                  {order.map((k) => {
-                    const col = colDefs.byKey[k];
-                    if (!col) return null;
-                    return (
-                      <td key={k} className={`px-1 py-1 ${col.cellClass ?? ''}`}>
-                        {col.render(row, contentField)}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))
+              rows.map((row, index) => {
+                const fallen = isFallenRow(row);
+                return (
+                  <tr
+                    key={row.row_id}
+                    // 跌破行底色固定 #F5E6B8（hover 加深一档，保持有反馈）：视觉口径，
+                    // 判定阈值仍是 FALLEN_SEAL_PROB，两处一起改要同步本注释。
+                    className={`border-b border-slate-100 ${fallen
+                      ? 'bg-[#F5E6B8] hover:bg-[#EFDCA3]'
+                      : `hover:bg-blue-50/50 ${index % 2 ? 'bg-slate-50/50' : 'bg-white'}`}`}
+                  >
+                    {order.map((k) => {
+                      const col = colDefs.byKey[k];
+                      if (!col) return null;
+                      return (
+                        <td key={k} className={`px-1 py-1 ${col.cellClass ?? ''}`}>
+                          {col.render(row, contentField)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>

@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from app.board import columns, first_board_intraday, sources
+from app.board import _snapshot_common, columns, first_board_intraday, sources
 from app.persistence.schema import init_immutable_db
 
 
@@ -125,12 +125,14 @@ def test_build_panels_only_fills_intraday_table(monkeypatch, tmp_path):
     _seed_seal_prob(path, "20260915", ["600001.SH"])
     result = first_board_intraday.build_panels("20260915")
     assert "market_time" not in result and "session" not in result
-    assert [group["id"] for group in result["groups"]] == ["first", "consecutive", "capacity", "news"]
+    assert [group["id"] for group in result["groups"]] == [
+        "user_strategy", "first", "consecutive", "capacity", "news"
+    ]
 
-    tables = {t["id"]: t for group in result["groups"][:3] for t in group["tables"]}
+    tables = {t["id"]: t for group in result["groups"] if group["id"] != "news" for t in group["tables"]}
     assert tables["first_board_intraday"]["count"] == 1
     assert tables["first_board_auction"]["count"] == 0
-    assert result["groups"][3]["tables"][0]["rows"] == []
+    assert result["groups"][-1]["tables"][0]["rows"] == []
 
     row = tables["first_board_intraday"]["rows"][0]
     assert set(columns.FIELDS) <= set(row)
@@ -159,3 +161,23 @@ def test_intraday_rows_take_auction_columns_from_auction_limit(monkeypatch, tmp_
     rows = {t["id"]: t for group in result["groups"][:3] for t in group["tables"]}["first_board_intraday"]["rows"]
     assert rows[0]["auction_pct"] == 10.0
     assert rows[0]["auction_amount"] == 2.5e7
+
+
+def test_first_board_intraday_uses_080_entry_threshold(monkeypatch, tmp_path):
+    """首板盘中：新进列表要求 seal_prob >= 0.82。"""
+    path = _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
+    monkeypatch.setattr(_snapshot_common, "INTRADAY_MIN_SEAL_PROB", 0.82)
+
+    first_board_intraday.update_snapshot(
+        "20260915",
+        {
+            "600001.SH": _snap(_ns(10, 0), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0),
+            "600002.SH": _snap(_ns(10, 1), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0),
+        },
+    )
+    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.81)
+    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.83)
+
+    rows = first_board_intraday.build_rows("20260915")
+    assert {row["row_id"] for row in rows} == {"600002.SH"}

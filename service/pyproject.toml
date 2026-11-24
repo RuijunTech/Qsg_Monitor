@@ -18,10 +18,15 @@ dependencies = [
     "pandas>=2.0",
     "xgboost>=2.0",
     "SQLAlchemy>=2.0",
+    "PyYAML>=6.0",
     "signal-code-spec @ file:../signal-code-spec/python",
 ]
 
 [project.optional-dependencies]
+qlib = [
+    "pyqlib==0.9.7",
+    "lightgbm==4.7.0",
+]
 dev = [
     "pytest>=8.2.0",
     "httpx>=0.27.0",

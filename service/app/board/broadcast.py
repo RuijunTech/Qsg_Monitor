@@ -18,8 +18,9 @@ import hashlib
 import json
 import logging
 import os
+import time
 
-from . import sources
+from . import prev_pool, sources
 from . import state as board_state
 from ._snapshot_common import metrics_from_tables
 from .capacity_mode import build_panels as build_capacity_mode_panels
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 # 推送间隔（秒）：与后端快照写入节奏（quote/signal_ingest.py::_poll_loop 0.5s）对齐
 PUSH_INTERVAL = float(os.getenv("BOARD_PUSH_INTERVAL", "0.5"))
+# 盘后终值变化探测节流（秒）：对齐 load_model_close_block 的 @_read_cached TTL，
+# 避免「快照代次不变」的非交易时段每拍都查一次库。
+CLOSE_PROBE_INTERVAL = float(os.getenv("BOARD_CLOSE_PROBE_INTERVAL", "30"))
 
 
 def build_panels() -> dict:
@@ -53,6 +57,11 @@ def build_panels() -> dict:
             build_user_strategy_panels(trade_date),
         ]
         merged = _merge_panels(trade_date, payloads)
+        # 日终终值表（issue #58）：有行才附带；无行时帧与之前完全一致。
+        # 前端据此显示入口按钮 + 弹窗展示，不做打分/门槛二次计算。
+        close_block = sources.load_model_close_block(trade_date)
+        if close_block:
+            merged["model_score_close"] = close_block
         # 全量列序（D18）：基础 11 列 + 模型列；帧 hash 去重天然覆盖列变化。
         from .columns import panels_columns
 
@@ -80,6 +89,13 @@ def _merge_panels(trade_date: str, payloads: list[dict]) -> dict:
     groups = []
     for group in base["groups"]:
         tables = [chosen.get(table["id"], table) for table in group["tables"]]
+        for table in tables:
+            if table["id"] in prev_pool.TABLES and "prev_pool" not in table:
+                try:
+                    table["prev_pool"] = prev_pool.metrics(trade_date, table["id"])
+                except Exception:  # noqa: BLE001 - 指标失败不能拖垮整帧
+                    logger.warning("board: 计算 %s 的 prev_pool 失败", table["id"], exc_info=True)
+                    table["prev_pool"] = None
         groups.append(
             {**group, "tables": tables, "metrics": metrics_from_tables(tables, day_prices)}
         )
@@ -96,6 +112,9 @@ class BoardBroadcaster:
         self._latest_hash: str | None = None
         self._task: asyncio.Task | None = None
         self._last_gen = -1  # 上次构建时的看板代次（不变=数据未变，跳过构建）
+        # 盘后终值表（model_score_close）变化探测状态
+        self._last_close_sig: tuple[str, str] | None = None
+        self._last_close_probe = 0.0
 
     def subscribe(self) -> asyncio.Queue[str]:
         """注册一个订阅队列；有最近帧时立即入队补发（新连接不用等下一拍）。"""
@@ -139,11 +158,15 @@ class BoardBroadcaster:
             # latest is None（刚启动）时无条件构建一次，预热 SQLite 冷缓存。
             gen = board_state.generation()
             if gen == self._last_gen and self._latest is not None:
-                continue
+                # 快照代次没变（收盘后/非交易时段）。但盘后终值表由独立进程
+                # close_main 直写库、不 bump 代次，这里节流探测一次，变了才重建。
+                if not self._close_block_changed():
+                    continue
             try:
                 # 6 个 builder 是同步 SQLite 读，放线程池避免阻塞事件循环
                 payload = await asyncio.to_thread(build_panels)
                 self._last_gen = gen
+                self._last_close_sig = self._sig_from_payload(payload)
             except Exception:  # noqa: BLE001
                 logger.warning("board broadcast: 本拍构建失败，跳过", exc_info=True)
                 continue
@@ -162,6 +185,34 @@ class BoardBroadcaster:
                     while not queue.empty():
                         queue.get_nowait()
                     queue.put_nowait(frame)
+
+    @staticmethod
+    def _sig_from_payload(payload: dict) -> tuple[str, str]:
+        """从构建出的帧提取终值表签名，作为下次「是否变化」的比较基准。"""
+        block = payload.get("model_score_close")
+        if not block:
+            return ("0", "")
+        return (str(block.get("rows") or 0), str(block.get("updated_at") or ""))
+
+    def _close_block_changed(self) -> bool:
+        """节流探测盘后终值表是否变化（``CLOSE_PROBE_INTERVAL`` 一次）。
+
+        盘后终值由独立进程 close_main 直写 immutable.db，不 bump 看板代次；
+        广播在「快照代次不变」时靠这个探测知道终值表变了、需要重建一帧。
+        """
+        now = time.monotonic()
+        if now - self._last_close_probe < CLOSE_PROBE_INTERVAL:
+            return False
+        self._last_close_probe = now
+        try:
+            sig = sources.close_block_signature(sources.panels_trade_date())
+        except Exception:  # noqa: BLE001 - 探测失败不阻断，下个周期再试
+            return False
+        if sig == self._last_close_sig:
+            return False
+        # 终值表变了：清跨轮次缓存，确保下一帧立即读到新值（不等 30s TTL）。
+        sources.invalidate_board_reads()
+        return True
 
 
 # 进程级单例：路由订阅它，lifespan 负责启停

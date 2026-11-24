@@ -1,0 +1,42 @@
+{
+  "merged_folder": "f2_limit_state",
+  "code_file": "f2_limit_state.py",
+  "factor_code_version_id": "e9d10452-2cf6-4870-9fe1-db46e932892a",
+  "code_version": 1,
+  "factor_count": 3,
+  "factors": [
+    {
+      "factor_name": "f2_has_limit_3d",
+      "factor_id": "5a585d11-3f46-4ad7-8c38-4613d39341ff",
+      "output_field": "f2_has_limit_3d",
+      "category": "momentum",
+      "input_data_types": [
+        "daily",
+        "tick"
+      ],
+      "description": "T-3..T-1 内是否存在涨停（1/0）"
+    },
+    {
+      "factor_name": "f2_limit_days_ago",
+      "factor_id": "f34e2874-b13f-45f3-b06d-4dd71b136407",
+      "output_field": "f2_limit_days_ago",
+      "category": "momentum",
+      "input_data_types": [
+        "daily",
+        "tick"
+      ],
+      "description": "最近一次涨停距今交易日数（1/2/3），无涨停缺失"
+    },
+    {
+      "factor_name": "f2_limit_pos",
+      "factor_id": "f94ef307-967b-4e92-b4f8-accb605fe8e2",
+      "output_field": "f2_limit_pos",
+      "category": "momentum",
+      "input_data_types": [
+        "daily",
+        "tick"
+      ],
+      "description": "涨停日收盘价 / T-3..T-1 最高价的最大值"
+    }
+  ]
+}

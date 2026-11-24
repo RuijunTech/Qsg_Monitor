@@ -4,7 +4,8 @@
 ``first_board_intraday_snapshot`` 表 ──▶ ``build_panels`` 只读表。
 
 规则（见 docs/design/board/board-contract.md §6）：**实时视图**——仅 `tick_time >= 09:30` 且
-`price >= 涨停价`（昨日未涨停）时该行存在，炸板即 DELETE；无冻结列。写入逻辑见 `_snapshot_common`。
+`price >= 涨停价`（昨日未涨停）时该行存在，炸板不删（只增不删）；无冻结列。写入逻辑见 `_snapshot_common`。
+池判据：`stock_last_limit.is_limit_up == 0`（昨日未涨停）∧ 今日曾触板。
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None
         snapshots = read_snapshots()
     if not snapshots:
         return 0
-    return write_intraday_snapshot(TABLE, trade_date, snapshots, lambda times: times == 0, align_price=True)
+    return write_intraday_snapshot(TABLE, trade_date, snapshots, lambda state: state == 0, align_price=True)
 
 
 def build_rows(trade_date: str) -> list[dict[str, Any]]:

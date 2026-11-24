@@ -120,6 +120,16 @@ def build_sector_engine():
         return None
 
 
+# 回放轻量消费开关：跳过报警 / 题材引擎 / 分钟 K 线聚合（详见 _consume_tick docstring）。
+# 默认关；**仅建议回放时开启**（live 会失去报警与题材推送）。
+_LIGHT_CONSUME = os.getenv("TICK_CONSUME_LIGHT", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+
 def _consume_tick(tick) -> None:
     """单个 tick 的处理：三条件报警 + market 快照缓存 + 题材引擎 + 集合竞价涨停 + K线聚合。
 
@@ -128,12 +138,21 @@ def _consume_tick(tick) -> None:
 
     热路径：10 倍速回放约 6k tick/s，所有依赖在模块级解析（原来每次调用都做
     5 次 ``from ... import``，占总 CPU 的百分之几）。
+
+    ``TICK_CONSUME_LIGHT=1`` 时跳过只服务页面之外的三个副产品（报警 / 题材引擎 /
+    分钟 K 线聚合），仅用于快速回放。保留项都不能砍：
+
+    - ``tick_cache``：prev_pool（昨日池今日）、看板行内最新价、组级四价；
+    - ``tipping_mode``：翘板模式04 的**唯一**写入路径（shm 那条不含它）；
+    - ``update_auction_limit`` / ``record_auction_snapshot``：看板竞价 3 列来自
+      ``auction_limit``（列契约见 board/columns.py）。
     """
-    try:
-        for alert in state.quote_engine.evaluate(tick):
-            state.bus.publish(alert)
-    except Exception:  # noqa: BLE001
-        pass
+    if not _LIGHT_CONSUME:
+        try:
+            for alert in state.quote_engine.evaluate(tick):
+                state.bus.publish(alert)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         market_state.tick_cache.update(tick)
     except Exception:  # noqa: BLE001
@@ -150,6 +169,8 @@ def _consume_tick(tick) -> None:
         record_auction_snapshot(tick, _current_trade_date())
     except Exception:  # noqa: BLE001
         pass
+    if _LIGHT_CONSUME:
+        return
     if sector_state.sector_engine is not None:
         try:
             sector_state.sector_engine.process(tick)
@@ -166,6 +187,10 @@ async def lifespan(app: FastAPI):
     # 0. 不可变状态库（盘前静态数据 + 盘中事件/K线）先就绪，供排查与后续 Rust 迁移对账
     #    （init 内含多模型打分的建表 + 表空 seed，D15/D28）
     init_immutable_db(immutable_db_path())
+    if _LIGHT_CONSUME:
+        logger.warning(
+            "tick: TICK_CONSUME_LIGHT=1 —— 跳过报警/题材引擎/分钟K聚合（仅回放场景使用）"
+        )
 
     # 0.05 多模型分数消费者（分数段 v2 → model_score_latest；替代旧 consumer_runtime）
     from .scoring.multi_lifecycle import shutdown_multi, startup_multi
@@ -182,6 +207,7 @@ async def lifespan(app: FastAPI):
         logger.info("scoring: 正式版本 %s 就绪", scoring_startup.release_id)
 
     from .startup_checks import (
+        check_board_exclusions,
         check_prev_limit_data,
         check_stock_names,
         check_sector_engine,
@@ -196,8 +222,14 @@ async def lifespan(app: FastAPI):
     startup_results.extend(check_sector_engine(sector_state.sector_engine))
 
     # 2. 加载昨日涨停 / 跌停数据 + 全市场股票名称
-    #    优先用本地 tushare_db 缓存（127.0.0.1:8000），失败时回退到直接调 Tushare HTTP
-    from .market.tushare_local import query_local, is_available
+    #    直接向 Tushare 拉取；结果只放内存（market_state）+ 落 immutablev2，
+    #    不依赖本地 tushare_db 服务/缓存文件。
+    from .market.tushare_remote import (
+        fetch_kpl_list,
+        fetch_limit_list,
+        fetch_limit_list_ths,
+        fetch_stock_basic,
+    )
 
     # 确定昨日日期：优先环境变量，否则自动计算今天的前一交易日
     prev_date = os.getenv("QUOTE_PREV_DATE", "")
@@ -225,14 +257,12 @@ async def lifespan(app: FastAPI):
     if prev_date:
         logger.info("market: 准备加载昨日涨跌停数据，日期 = %s", prev_date)
         try:
-            rows = query_local(
-                "limit_list_d",
-                {"trade_date": prev_date},
-                ["ts_code","name","close","pct_chg","limit_times","limit","open_times","first_time"]
-            )
+            rows = await asyncio.to_thread(fetch_limit_list, prev_date)
+            market_state.prev_limit_up.clear()
+            market_state.prev_limit_down.clear()
             for r in rows:
                 if r.get("limit") == "U":
-                    # limit_times 可能是字符串（SQLite 返回），统一转 int
+                    # limit_times 统一转 int（远程可能返回字符串/浮点）
                     if r.get("limit_times") is not None:
                         r["limit_times"] = int(r["limit_times"])
                     market_state.prev_limit_up[r["ts_code"]] = r
@@ -240,7 +270,7 @@ async def lifespan(app: FastAPI):
                     market_state.prev_limit_down[r["ts_code"]] = r
             up_count = len(market_state.prev_limit_up)
             down_count = len(market_state.prev_limit_down)
-            logger.info("market: ✅ 昨日涨停=%d 跌停=%d (日期=%s, 来源: tushare_db 本地)",
+            logger.info("market: ✅ 昨日涨停=%d 跌停=%d (日期=%s, 来源: Tushare 远程)",
                         up_count, down_count, prev_date)
             startup_results.extend(check_prev_limit_data(prev_date, up_count, down_count))
             # 落库昨日涨跌停：键为**本交易日**（看板按 trade_date 读取连板天数）
@@ -258,12 +288,51 @@ async def lifespan(app: FastAPI):
         logger.error("market: ⚠️  无法确定昨日日期，跳过昨日涨跌停加载")
         startup_results.extend(check_prev_limit_data(None, 0, 0))
 
-    # 全市场股票名称（优先本地缓存）
+    # 2.1 首板/连板状态表：启动时维护到「日历上的上一个交易日」。
+    #     - 已处理过 → state_as_of 命中，零 Tushare 请求；
+    #     - 漏跑 → 按交易日逐日补；
+    #     - 多进程同时启动 → limit_state 内部 flock 串行化。
+    #     - 失败时内存 map 留空：首板/连板都按 unknown 处理，不误判。
+    if prev_date:
+        try:
+            from .market import limit_state as limit_state_mod
+
+            stats = await asyncio.to_thread(
+                limit_state_mod.maintain_as_of, prev_date, immutable_db_path()
+            )
+            logger.info("market: limit_state 维护完成 %s", stats)
+            limit_up_map = await asyncio.to_thread(
+                limit_state_mod.load_limit_up_map, immutable_db_path()
+            )
+            market_state.prev_limit_state = limit_up_map
+            market_state.prev_limit_state_date = prev_date
+            state.quote_engine.set_prev_limit_up(
+                {code for code, value in limit_up_map.items() if value == 1}
+            )
+            logger.info(
+                "market: 首板/连板状态 %d 只（known=%d, limit_up=%d）",
+                len(limit_up_map),
+                sum(1 for value in limit_up_map.values() if value is not None),
+                sum(1 for value in limit_up_map.values() if value == 1),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "market: ❌ limit_state 维护失败(%s)，首板/连板按 unknown 处理", exc
+            )
+            market_state.prev_limit_state = {}
+            market_state.prev_limit_state_date = ""
+            state.quote_engine.set_prev_limit_up(set())
+    else:
+        market_state.prev_limit_state = {}
+        market_state.prev_limit_state_date = ""
+        state.quote_engine.set_prev_limit_up(set())
+
+    # 全市场股票名称（Tushare 远程）
     try:
-        name_rows = query_local("stock_basic", {"list_status": "L"}, ["ts_code","name","symbol"])
+        name_rows = await asyncio.to_thread(fetch_stock_basic)
         market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows if r.get("name")}
         stock_count = len(market_state.stock_names)
-        logger.info("market: 股票名称字典加载完成，%d 条（来源: tushare_db 本地）", stock_count)
+        logger.info("market: 股票名称字典加载完成，%d 条（来源: Tushare 远程）", stock_count)
         startup_results.extend(check_stock_names(stock_count))
         # 落库股票名称：看板「名称」列按 trade_date 无关的静态表读取
         try:
@@ -272,20 +341,8 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001
             logger.warning("market: 股票名称落库失败(%s)，看板将降级用内存字典", exc)
     except Exception as exc:  # noqa: BLE001
-        # 本地失败，回退到直接 Tushare HTTP
-        logger.warning("market: 本地 tushare_db 读取名称失败(%s)，尝试直接回源", exc)
-        try:
-            from .sector.tushare_client import TushareClient, load_token
-            client2 = TushareClient(load_token())
-            name_rows2 = client2.fetch("stock_basic", {"list_status": "L"}, "ts_code,name,symbol")
-            client2.close()
-            market_state.stock_names = {r["ts_code"]: r["name"] for r in name_rows2 if r.get("name")}
-            stock_count = len(market_state.stock_names)
-            logger.info("market: 名称字典回源完成，%d 条", stock_count)
-            startup_results.extend(check_stock_names(stock_count))
-        except Exception as exc2:  # noqa: BLE001
-            logger.error("market: 名称字典全部失败(%s)", exc2)
-            startup_results.extend(check_stock_names(0))
+        logger.error("market: ❌ 名称字典加载失败(%s)", exc)
+        startup_results.extend(check_stock_names(0))
 
     # 异动原因（lu_desc）：启动时取当日 limit_list_ths 涨停池；当日两源都空则回退上一交易日。
     # 每个候选日都先 limit_list_ths 后 kpl_list；两日两源全空则不动数据库（保留旧值）。
@@ -300,7 +357,7 @@ async def lifespan(app: FastAPI):
         lu_rows: list[dict] = []
         for day in lu_days:
             try:
-                ths_rows = query_local("limit_list_ths", {"trade_date": day})
+                ths_rows = await asyncio.to_thread(fetch_limit_list_ths, day)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("market: 读取 limit_list_ths 失败 day=%s (%s)", day, exc)
                 ths_rows = []
@@ -312,7 +369,7 @@ async def lifespan(app: FastAPI):
                 logger.info("market: 异动原因来源 limit_list_ths(%s) %d 条", day, len(ths_rows))
                 break
             try:
-                kpl_rows = query_local("kpl_list", {"trade_date": day})
+                kpl_rows = await asyncio.to_thread(fetch_kpl_list, day)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("market: 读取 kpl_list 失败 day=%s (%s)", day, exc)
                 kpl_rows = []
@@ -329,21 +386,22 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         logger.warning("market: 异动原因落库失败(%s)，看板回落 events.db.reason", exc)
 
-    # ST 名单（仅今日；live 直拉、不入库）—— board 页不展示北交所 / ST
+    # ST / 退市整理 排除名单（按交易日作用域）—— board 页不展示北交所 / ST / 退市整理。
+    # live：stock_basic 当日名称（主判据）+ Tushare stock_st；stock_st 为空/失败时
+    # 由监视任务在 09:35 前重试（见 board.exclusion_refresh）。
     try:
-        from .sector.tushare_client import TushareClient, load_token
-        from .board._snapshot_common import set_st_codes
+        from .board import exclusion_refresh
 
         st_date = live_trade_date or _today_str()
-        client_st = TushareClient(load_token())
-        try:
-            st_rows = client_st.stock_st(st_date)
-        finally:
-            client_st.close()
-        set_st_codes(st_date, [r.get("ts_code") for r in st_rows])
-        logger.info("market: ST 名单加载 %d 条（trade_date=%s，来源: Tushare stock_st）", len(st_rows), st_date)
+        st_snapshot = await asyncio.to_thread(exclusion_refresh.refresh_for, st_date, "live")
+        logger.info(
+            "market: 排除名单 ST=%d 退市整理=%d（trade_date=%s，来源: %s）",
+            st_snapshot["st_count"], st_snapshot["delisting_count"],
+            st_snapshot["trade_date"], st_snapshot["source"],
+        )
+        startup_results.extend(check_board_exclusions(st_snapshot))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("market: ST 名单加载失败(%s)，board 不做 ST 过滤", exc)
+        logger.warning("market: 排除名单加载失败(%s)，board 不做 ST/退市整理 过滤", exc)
 
     # 记录启动检查结果
     log_startup_checks(startup_results)
@@ -359,6 +417,14 @@ async def lifespan(app: FastAPI):
     source     = MockAggregationSource(state.bus)
     mock_task  = asyncio.create_task(source.run())
     await state.quote_control.start_initial()
+    # 排除名单监视：交易日切换（跨日 / 回放 seek）时重算；live 空名单 09:35 前重试。
+    from .board import exclusion_refresh
+
+    exclusion_task = asyncio.create_task(exclusion_refresh.watch_forever(), name="board-exclusions")
+    # 昨日池今日：独立于看板订阅者的 live 落库任务（历史日靠它写库）
+    from .board import prev_pool
+
+    prev_pool_task = asyncio.create_task(prev_pool.watch_forever(), name="board-prev-pool")
     # 启动信号摄入（live 模式实时跟随）
     # 信号链路是可选的：quote-ingest 缺失/启动失败不应拖垮整个后端（看板、
     # tick 消费、回放控制仍需可用），失败时降级并记 WARNING。
@@ -374,14 +440,82 @@ async def lifespan(app: FastAPI):
     mock_task.cancel()
     await state.signal_ingest.stop()
     await broadcaster.stop()
+    exclusion_task.cancel()
+    await asyncio.gather(exclusion_task, return_exceptions=True)
+    prev_pool_task.cancel()
+    await asyncio.gather(prev_pool_task, return_exceptions=True)
     shutdown_multi()
     shutdown_scoring()
     await state.quote_control.shutdown()
     await asyncio.gather(mock_task, return_exceptions=True)
 
 
+_GZIP_DEFAULT_LEVEL = 1
+_GZIP_DEFAULT_MIN_SIZE = 500
+
+
+def _gzip_exclude_types() -> tuple[str, ...]:
+    """压缩排除表：与 Starlette 默认值一致，**但不排除** text/event-stream。"""
+    try:
+        from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES as defaults
+    except ImportError:  # pragma: no cover - 兼容旧版 Starlette
+        defaults = (
+            "application/gzip",
+            "application/x-gzip",
+            "application/zip",
+            "audio/*",
+            "font/woff",
+            "font/woff2",
+            "image/avif",
+            "image/gif",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "text/event-stream",
+            "video/*",
+        )
+    return tuple(t for t in defaults if t != "text/event-stream")
+
+
+def gzip_options() -> dict | None:
+    """HTTP 压缩配置：``HTTP_GZIP=0`` 关闭；级别/最小体积可调。
+
+    返回 ``None`` 表示不安装 ``GZipMiddleware``（出问题时的急停开关）。
+    """
+    if os.getenv("HTTP_GZIP", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    try:
+        level = int(os.getenv("HTTP_GZIP_LEVEL", str(_GZIP_DEFAULT_LEVEL)))
+    except ValueError:
+        level = _GZIP_DEFAULT_LEVEL
+    try:
+        minimum_size = int(os.getenv("HTTP_GZIP_MIN_SIZE", str(_GZIP_DEFAULT_MIN_SIZE)))
+    except ValueError:
+        minimum_size = _GZIP_DEFAULT_MIN_SIZE
+    return {
+        "minimum_size": max(0, minimum_size),
+        "compresslevel": min(9, max(1, level)),
+        "exclude_content_types": _gzip_exclude_types(),
+    }
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="Qsg_Monitor", version="0.1.0", lifespan=lifespan)
+
+    # HTTP 压缩（看板 SSE + JSON 出流量成本）：
+    # Starlette 默认把 text/event-stream 排除，这里显式去掉；level=1 实测
+    # 106KB 帧 0.56ms（level 9 为 2.09ms、体积只差 ~3 个百分点）。
+    gzip_cfg = gzip_options()
+    if gzip_cfg is not None:
+        from starlette.middleware.gzip import GZipMiddleware
+
+        app.add_middleware(GZipMiddleware, **gzip_cfg)
+        logger.info(
+            "http: gzip 已启用（含 text/event-stream） level=%d min_size=%d",
+            gzip_cfg["compresslevel"], gzip_cfg["minimum_size"],
+        )
+    else:
+        logger.info("http: gzip 已关闭（HTTP_GZIP=0）")
 
     # CORS：允许前端（dev :3001 / main :3000）跨域访问后端
     # 生产环境应收紧为具体域名/IP，开发期放行所有来源

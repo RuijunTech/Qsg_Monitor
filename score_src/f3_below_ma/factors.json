@@ -1,0 +1,19 @@
+{
+  "merged_folder": "f3_below_ma",
+  "code_file": "f3_below_ma.py",
+  "factor_code_version_id": "28720b01-00ff-48a6-89ce-8175f6cba496",
+  "code_version": 1,
+  "factor_count": 1,
+  "factors": [
+    {
+      "factor_name": "f3_below_ma",
+      "factor_id": "7d528d9b-20c0-48a5-91d1-157ad0143d39",
+      "output_field": "f3_below_ma",
+      "category": "momentum",
+      "input_data_types": [
+        "daily"
+      ],
+      "description": "前一交易日最高价 / 该日 5 日收盘均线（含前一日）；<1 表示最高价在均线下方"
+    }
+  ]
+}

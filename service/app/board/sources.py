@@ -37,8 +37,10 @@ logger = logging.getLogger(__name__)
 EVENTS_DB = Path(os.getenv("EVENTS_DB", "/nas/event-stocks-cj/events.db"))
 SNAPSHOT_SEGMENT = os.getenv("MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregation_snapshot")
 
-# Tushare circ_mv 单位为万元，看板列统一为元
+# Tushare circ_mv / float_share 单位为万元，看板列统一为元
 WAN_YUAN = 1e4
+# Tushare daily.amount 单位为**千元**（注意不是万元），看板列统一为元
+QIAN_YUAN = 1e3
 
 
 def today() -> str:
@@ -130,6 +132,8 @@ class BoardFacts:
     name: str = ""
     # 盘前（Tushare limit_list_d / daily_basic / stock_basic）
     prev_limit_times: int = 0
+    # 首板/连板判定：最近实际交易日是否涨停（1/0/None）
+    prev_limit_up: int | None = 0
     prev_limit_type: str = ""
     prev_close: float | None = None
     float_mv: float | None = None  # 元
@@ -389,6 +393,103 @@ def load_prev_limit(trade_date: str) -> dict[str, dict[str, Any]]:
     }
 
 
+class _DefaultZeroMap(dict[str, int | None]):
+    """历史回放回退：缺失股票按 0（未涨停）处理，而不是 None。"""
+
+    def get(self, key: str, default: int | None = None) -> int | None:
+        return super().get(key, 0 if default is None else default)
+
+
+@_scope_cached
+def load_limit_state(trade_date: str) -> dict[str, int | None]:
+    """首板/连板判定的二值状态：``{ts_code: 1 | 0 | None}``。
+
+    - 内存中有 ``market_state.prev_limit_state``（live 由 stock_last_limit 装载，
+      replay 由 load_for_trade_date 派生）→ 直接使用。
+    - 内存为空且是历史/回放日期 → 回退旧的 ``daily_limit`` 语义：
+      有 U 行=1，其余（含缺失/ D / Z）=0。
+    - 内存为空且是今日 → 返回空 map（unknown），避免数据未就绪时误判首板。
+
+    历史回退返回 ``defaultdict(int)``：缺失股票按 0 处理，与旧版
+    ``limit_times`` 缺失=0 的口径一致；live 表则包含全市场行，缺失=unknown。
+    """
+    from ..market import state as market_state
+
+    if market_state.prev_limit_state and market_state.prev_limit_state_date:
+        return market_state.prev_limit_state
+    if trade_date == today():
+        return {}
+
+    result: dict[str, int | None] = _DefaultZeroMap()
+    for code, row in load_prev_limit(trade_date).items():
+        result[code] = 1 if row.get("limit_type") == "U" else 0
+    return result
+
+
+@_read_cached
+def _auction_freeze_meta(table: str, trade_date: str) -> bool:
+    rows = _select(
+        "auction_freeze_meta",
+        "row_count",
+        "trade_date = ? AND table_name = ?",
+        (trade_date, table),
+    )
+    return bool(rows)
+
+
+@_read_cached
+def _auction_frozen_codes(table: str, trade_date: str) -> frozenset[str]:
+    rows = _select(
+        "auction_frozen",
+        "ts_code",
+        "trade_date = ? AND table_name = ?",
+        (trade_date, table),
+    )
+    return frozenset(str(row["ts_code"]) for row in rows)
+
+
+@_scope_cached
+def load_auction_frozen(table: str, trade_date: str) -> frozenset[str] | None:
+    """竞价表 09:30 冻结成员；未冻结返回 None（空集合=已冻结且为空）。"""
+    if not _auction_freeze_meta(table, trade_date):
+        return None
+    return _auction_frozen_codes(table, trade_date)
+
+
+def save_auction_frozen(
+    table: str,
+    trade_date: str,
+    codes: Iterable[str],
+) -> int:
+    """写入竞价表冻结成员（幂等：同 (table, trade_date) 整体替换）。"""
+    code_list = sorted({str(code) for code in codes if code})
+    now = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    conn = sqlite3.connect(immutable_db_path(), timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM auction_frozen WHERE trade_date = ? AND table_name = ?",
+                (trade_date, table),
+            )
+            conn.executemany(
+                "INSERT INTO auction_frozen (trade_date, table_name, ts_code, frozen_at) "
+                "VALUES (?, ?, ?, ?)",
+                [(trade_date, table, code, now) for code in code_list],
+            )
+            conn.execute(
+                "INSERT INTO auction_freeze_meta "
+                "(trade_date, table_name, frozen_at, row_count) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(trade_date, table_name) DO UPDATE SET "
+                "frozen_at=excluded.frozen_at, row_count=excluded.row_count",
+                (trade_date, table, now, len(code_list)),
+            )
+    finally:
+        conn.close()
+    invalidate_board_reads()
+    return len(code_list)
+
+
 @_read_cached
 def _names_from_db() -> dict[str, str]:
     rows = _select("stock_basic", "ts_code, name", "name IS NOT NULL AND name != ''", ())
@@ -568,7 +669,11 @@ def with_float_fallback(
 @_scope_cached
 @_read_cached(extra=_sector_engine_key)
 def load_prev_amount() -> dict[str, float]:
-    """昨交易日成交额（元）。来源：HistCache.data[*].prev_amount（万元，按 limit_date 精确取）。"""
+    """昨交易日成交额（元）。
+
+    来源：``HistCache.data[*].prev_amount``——Tushare ``daily.amount`` 原值，单位**千元**
+    （不是万元），按 ``limit_date``（昨交易日）精确取；此处 ×1e3 换算为元。
+    """
     from ..sector import state as sector_state
 
     engine = sector_state.sector_engine
@@ -579,7 +684,7 @@ def load_prev_amount() -> dict[str, float]:
     for ts_code, hist in data.items():
         amount = _number(getattr(hist, "prev_amount", None))
         if amount and amount > 0:
-            result[ts_code] = amount * WAN_YUAN
+            result[ts_code] = amount * QIAN_YUAN
     return result
 
 
@@ -1056,6 +1161,98 @@ def load_model_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
     return out
 
 
+def close_block_signature(trade_date: str) -> tuple[str, str]:
+    """``model_score_close`` 的轻量变化签名：``(行数, 最新 updated_at)``。
+
+    盘后终值由独立进程 ``close_main`` 直写 immutable.db，不 bump 看板代次；
+    广播（``broadcast``）在「快照代次不变」时用这个签名探测终值表是否变了，
+    变了才强制重建一帧。表为空/无该日数据时返回 ``("0", "")``。
+
+    不走 ``@_read_cached``：签名必须实时反映「跨进程刚写入」的行；调用方
+    （broadcast）自己按 30s 节流，本函数只做一次轻量 ``COUNT/MAX``。
+    """
+    rows = _select(
+        "model_score_close",
+        "COUNT(*) AS n, MAX(updated_at) AS t",
+        "trade_date = ?",
+        (trade_date,),
+    )
+    if not rows:
+        return ("0", "")
+    row = rows[0]
+    n = row["n"]
+    if n is None or int(n) == 0:
+        return ("0", "")
+    return (str(int(n)), str(row["t"] or ""))
+
+
+@_read_cached
+def load_model_close_block(trade_date: str) -> dict[str, Any]:
+    """盘后日终终值表整块（``model_score_close``）：看板帧附带、前端弹窗原样展示。
+
+    与 :func:`load_model_scores` 的区别：这里读的是**表数据本身**——不过滤 enabled
+    列、不做准入门槛，供复盘时核对“终值表到底写了什么”。空表返回 ``{}``，
+    前端据此隐藏入口。
+
+    ``_read_cached``：close 表一天只变 1~2 次（15:05 / 15:40 coverage 轮），
+    没必要让 2Hz 的看板帧每轮都多查一次库。
+    """
+    rows = _select(
+        "model_score_close",
+        "ts_code, model_id, output_name, value, task_id, updated_at",
+        "trade_date = ?",
+        (trade_date,),
+    )
+    if not rows:
+        return {}
+
+    # 列名/格式复用看板列配置（同一输出已经配过 label/format）；未配置的按 key 兜底。
+    configured = {column["key"]: column for column in load_model_columns()}
+    outputs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        key = f"{row['model_id']}.{row['output_name']}"
+        if key in seen:
+            continue
+        seen.add(key)
+        column = configured.get(key)
+        if column is None:
+            continue  # 未配置列的模型输出不进 outputs（与主页面口径一致，隐藏未配置列）
+        order = column.get("display_order")
+        outputs.append(
+            {
+                "key": key,
+                "model_id": str(row["model_id"]),
+                "output_name": str(row["output_name"]),
+                "label": column.get("label") or key,
+                "format": column.get("format"),
+                "display_order": int(order) if order is not None else 10**6,
+            }
+        )
+    outputs.sort(key=lambda item: (item["display_order"], item["key"]))
+
+    names = load_names(trade_date)
+    values: dict[str, dict[str, float | None]] = {}
+    for row in rows:
+        key = f"{row['model_id']}.{row['output_name']}"
+        values.setdefault(str(row["ts_code"]), {})[key] = _number(row["value"])
+
+    # 同一交易日可能被 15:05 主跑 / 15:40 coverage 轮两度覆盖：取 updated_at 最新的那行，
+    # 让 task_id 与 updated_at 指向同一次写入（避免“时间对、任务号是上一轮”）。
+    latest = max(rows, key=lambda row: str(row["updated_at"] or ""))
+    return {
+        "rows": len(rows),
+        "trade_date": trade_date,
+        "task_id": latest["task_id"],
+        "updated_at": latest["updated_at"],
+        "outputs": outputs,
+        "data": [
+            {"ts_code": code, "name": names.get(code), "values": values[code]}
+            for code in sorted(values)
+        ],
+    }
+
+
 # ── 汇总 ──────────────────────────────────────────────────────────────────────
 
 
@@ -1083,6 +1280,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
     """汇总当日全部看板事实（关注集合内，逐列取数）。"""
     live = trade_date == today()
     prev_limit = load_prev_limit(trade_date)
+    limit_state = load_limit_state(trade_date)
     names = load_names(trade_date)
     lu_desc = load_lu_desc()
     auction = load_auction(trade_date)
@@ -1094,7 +1292,9 @@ def collect(trade_date: str) -> list[BoardFacts]:
 
     watch: set[str] = set(prev_limit) | set(auction) | set(status)
     watch |= set(scores)  # load_strategy_scores 返回 {ts_code: {...}}（值为 dict，不是二元组）
-    watch |= set(load_model_scores(trade_date))  # 多模型出分标的同样进关注集合
+    # 注意：**不再**把 `load_model_scores` 的标的并入关注集。
+    # 模型对全市场出分（出分范围 ≠ 展示范围），若并入，看板会把 5000+ 只
+    # 全部建 BoardFacts（含事件/题材查询），帧体积与耗时都翻十几倍。
     for ts, snap in snapshot.items():
         upper = _number(snap.get("upper_limit")) or 0.0
         price = _number(snap.get("price")) or 0.0
@@ -1113,6 +1313,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
             _build_facts(
                 ts_code,
                 prev_limit,
+                limit_state,
                 names,
                 lu_desc,
                 auction,
@@ -1132,6 +1333,7 @@ def collect(trade_date: str) -> list[BoardFacts]:
 def _build_facts(
     ts_code: str,
     prev_limit: dict[str, dict[str, Any]],
+    limit_state: dict[str, int | None],
     names: dict[str, str],
     lu_desc: dict[str, str],
     auction: dict[str, dict[str, Any]],
@@ -1198,6 +1400,7 @@ def _build_facts(
         code=ts_code.split(".")[0],
         name=names.get(ts_code) or str(prev.get("name") or "") or ts_code.split(".")[0],
         prev_limit_times=_int(prev.get("limit_times")),
+        prev_limit_up=limit_state.get(ts_code),
         prev_limit_type=str(prev.get("limit_type") or ""),
         prev_close=_first(snap.get("pre_close"), (day_prices.get(ts_code) or {}).get("pre_close"), seal.get("pre_close"), prev.get("close")),
         float_mv=float_mv.get(ts_code),

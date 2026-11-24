@@ -139,6 +139,31 @@ def check_stock_names(count: int) -> list[StartupCheckResult]:
     return results
 
 
+def check_board_exclusions(snapshot: dict) -> list[StartupCheckResult]:
+    """检查看板排除名单（ST / 退市整理）是否就绪。
+
+    - 没加载（trade_date 为空）→ 失败；
+    - 已加载（无论来源，名称判据也算）→ 成功；
+    - ST 名单为空（``stock_st`` 未取到）时由监视任务在 09:35 前重试，
+      这里只把实际数量报出来，避免“0 条”再被静默吞掉。
+    """
+    trade_date = str(snapshot.get("trade_date") or "")
+    if not trade_date:
+        return [StartupCheckResult("看板排除名单", False, "❌ 未加载（ST/退市整理均不过滤）")]
+    st_count = int(snapshot.get("st_count") or 0)
+    delisting_count = int(snapshot.get("delisting_count") or 0)
+    source = str(snapshot.get("source") or "")
+    return [
+        StartupCheckResult(
+            "看板排除名单",
+            True,
+            f"✅ ST={st_count} 退市整理={delisting_count}（trade_date={trade_date}，来源: {source}）",
+            st_count,
+            ">= 1",
+        )
+    ]
+
+
 def check_sector_engine(engine: Any) -> list[StartupCheckResult]:
     """检查题材引擎
     

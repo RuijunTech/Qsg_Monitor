@@ -78,6 +78,41 @@ def test_writer_requires_all_three_conditions(monkeypatch, tmp_path):
     assert _read(path, "20260915")["600001.SH"]["pct_chg"] == 7.0
 
 
+def test_writer_prev_amount_threshold_uses_yuan(monkeypatch, tmp_path):
+    """昨日成交额门槛按**元**判：5.0 亿元入池、4.99 亿元不进（Tushare amount 千元 ×1e3）。
+
+    回归：早期把 ``daily.amount`` 当万元（×1e4）→ 门槛实际只剩 5000 万。
+    """
+    from app.sector import state as sector_state
+    from app.sector.hist_cache import StockHist
+
+    path = _db(monkeypatch, tmp_path)
+
+    def _hist(ts: str, prev_amount_qian: float) -> StockHist:
+        return StockHist(
+            ts_code=ts, float_mv=600000.0, pct_chg=[0.0], amount=[0.0],
+            turnover_rate_f=[0.0], prev_amount=prev_amount_qian,
+        )
+
+    class _Engine:
+        hist_cache = type("_HC", (), {"data": {
+            "600001.SH": _hist("600001.SH", 500000.0),  # 5.0 亿元
+            "600002.SH": _hist("600002.SH", 499000.0),  # 4.99 亿元
+        }})()
+
+    monkeypatch.setattr(sector_state, "sector_engine", _Engine(), raising=False)
+    monkeypatch.setattr(sources, "load_float_mv", lambda: {"600001.SH": 6e9, "600002.SH": 6e9})
+    sources.invalidate_board_reads()
+    capacity_mode.update_snapshot(
+        "20260915",
+        {
+            "600001.SH": _snap(_ns(10, 0), price=10.7),
+            "600002.SH": _snap(_ns(10, 0), price=10.7),
+        },
+    )
+    assert set(_read(path, "20260915")) == {"600001.SH"}
+
+
 def test_writer_keeps_when_drops_below_pct(monkeypatch, tmp_path):
     path = _db(monkeypatch, tmp_path)
     _mock_hist(monkeypatch, {"600001.SH": 6e9}, {"600001.SH": 6e8})
@@ -106,7 +141,8 @@ def test_build_panels_merges_capacity_mode(monkeypatch, tmp_path):
     _seed_seal_prob(path, "20260915", ["600001.SH"])
 
     payload = broadcast.build_panels()
-    tables = {t["id"]: t for group in payload["groups"][:3] for t in group["tables"]}
+    # 不按组下标切片：GROUP_LAYOUT 可能新增分区（如用户策略组），按 id 取表更稳。
+    tables = {t["id"]: t for group in payload["groups"] for t in group["tables"]}
     assert tables["capacity_mode"]["count"] == 1
     row = tables["capacity_mode"]["rows"][0]
     assert set(columns.FIELDS) <= set(row)

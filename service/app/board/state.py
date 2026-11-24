@@ -12,6 +12,8 @@ import threading
 
 _lock = threading.Lock()
 _generation = 0
+# tick 快照（``market.tick_cache``）最近一次推进到时的时间（HH:MM:SS）
+_last_cache_time = ""
 
 
 def bump() -> None:
@@ -19,6 +21,25 @@ def bump() -> None:
     global _generation
     with _lock:
         _generation += 1
+
+
+def bump_for_tick_cache(cache_time: str) -> bool:
+    """``tick_cache`` 推进时推进代次（仅重建看板帧，不重写快照表）。
+
+    Python 消费端（``tick_cache``）与 Rust 摄入端（shm 快照）是**两条独立管线**：
+    live 时两者同步走，但回放时 Rust 会先把全天 tick 跑完（shm ``tick_count``
+    冻结），Python 还在继续消费。此时快照表无需重写，但看板帧必须重建——否则
+    ``prev_pool``（昨日池今日）、行内「最新价」等 tick 口径列会冻在最后一帧。
+
+    返回是否真的推进（时间未变或为空 → 不动，避免 0.5s 空转推帧）。
+    """
+    global _last_cache_time
+    if not cache_time or cache_time == _last_cache_time:
+        return False
+    with _lock:
+        _last_cache_time = cache_time
+    bump()
+    return True
 
 
 def generation() -> int:

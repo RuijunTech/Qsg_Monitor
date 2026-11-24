@@ -40,10 +40,10 @@ class StrategyTableSpec:
 
 
 STRATEGY_TABLES: tuple[StrategyTableSpec, ...] = (
-    StrategyTableSpec("first_board_auction", "首板竞价01", lambda f: f.prev_limit_times == 0 and _auction_at_limit(f), "auction"),
-    StrategyTableSpec("first_board_intraday", "首板盘中03", lambda f: f.prev_limit_times == 0 and f.is_touched, "seal"),
-    StrategyTableSpec("consecutive_auction", "连板竞价05", lambda f: f.prev_limit_times >= 1 and _auction_at_limit(f), "auction"),
-    StrategyTableSpec("consecutive_intraday", "连板盘中06", lambda f: f.prev_limit_times >= 1 and f.is_touched, "seal"),
+    StrategyTableSpec("first_board_auction", "首板竞价01", lambda f: f.prev_limit_up == 0 and _auction_at_limit(f), "auction"),
+    StrategyTableSpec("first_board_intraday", "首板盘中03", lambda f: f.prev_limit_up == 0 and f.is_touched, "seal"),
+    StrategyTableSpec("consecutive_auction", "连板竞价05", lambda f: f.prev_limit_up == 1 and _auction_at_limit(f), "auction"),
+    StrategyTableSpec("consecutive_intraday", "连板盘中06", lambda f: f.prev_limit_up == 1 and f.is_touched, "seal"),
     StrategyTableSpec("tipping_mode", "翘板模式04", lambda f: f.is_touched and not f.is_sealed, "seal"),
     StrategyTableSpec(
         "capacity_mode",
@@ -59,11 +59,12 @@ EXPECTED_TABLE_IDS: tuple[str, ...] = tuple(spec.id for spec in STRATEGY_TABLES)
 # 分组布局：(组 id, 组名, 副标题, 表 id 列表) —— 表 id 即策略 id。
 # 消费方：``_snapshot_common.envelope``（board SSE 组装）。覆盖全部 6 张策略表 + 固定来源表。
 GROUP_LAYOUT: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    # 固定来源分区：单表整行展示，无池规则 / 无展示门槛（数据由 monitor 拉取后写入 user_strategy_snapshot，待接口）。
+    # 展示顺序：用户策略组固定放在首板组之前。
+    ("user_strategy", "用户策略组", "固定来源", ("user_strategy",)),
     ("first", "首板组", "竞价+盘中", ("first_board_auction", "first_board_intraday")),
     ("consecutive", "连板组", "竞价+盘中", ("consecutive_auction", "consecutive_intraday")),
     ("capacity", "容量组", "翘板+容量", ("tipping_mode", "capacity_mode")),
-    # 固定来源分区：单表整行展示，无池规则 / 无展示门槛（数据由 monitor 拉取后写入 user_strategy_snapshot，待接口）。
-    ("user_strategy", "用户策略组", "固定来源", ("user_strategy",)),
 )
 
 # 固定来源表（不在 STRATEGY_TABLES 里，无池规则）：表 id → 展示名。

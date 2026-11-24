@@ -1,0 +1,31 @@
+{
+  "merged_folder": "f3_prev_bar",
+  "code_file": "f3_prev_bar.py",
+  "factor_code_version_id": "12e718a5-79f3-493d-b288-186c6c58b0b7",
+  "code_version": 1,
+  "factor_count": 2,
+  "factors": [
+    {
+      "factor_name": "f3_pullback_ratio",
+      "factor_id": "3db43053-bdc8-44d0-b33e-790544d493c9",
+      "output_field": "f3_pullback_ratio",
+      "category": "momentum",
+      "input_data_types": [
+        "daily",
+        "tick"
+      ],
+      "description": "前一交易日收盘价 / T-2 或 T-3 最近一次涨停日的涨停收盘价"
+    },
+    {
+      "factor_name": "f3_yin",
+      "factor_id": "76ee0ef5-f101-4e25-bd27-98e5e736ad4d",
+      "output_field": "f3_yin",
+      "category": "momentum",
+      "input_data_types": [
+        "daily",
+        "tick"
+      ],
+      "description": "前一交易日收盘价低于开盘价（阴线，1/0）"
+    }
+  ]
+}

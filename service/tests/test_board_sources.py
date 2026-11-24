@@ -558,6 +558,28 @@ def test_load_float_shares_ignores_non_positive(monkeypatch):
     assert sources.load_float_shares() == {"A.SZ": pytest.approx(1e6)}
 
 
+def test_load_prev_amount_converts_thousand_yuan_to_yuan(monkeypatch):
+    """昨日成交额：Tushare ``daily.amount`` 是千元，×1e3 才是元（不是 ×1e4）。"""
+    from app.sector import state as sector_state
+    from app.sector.hist_cache import StockHist
+
+    def _hist(ts, prev_amount_qian):
+        return StockHist(ts_code=ts, float_mv=1.0, pct_chg=[0.0], amount=[0.0],
+                         turnover_rate_f=[0.0], prev_amount=prev_amount_qian)
+
+    class _Engine:
+        hist_cache = type("_HC", (), {"data": {
+            # 500000 千元 = 5.0 亿元；0/负值不入字典
+            "A.SZ": _hist("A.SZ", 500000.0),
+            "B.SZ": _hist("B.SZ", 0.0),
+            "C.SZ": _hist("C.SZ", -1.0),
+        }})()
+
+    sources.invalidate_board_reads()
+    monkeypatch.setattr(sector_state, "sector_engine", _Engine(), raising=False)
+    assert sources.load_prev_amount() == {"A.SZ": pytest.approx(5e8)}
+
+
 # ── 流值兜底：HistCache 缺席的票（停牌跨窗口 / 复牌首日）按 ts_code 直查 ──────
 
 

@@ -13,7 +13,13 @@ Rust quote-ingest 的 MarketSnapshotStore 用共享内存维护全市场快照�
   offset 64: 快照槽（每槽 256B）
     槽 = [symbol 16B | price f64 | pct_chg f64 | upper_limit f64 | pre_close f64
          | bid_p1 f64 | bid_v1 i64 | ask_p1 f64 | ask_v1 i64
-         | is_sealed u8 | seal_state 32B | seal_amount f64 | is_one_word u8]
+         | is_sealed u8 | seal_state 32B | seal_amount f64 | is_one_word u8
+         | ... | amount f64 | acc_volume i64 | open f64 | high f64 | low f64]
+
+槽布局版本（Meta offset 32）：
+  0/1 = 旧布局（无 open/high/low），2 = 含当日开/高/低。
+  读端按此值判断新增字段是否可用；旧写端读到的会是 0，按缺失（None）处理，
+  不会把"没写过的 0 字节"当成真实价格 0。
 """
 
 import logging
@@ -58,6 +64,15 @@ OFF_ASK_V2 = 162  # i64 卖二量
 # 累计成交额/成交量（看板「金额」列的唯一来源；原始 tick 字段搬运，不做计算）
 OFF_AMOUNT = 170  # f64 累计成交额（元）
 OFF_ACC_VOLUME = 178  # i64 累计成交量（股）
+# 当日开/高/低（布局版本 2 起；日频因子 f1/f4 盘中需要「当日」值）
+OFF_OPEN = 186  # f64
+OFF_HIGH = 194  # f64
+OFF_LOW = 202  # f64
+
+#: Meta 内的布局版本偏移（旧写端该区域为 0）。
+OFF_LAYOUT_VERSION = 32
+#: 带 open/high/low 的最低布局版本。
+LAYOUT_VERSION_WITH_OHLC = 2
 
 
 def _hms_from_secs(secs: int) -> str:
@@ -159,6 +174,19 @@ class MarketSnapshotReader:
             return 0
         return struct.unpack_from("<Q", self._mm, 24)[0]
 
+    def layout_version(self) -> int:
+        """槽布局版本（0 = 旧写端/未打开；≥2 = 含 open/high/low）。"""
+        if self._mm is None:
+            return 0
+        try:
+            return struct.unpack_from("<Q", self._mm, OFF_LAYOUT_VERSION)[0]
+        except struct.error:  # 段过小（异常部署）
+            return 0
+
+    def has_ohlc(self) -> bool:
+        """当前段是否携带当日开/高/低。"""
+        return self.layout_version() >= LAYOUT_VERSION_WITH_OHLC
+
     @property
     def unique_id(self) -> str:
         """段唯一 id（段重建会变，可作缓存键）。"""
@@ -250,6 +278,10 @@ class MarketSnapshotReader:
         ask_v2 = col(_np.int64, OFF_ASK_V2)
         amount = col(_np.float64, OFF_AMOUNT)
         acc_volume = col(_np.int64, OFF_ACC_VOLUME)
+        with_ohlc = self.has_ohlc()
+        day_open = col(_np.float64, OFF_OPEN) if with_ohlc else None
+        day_high = col(_np.float64, OFF_HIGH) if with_ohlc else None
+        day_low = col(_np.float64, OFF_LOW) if with_ohlc else None
 
         out: dict[str, dict] = {}
         for i, symbol in enumerate(self._symbols(n)):
@@ -278,11 +310,16 @@ class MarketSnapshotReader:
                 # 累计成交额/量（元/股）
                 "amount": amount[i],
                 "acc_volume": acc_volume[i],
+                # 当日开/高/低（布局版本 ≥2 才有效，否则 None）
+                "open": day_open[i] if with_ohlc else None,
+                "high": day_high[i] if with_ohlc else None,
+                "low": day_low[i] if with_ohlc else None,
             }
         return out
 
     def _read_py(self, stock_count: int) -> dict[str, dict]:
         out = {}
+        with_ohlc = self.has_ohlc()
         for i in range(stock_count):
             base = SLOTS_OFFSET + i * SLOT_SIZE
             sym_bytes = self._mm[base + OFF_SYMBOL: base + OFF_SYMBOL + 16]
@@ -313,5 +350,12 @@ class MarketSnapshotReader:
                 # 累计成交额/量（元/股）
                 "amount": struct.unpack_from("<d", self._mm, base + OFF_AMOUNT)[0],
                 "acc_volume": struct.unpack_from("<q", self._mm, base + OFF_ACC_VOLUME)[0],
+                # 当日开/高/低（布局版本 ≥2 才有效）
+                "open": (struct.unpack_from("<d", self._mm, base + OFF_OPEN)[0]
+                         if with_ohlc else None),
+                "high": (struct.unpack_from("<d", self._mm, base + OFF_HIGH)[0]
+                         if with_ohlc else None),
+                "low": (struct.unpack_from("<d", self._mm, base + OFF_LOW)[0]
+                        if with_ohlc else None),
             }
         return out

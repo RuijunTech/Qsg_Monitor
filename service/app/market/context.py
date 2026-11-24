@@ -40,11 +40,11 @@ def prev_trade_date(trade_date: str) -> Optional[str]:
 def load_prev_limit(prev_date: str) -> dict[str, int]:
     """加载 prev_date 收盘涨停/跌停到 market_state，并返回 {ts_code: limit_times}。
 
-    优先本地缓存（/nas/qsg_monitor/cache/prev_limit/），
-    其次本地 tushare_db（127.0.0.1:8000），失败降级为空。
+    优先本地缓存（/nas/qsg_monitor/cache/prev_limit/，仅历史回放用），
+    其次 Tushare 远程拉取，失败降级为空。
     """
     from .prev_limit import load_prev_limit_from_cache
-    from .tushare_local import query_local
+    from .tushare_remote import fetch_limit_list
 
     market_state.prev_limit_up.clear()
     market_state.prev_limit_down.clear()
@@ -71,12 +71,11 @@ def load_prev_limit(prev_date: str) -> dict[str, int]:
                         len(market_state.prev_limit_up), prev_date)
             return prev_up_times
     except Exception as exc:  # noqa: BLE001
-        logger.warning("context: 缓存加载失败(%s)，尝试 tushare_db", exc)
+        logger.warning("context: 缓存加载失败(%s)，改为远程拉取", exc)
     
-    # 降级到 tushare_db
+    # 远程拉取（不再依赖本地 tushare_db）
     try:
-        # tushare_db 不支持 fields 过滤，总是返回所有字段
-        rows = query_local("limit_list_d", {"trade_date": prev_date})
+        rows = fetch_limit_list(prev_date)
         for r in rows:
             if r.get("limit") == "U":
                 if r.get("limit_times") is not None:
@@ -96,24 +95,14 @@ def load_stock_names() -> None:
     """加载全市场股票名称到 market_state（幂等，已加载则跳过）。"""
     if market_state.stock_names:
         return
-    from .tushare_local import query_local
+    from .tushare_remote import fetch_stock_basic
 
     try:
-        # tushare_db 不支持 fields 过滤，总是返回所有字段
-        rows = query_local("stock_basic", {"list_status": "L"})
+        rows = fetch_stock_basic()
         market_state.stock_names = {r["ts_code"]: r["name"] for r in rows if r.get("name")}
-        logger.info("context: 股票名称字典 %d 条（tushare_db 本地）", len(market_state.stock_names))
+        logger.info("context: 股票名称字典 %d 条（Tushare 远程）", len(market_state.stock_names))
     except Exception as exc:  # noqa: BLE001
-        logger.warning("context: 本地读取名称失败(%s)，尝试直接回源", exc)
-        try:
-            from ..sector.tushare_client import TushareClient, load_token
-            client = TushareClient(load_token())
-            rows = client.fetch("stock_basic", {"list_status": "L"}, "ts_code,name,symbol")
-            client.close()
-            market_state.stock_names = {r["ts_code"]: r["name"] for r in rows if r.get("name")}
-            logger.info("context: 名称字典回源完成 %d 条", len(market_state.stock_names))
-        except Exception as exc2:  # noqa: BLE001
-            logger.warning("context: 名称字典全部失败(%s)", exc2)
+        logger.warning("context: 名称字典加载失败(%s)", exc)
 
 
 def load_for_trade_date(trade_date: str) -> None:
@@ -129,11 +118,41 @@ def load_for_trade_date(trade_date: str) -> None:
 
     prev = prev_trade_date(trade_date)
     if prev:
-        prev_up_times = load_prev_limit(prev)
+        # 旧链路仍需要 market_state.prev_limit_up / daily_limit（兼容接口/历史查询）。
+        load_prev_limit(prev)
+        # 首板/连板状态必须按“回放日的前一交易日”取，不能读最新表（可能是未来数据）。
+        # 快路径：stock_last_limit.state_as_of 正好等于 prev → 直接读表；
+        # 否则只读回看（含停牌 carry），不写 stock_last_limit。
         try:
-            app_state.quote_engine.set_prev_limit_up(prev_up_times)
+            from . import limit_state as limit_state_mod
+
+            table_as_of = limit_state_mod.get_meta(limit_state_mod.META_STATE_AS_OF)
+            if table_as_of == prev:
+                state_map = limit_state_mod.load_limit_up_map()
+                source = "table"
+            else:
+                state_map = limit_state_mod.build_limit_state_map(prev)
+                source = "resolver"
+            market_state.prev_limit_state = state_map
+            market_state.prev_limit_state_date = prev
+            app_state.quote_engine.set_prev_limit_up(
+                {code for code, value in state_map.items() if value == 1}
+            )
+            logger.info(
+                "context: 首板/连板状态 as_of=%s 来源=%s 数量=%d 涨停=%d",
+                prev,
+                source,
+                len(state_map),
+                sum(1 for value in state_map.values() if value == 1),
+            )
         except Exception:  # noqa: BLE001
-            logger.warning("context: 写入 quote_engine 连板集合失败")
+            logger.exception("context: 首板/连板状态加载失败，按 unknown 处理")
+            market_state.prev_limit_state = {}
+            market_state.prev_limit_state_date = ""
+            try:
+                app_state.quote_engine.set_prev_limit_up(set())
+            except Exception:  # noqa: BLE001
+                pass
         _persist_daily_limit(trade_date)
 
     _rebuild_sector_engine(trade_date)

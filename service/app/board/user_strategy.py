@@ -16,8 +16,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._snapshot_common import build_rows as _build_rows
-from ._snapshot_common import envelope
+from ._snapshot_common import (
+    AUCTION_END_NS,
+    SnapshotBatch,
+    aligned_price_of,
+    build_rows as _build_rows,
+    coerce_batch,
+    envelope,
+)
 
 TABLE = "user_strategy_snapshot"
 TABLE_ID = "user_strategy"
@@ -30,3 +36,38 @@ def build_rows(trade_date: str) -> list[dict[str, Any]]:
 
 def build_panels(trade_date: str) -> dict[str, Any]:
     return envelope(trade_date, {TABLE_ID: build_rows(trade_date)})
+
+
+def update_snapshot(
+    trade_date: str,
+    snapshots: dict[str, dict[str, Any]] | SnapshotBatch | None = None,
+) -> int:
+    """实时列刷新：只更新**已在名单内**的行（固定来源，无池判定、不新增）。
+
+    名单由外部维护（monitor 接口 / 手工插入）；本函数把 shm 快照的
+    ``pct_chg/amount/price`` 刷进已入名单的行，``time`` 冻结在入名单时刻
+    （与盘中表口径一致）。``>=09:30`` 才写：竞价窗口的价格走
+    ``auction_limit`` 两列（见 build_rows 的 ``own_auction=False``）。
+    """
+    batch, owned = coerce_batch(trade_date, snapshots)
+    written = 0
+    try:
+        existing = batch.existing(TABLE)
+        if existing:
+            conn = batch.conn
+            for ts_code, tick_ns, price, _pre_close, amount, bid_p1, _bid_v1, _upper, pct in batch.rows:
+                if tick_ns < AUCTION_END_NS or ts_code not in existing:
+                    continue
+                if price is None or price <= 0:
+                    continue  # 无有效价：不动已入表行（停牌/空槽）
+                conn.execute(
+                    f"UPDATE {TABLE} SET pct_chg=?, amount=?, price=? "
+                    "WHERE trade_date=? AND ts_code=?",
+                    (pct, amount, aligned_price_of(tick_ns, price, bid_p1), trade_date, ts_code),
+                )
+                written += 1
+        return written
+    finally:
+        if owned:
+            batch.commit()
+            batch.close()
