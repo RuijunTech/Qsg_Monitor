@@ -1292,7 +1292,9 @@ def collect(trade_date: str) -> list[BoardFacts]:
 
     watch: set[str] = set(prev_limit) | set(auction) | set(status)
     watch |= set(scores)  # load_strategy_scores 返回 {ts_code: {...}}（值为 dict，不是二元组）
-    watch |= set(load_model_scores(trade_date))  # 多模型出分标的同样进关注集合
+    # 注意：**不再**把 `load_model_scores` 的标的并入关注集。
+    # 模型对全市场出分（出分范围 ≠ 展示范围），若并入，看板会把 5000+ 只
+    # 全部建 BoardFacts（含事件/题材查询），帧体积与耗时都翻十几倍。
     for ts, snap in snapshot.items():
         upper = _number(snap.get("upper_limit")) or 0.0
         price = _number(snap.get("price")) or 0.0

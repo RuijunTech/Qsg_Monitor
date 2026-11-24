@@ -520,11 +520,12 @@ class MultiRunner:
             self._finish_round(report)
             return report
         grouped = _group_by_symbol(reading)
-        # 输入行 = 池 ∩ 因子覆盖集（D23）。
-        rows = [grouped[code] for code in sorted(pool) if code in grouped]
+        # 打分范围 = **因子段覆盖集**（当日有行情的全市场），不是看板池。
+        # 出分范围与展示范围分开：池只决定看板显示谁，模型该看见全部候选。
+        rows = [grouped[code] for code in sorted(grouped)]
         report.input_rows = len(rows)
 
-        if not pool:
+        if not rows:
             self._empty_pool_rounds += 1
             logger.debug("multi: 池为空，本轮空转")
             self._finish_round(report)
