@@ -198,6 +198,9 @@ async def lifespan(app: FastAPI):
     startup_multi(immutable_db_path())
 
     # 0.1 打分控制面（控制库/正式版本构件校验；失败只告警，不阻断看板/回放）
+    #     注意：这里只消费 errors 与 release_id，`startup_scoring()` 返回的 warnings
+    #     （任务中断、正式链重建失败、段布局升级等）目前不会打到日志——相关路径
+    #     内部各自 logger.warning 过；若要统一展示，可在此处补一行逐条 warning。
     from .scoring.lifecycle import shutdown_scoring, startup_scoring
 
     scoring_startup = startup_scoring()
@@ -517,12 +520,21 @@ def create_app() -> FastAPI:
     else:
         logger.info("http: gzip 已关闭（HTTP_GZIP=0）")
 
-    # CORS：允许前端（dev :3001 / main :3000）跨域访问后端
-    # 生产环境应收紧为具体域名/IP，开发期放行所有来源
-    allowed_origins = os.getenv(
-        "CORS_ORIGINS",
-        "http://39.101.1.234:3001,http://39.101.1.234:3000,http://localhost:3001,http://localhost:3000",
-    ).split(",")
+    # CORS：浏览器直连后端时必需（frontend/lib/apiBase.ts 解析出
+    # <页面主机>:7001 / NEXT_PUBLIC_API_BASE，auth/SSE/看板均为跨源请求）。
+    # 默认放行 dev(:7000) 与 main(:3000) 前端，以及公网 IP / localhost / 127.0.0.1；
+    # 生产环境应收紧为具体域名/IP，可用 CORS_ORIGINS（逗号分隔）整体覆盖。
+    _cors_default = ",".join(
+        f"http://{host}:{port}"
+        for host in ("39.101.1.234", "localhost", "127.0.0.1")
+        for port in (7000, 3000)
+    )
+    allowed_origins = [
+        origin.strip()
+        for origin in os.getenv("CORS_ORIGINS", _cors_default).split(",")
+        if origin.strip()
+    ]
+    logger.info("http: CORS 允许来源 %s", allowed_origins)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
