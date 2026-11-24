@@ -21,7 +21,7 @@ def _seal_sig(symbol, event_code, first_seal_time, zhaban_count, is_one_word):
 def test_first_seal_updates_snapshot():
     market_state.tick_cache.reset()
     stats = apply_signals([_seal_sig("600000.SH", 1.0, 34_260_000_000_000, 0.0, 1.0)])
-    assert stats == {"seal": 1, "kline": 0}
+    assert stats == {"seal": 1}
 
     snap = market_state.tick_cache.get("600000.SH")
     assert snap is not None
@@ -46,8 +46,10 @@ def test_zhaban_then_reseal():
     assert snap.first_seal_time == "09:31:00"
 
 
-def test_kline_signal_counted_not_applied():
+def test_kline_signal_ignored():
+    """K线信号不经过 apply_signals（落库由 persist_signals 负责），不应计数。"""
     market_state.tick_cache.reset()
     sig = {"name": "kline_1min", "symbol": "600000.SH", "ts": 1, "values": [["value", 10.0]]}
     stats = apply_signals([sig])
-    assert stats == {"seal": 0, "kline": 1}
+    assert stats == {"seal": 0}
+    assert market_state.tick_cache.get("600000.SH") is None

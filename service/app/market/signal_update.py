@@ -1,15 +1,13 @@
-"""信号 → 快照更新：把共享内存读出的信号（封板事件/K线）写入 market 快照。
+"""封板信号 → 内存快照：把共享内存读出的 seal 信号写入 `market_state.tick_cache`。
 
-Rust 侧（SealSignal/KlineSignal）已产出信号，本模块负责把这些信号映射到
-Python 侧的 market_state.tick_cache 快照（前端展示用）。
+Rust 侧 `SealSignal` 产出封板/炸板/回封事件，本模块只负责映射成前端展示用的
+`StockSnapshot` 字段（`is_sealed` / `seal_state` / 首封时间 / 炸板次数）。
+K 线信号不经这里（`persist_signals` 直接落 `kline_bar`）。
 """
 
-import logging
 from typing import Any
 
 from ..market import state as market_state
-
-logger = logging.getLogger(__name__)
 
 # 封板事件码 → seal_state 标签
 SEAL_EVENT_TYPE = {1.0: "first_seal", 2.0: "zhaban", 3.0: "reseal"}
@@ -55,14 +53,14 @@ def _apply_seal_signal(sig: dict[str, Any]) -> None:
 
 
 def apply_signals(signals: list[dict[str, Any]]) -> dict[str, int]:
-    """把一批信号应用到快照，返回统计 {seal: n, kline: n}。"""
-    stats = {"seal": 0, "kline": 0}
+    """把封板信号应用到 snapshot，返回 ``{"seal": n}``。
+
+    只处理 ``name == "seal"``。``kline_1min`` 由 `persist_signals` 直接落
+    `kline_bar`，不经这里，也不再计数（原分支是空操作）。
+    """
+    stats = {"seal": 0}
     for sig in signals:
-        name = sig.get("name", "")
-        if name == "seal":
+        if sig.get("name") == "seal":
             _apply_seal_signal(sig)
             stats["seal"] += 1
-        elif name == "kline_1min":
-            # K线信号暂不落到快照（前端图表后续接入），仅计数
-            stats["kline"] += 1
     return stats
