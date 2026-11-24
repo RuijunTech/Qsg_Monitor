@@ -1,0 +1,50 @@
+[signal]
+name        = "f6_auction"
+description = "F6 竞价平稳度：9:20–9:25 参考价振幅（对 9:20 参考价）+ 稳定标记（振幅<1%）+ 9:25 相对 9:20 的变化率。emit 窗口 [09:25:00, 09:30:00]（含两端）内**每笔 tick 输出一行**，三字段取截至该 tick 的累计口径（故各行数值相同、时间戳递增）（TimeSeries, tick）。"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "tick"
+ts_source = "tick.data_time"
+
+[signal.data_sources]
+sources = ["tick"]
+fields  = ["last_price", "bid_price_0", "ask_price_0"]
+# 竞价期（09:15–09:25）快照 last_price 常为 0，但买一/卖一载有虚拟参考价；
+# loader 若按 last_price<=0 丢弃，本信号收不到竞价数据。
+keep_auction = true
+
+[signal.expression]
+formula = """
+ref          = Price>0 ? Price : (Bid1>0 ? Bid1 : Ask1)          # 仅 ref>0 的快照有效
+p0920        = ref(09:20:00 后首笔有效)
+p0925        = ref(09:25:00 后首笔有效)                            # 9:25 无快照时即 09:30 首笔（开盘价）
+f6_auction_amp         = (max(ref, [09:20,09:25)) - min(ref, [09:20,09:25))) / p0920
+f6_auction_stable_flag = 1[amp < 0.01]（amp 缺失 → NaN）
+f6_last_vs_first       = p0925 / p0920 - 1
+
+# emit：窗口 [09:25:00, 09:30:00] 内每笔 tick 一行（ts_source = 该 tick 的 data_time）
+"""
+outputs = [
+    "f6_auction_amp",
+    "f6_auction_stable_flag",
+    "f6_last_vs_first",
+]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+# 只用当日盘中快照，不需要前一交易日历史
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "../../score_so/libf6_auction.so"
+class  = "F6Auction"
+
+[signal.impl.params]
+name = "f6_auction"

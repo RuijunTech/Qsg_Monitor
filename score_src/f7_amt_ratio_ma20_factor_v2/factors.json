@@ -1,0 +1,17 @@
+{
+  "merged_folder": "f7_amt_ratio_ma20_factor_v2",
+  "code_file": "composite_factor.json",
+  "factor_code_version_id": null,
+  "code_version": null,
+  "factor_count": 1,
+  "factors": [
+    {
+      "factor_name": "f7_amt_ratio_ma20_factor_v2",
+      "factor_id": "685c592e-9556-4bc0-a2ae-b9374dce92f9",
+      "output_field": "value",
+      "category": "liquidity",
+      "input_data_types": null,
+      "description": "9:25 集合竞价成交额除以其前20个已完成交易日同口径均值（不含当日）。输入为已登记因子 amount_0925 的保存日频值，不使用逐笔数据重算。"
+    }
+  ]
+}

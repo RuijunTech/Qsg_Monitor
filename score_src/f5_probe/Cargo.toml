@@ -1,0 +1,15 @@
+[package]
+name        = "f5_probe"
+version     = "0.1.0"
+edition     = "2024"
+description = "F5 竞价试盘（9:15-9:20 价格区间 + 9:20 未匹配卖量）cdylib"
+
+[lib]
+name       = "f5_probe"
+path       = "lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+signal            = { workspace = true }
+market_data_types = { workspace = true }
+serde_json        = { workspace = true }

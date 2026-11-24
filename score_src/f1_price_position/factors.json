@@ -1,0 +1,39 @@
+{
+  "merged_folder": "f1_price_position",
+  "code_file": "f1_price_position.py",
+  "factor_code_version_id": "c56704a6-a46f-4a39-bfcd-3971e202a20f",
+  "code_version": 3,
+  "factor_count": 3,
+  "factors": [
+    {
+      "factor_name": "f1_close_pctile120",
+      "factor_id": "8d2d10c2-54b5-4534-ab04-9b98738dbb81",
+      "output_field": "f1_close_pctile120",
+      "category": "momentum",
+      "input_data_types": [
+        "daily"
+      ],
+      "description": "前一日收盘价在截至前一日的120个收盘价中的时序分位（ts_rank/120）"
+    },
+    {
+      "factor_name": "f1_close_rank120",
+      "factor_id": "07926510-6e0a-49e5-81eb-74cdb144b438",
+      "output_field": "f1_close_rank120",
+      "category": "momentum",
+      "input_data_types": [
+        "daily"
+      ],
+      "description": "前一日收盘价在120日最高价与最低价区间中的相对位置（高低价窗口含当日）"
+    },
+    {
+      "factor_name": "f1_ma120_dev",
+      "factor_id": "d3a3e750-4e26-4666-8961-4b2a1e1d3db4",
+      "output_field": "f1_ma120_dev",
+      "category": "momentum",
+      "input_data_types": [
+        "daily"
+      ],
+      "description": "前一日收盘价相对120日收盘均线的偏离度（Close[T-1]/MA120-1）"
+    }
+  ]
+}

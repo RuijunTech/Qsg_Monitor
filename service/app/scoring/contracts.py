@@ -28,16 +28,19 @@ SCORE_MANIFEST_FORMAT_VERSION = 1
 
 # ── 因子清单 ────────────────────────────────────────────────────────────────
 #: 8 个因子的规范名称，**顺序即加载顺序、也是 Runner 输入列顺序**。
-#: 与 `qsg-signal-live` 启动时加载的 `.so` 一一对应。
+#: 与 `qsg-signal-live` 启动时加载的 `.so` 一一对应（84 特征模型使用的新一代信号集：
+#: 撤单类出**比率**、新增竞价试盘 f5 与竞价平稳度 f6、去掉 amount/tw 两支）。
+#: 旧的 `limit_up_cancel`（原始计数/金额）已由 `limit_up_cancel_v4`（比率）取代 ——
+#: 两者信号名不同，误指向旧段会取不到列而不是静默读到错误的口径。
 FACTOR_NAMES: tuple[str, ...] = (
     "limit_up_time",
-    "limit_up_amount",
-    "limit_up_cancel",
+    "limit_up_cancel_v4",
     "limit_up_strength",
     "limit_up_jump",
     "limit_up_momentum",
-    "auction_metrics_0920",
-    "tw_active_order_flow_decay10m",
+    "auction_cancel",
+    "f5_probe",
+    "f6_auction",
 )
 
 FACTOR_COUNT = len(FACTOR_NAMES)

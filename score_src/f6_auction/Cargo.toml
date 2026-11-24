@@ -1,0 +1,15 @@
+[package]
+name        = "f6_auction"
+version     = "0.1.0"
+edition     = "2024"
+description = "F6 竞价平稳度（9:20-9:25 振幅）cdylib"
+
+[lib]
+name       = "f6_auction"
+path       = "lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+signal            = { workspace = true }
+market_data_types = { workspace = true }
+serde_json        = { workspace = true }

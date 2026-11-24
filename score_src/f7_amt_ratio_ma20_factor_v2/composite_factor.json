@@ -1,0 +1,17 @@
+{
+  "factor_name": "f7_amt_ratio_ma20_factor_v2",
+  "factor_id": "685c592e-9556-4bc0-a2ae-b9374dce92f9",
+  "factor_type": "composite",
+  "composite_spec": {
+    "schema_version": "1.0",
+    "dependencies": [
+      {
+        "alias": "amount",
+        "factor_id": "31550487-a754-4a8d-b3ca-c8403e549e64"
+      }
+    ],
+    "lookback_days": 20,
+    "expression": "(amount / Mean(Ref(amount, 1), 20))",
+    "code_content": null
+  }
+}

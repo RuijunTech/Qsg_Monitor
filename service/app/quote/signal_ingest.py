@@ -93,20 +93,21 @@ QSG_SIGNAL_LIVE_BIN = os.getenv(
 # 8 个因子信号 .so（逗号分隔；默认按 hlib 构建目录拼）
 _FACTOR_SIGNAL_NAMES = (
     "limit_up_time",
-    "limit_up_amount",
-    "limit_up_cancel",
+    "limit_up_cancel_v4",
     "limit_up_strength",
     "limit_up_jump",
     "limit_up_momentum",
-    "auction_metrics_0920",
-    "tw_active_order_flow_decay10m",
+    "auction_cancel",
+    "f5_probe",
+    "f6_auction",
 )
 # 因子信号 `.so` 目录：默认 `service/signals/`，**启动时扫目录加载**（无需逐个登记）。
 # 目录内 `lib<factor>_signal.so` 会被加载；顺序见 `resolve_signal_paths`：
 # 先按 `_FACTOR_SIGNAL_NAMES` 顺序排既有 8 个，其余（可插拔因子）按文件名排序追加。
 SIGNALS_DIR = Path(
     os.getenv("QSG_SIGNALS_DIR", "").strip()
-    or Path(__file__).resolve().parents[2] / "signals"
+    # 84 特征模型的信号集放在仓库根的 `score_so/`（旧的 8 支仍在 service/signals/）
+    or Path(__file__).resolve().parents[3] / "score_so"
 )
 SIGNAL_FILE_SUFFIX = ".so"
 # 训练用信号（``*_training.so``）绝不进实时链路，扫目录时跳过。

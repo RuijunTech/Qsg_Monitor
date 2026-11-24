@@ -1,0 +1,15 @@
+# score_src 的 Rust 因子实现 workspace。
+# 每个因子一个独立 crate（cdylib），产物用 `cargo build --release` 生成，
+# 再复制到 ../score_so/ 供服务加载。
+[workspace]
+resolver = "2"
+members = [
+    "f5_probe",
+    "f6_auction",
+]
+
+[workspace.dependencies]
+# 依赖 hlib_rs 的公共 crate（信号接口与行情数据结构）
+signal            = { path = "../../hlib_rs/src/signal" }
+market_data_types = { path = "../../hlib_rs/src/market_data_types" }
+serde_json        = "1"
