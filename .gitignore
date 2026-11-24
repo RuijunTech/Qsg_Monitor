@@ -48,3 +48,18 @@ service/models/
 
 # 因子信号 .so（构建产物，按部署放置；源码快照 lib.rs 与 README 入库）
 service/signals/*.so
+
+# 本地生成的行情数据快照（体积大、可重新生成）
+data/
+
+# 模型权重（LightGBM pkl）：按部署放置，不进仓库（与 service/models/ 同口径）
+pkl/
+# 新因子信号 .so 构建产物；源码在 score_src/，mapping.txt 入库
+score_so/*.so
+
+# 盘后/运行时产物（close 状态、锁文件、看板记档备份、旧信号备份）
+service/data/close_status/
+service/data/*.lock
+service/data/*.bak-*
+service/data/backup_*.json
+service/signals.bak-*/
