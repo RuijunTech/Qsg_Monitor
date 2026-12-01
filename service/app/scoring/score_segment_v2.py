@@ -380,7 +380,7 @@ class ScoreReaderV2:
         self.close()
 
     def _iter_changed(self) -> Iterator[tuple[int, int]]:
-        """产出 (slot_index, seq)：本槽 seq 超过水位且非 0。"""
+        """产出 (slot_index, seq)：本槽 seq 与水位**不同**且非 0（含回退=写端重启）。"""
         try:
             import numpy as np
         except ImportError:  # pragma: no cover - 纯 python 兜底
@@ -394,13 +394,17 @@ class ScoreReaderV2:
             )
             for index in np.nonzero(view)[0]:
                 seq = int(view[index])
-                if seq and seq > self._seen_seq.get(int(index), 0):
+                # `!=` 而非 `>`：写端（Runner）重启后 `ScoreWriterV2._seq` 从 0
+                # 重新计数，新帧的 seq 会**小于**读者记下的水位；用 `>` 会把
+                # 它们全部当成"旧帧"永远看不到（实测：段里每 5s 在更新，库里
+                # 一行不动、无任何报错）。seq 回退即视为写端重启，照收。
+                if seq and seq != self._seen_seq.get(int(index), 0):
                     yield int(index), seq
             return
         unpack = struct.Struct("<Q").unpack_from
         for index in range(capacity):
             seq = unpack(self._mm, frame_offset(index))[0]
-            if seq and seq > self._seen_seq.get(index, 0):
+            if seq and seq != self._seen_seq.get(index, 0):
                 yield index, seq
 
     def poll(self) -> list[ScoreFrameV2]:

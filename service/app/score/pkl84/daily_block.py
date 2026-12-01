@@ -43,7 +43,7 @@ import threading
 import warnings
 from pathlib import Path
 from types import ModuleType
-from typing import Mapping
+from typing import Iterable, Mapping
 
 import pandas as pd
 
@@ -66,10 +66,20 @@ FACTOR_MODULES: dict[str, str] = {
     ),
 }
 
+#: 需要**全市场 universe** 才有稳定口径的因子（截面统计）：
+#: f7 的缩尾是「按当日全市场分布的 p99 封顶」，只算子集会让封顶值随池子漂移。
+CROSS_SECTIONAL_FACTORS: frozenset[str] = frozenset({"f7_amt_ratio_ma20_factor_v2"})
+
 #: 实时快照段（当日开/高/低/量/昨收的唯一进程外来源）。
 SNAPSHOT_SEGMENT = os.getenv(
     "MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregation_snapshot"
 )
+
+#: 辅助列（**不进 84 维**，只做 shm 列的分母）：上一交易日累计成交量（股）。
+# FeatSpec.divisor 指向它（目前只有 f5_unmatched_sell_ratio）。
+PREV_VOLUME_COLUMN = "prev_day_volume"
+#: 算 T-1 往前的自然日回看窗口（覆盖国庆等长假；只用交易日历里的交易日）。
+PREV_VOLUME_LOOKBACK_DAYS = int(os.getenv("QSG_PREV_VOLUME_LOOKBACK_DAYS", "45"))
 #: 当日叠加行的重算周期（秒）。当日值随 tick 变，块不可能"一天只算一次"。
 REFRESH_SECONDS = max(1.0, float(os.getenv("QSG_DAILY_BLOCK_REFRESH", "30")))
 
@@ -269,41 +279,125 @@ def _fingerprint(paths: Mapping[str, Path]) -> tuple:
     return tuple(marks)
 
 
+def _attach_prev_day_volume(
+    block: dict[str, dict[str, float]], loader, trade_date: str
+) -> None:
+    """把 T-1 累计成交量写进 block（辅助列，不进 84 维）。
+
+    **T-1 = 交易日历里 trade_date 的前一个交易日**，不是自然日前一天：单纯
+    `trade_date - 1day` 会落到周末/节假日；而直接在 parquet 原始行上 `shift(1)`
+    又会跨过缺口（某天构建失败/上游缺日时，静默取到更早的那天当 T-1）。
+    所以先 `reindex` 到交易日历（缺口变 NaN），再 `shift(1)`。
+
+    只接受 >0 的值：停牌（0）与缺日（NaN）一律不落表 → 分母缺失 → 比值 NaN。
+    取不到（文件缺列/单元格异常）不抛错：该辅助列缺席时，依赖它的列按 NaN 处理。
+    """
+    try:
+        hist_start = (
+            pd.Timestamp(str(trade_date))
+            - pd.Timedelta(days=PREV_VOLUME_LOOKBACK_DAYS)
+        ).strftime("%Y%m%d")
+        calendar = [str(day) for day in
+                    loader.get_trade_calendar(hist_start, str(trade_date))]
+        if not calendar:
+            return
+        # base loader 的日历只到 T-1（parquet 收盘后才生成今日行）：显式补上 T，
+        # 让 shift(1) 落在「上一交易日」上，而不是 .loc[T] 直接 KeyError。
+        today = str(trade_date).replace("-", "")
+        if today not in calendar:
+            calendar.append(today)
+            calendar.sort()
+        panel = loader.load_daily_panel(
+            ["volume"], hist_start, str(trade_date),
+            stock_codes=list(block) or None,
+        )
+        volume = panel.get("volume")
+        if volume is None or volume.empty:
+            return
+        volume = volume.copy()
+        volume.index = pd.to_datetime(pd.Index(volume.index).astype(str))
+        index = pd.DatetimeIndex([pd.Timestamp(day) for day in calendar])
+        # 缺口显式变 NaN，shift(1) 才是「上一交易日」
+        previous = volume.reindex(index=index).shift(1).loc[pd.Timestamp(str(trade_date))]
+        for code, value in previous.items():
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not (numeric > 0.0) or numeric != numeric:
+                continue
+            block.setdefault(str(code), {})[PREV_VOLUME_COLUMN] = numeric
+    except (DailyBlockError, FileNotFoundError, ValueError, KeyError) as exc:
+        logger.warning("日线块：%s 不可用，依赖它的列按 NaN 处理：%s",
+                       PREV_VOLUME_COLUMN, exc)
+
+
 def build_block(
-    trade_date: str, sources: Mapping[str, str] | None = None
+    trade_date: str,
+    sources: Mapping[str, str] | None = None,
+    codes: Iterable[str] | None = None,
 ) -> dict[str, dict[str, float]]:
     """算 13 列日线因子，返回 ``{qlib_code: {列名: 值}}``。
 
     当日那一行取自实时快照段（见模块文档）；快照不可用时 6 个当日相关列
     按 NaN 处理（其余 7 列仍按 T-1 计算）。
+
+    ``codes``（可选，ts_code 或 qlib 码都行）：只算这些标的的日线因子。
+    打分链路只关心本轮要出分的池内票（几十只），全市场 5500+ 只每次都全量重算
+    要 7~8 秒，会把 5 秒一轮的 runner 饿死。传了 ``codes`` 就按它收窄 universe，
+    并把它并入缓存 key（不同子集不互相复用）。
     """
     _apply_env(sources)
     paths = data_paths(sources)
     segment = str((sources or {}).get("snapshot") or "").strip() or None
     overlay, market_time = snapshot_overlay(segment)
     bucket = int(market_time // int(REFRESH_SECONDS * 1_000_000_000))
-    key = (str(trade_date), _fingerprint(paths), bucket)
+    wanted_codes: tuple[str, ...] | None = None
+    if codes is not None:
+        picked = sorted({_to_qlib_code(c) for c in codes if _to_qlib_code(c)})
+        wanted_codes = tuple(picked)
+    key = (str(trade_date), _fingerprint(paths), bucket, wanted_codes)
     with _lock:
         cached = _block_cache.get(key)
         if cached is not None:
             return cached
         _block_cache.clear()  # 只保留最新一份，避免跨日累积
 
-    loader = _loader(paths["daily_k"])
+    base_loader = _loader(paths["daily_k"])
+    loader = base_loader
     universe = list(loader.symbols)
     if overlay:
         loader = _TodayOverlayLoader(loader, str(trade_date), overlay)
         extra = set(overlay.get("close", {})) | set(overlay.get("open", {}))
         universe = sorted(set(universe) | extra)
+    # 全市场 universe（f7 的截面 p99 缩尾必须用它，否则封顶值随子集漂移）
+    full_universe = universe
+    wanted_set: set[str] | None = None
+    if wanted_codes is not None:
+        # 只保留目标票；交集为空时退全市场（宁慢勿错，日志只提示一次）
+        keep = set(universe) & set(wanted_codes)
+        if keep:
+            wanted_set = set(keep)
+            universe = sorted(keep)
+        else:
+            logger.warning(
+                "日线块：codes(%d) 与 universe 无交集，退回全市场计算",
+                len(wanted_codes),
+            )
 
     block: dict[str, dict[str, float]] = {}
     for factor, relpath in FACTOR_MODULES.items():
         module = _load_module(relpath)
+        # 截面统计的因子（目前只有 f7 的当日 p99 缩尾）必须用全市场 universe；
+        # 逐票时序因子用收窄后的 universe 即可（打分层只要池内票）。
+        factor_universe = (
+            full_universe if factor in CROSS_SECTIONAL_FACTORS else universe
+        )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             frame = module.Factor(loader).compute(
                 start_date=str(trade_date), end_date=str(trade_date),
-                universe=universe,
+                universe=factor_universe,
             )
         for item in caught:
             logger.warning("日线因子 %s: %s", factor, item.message)
@@ -319,6 +413,8 @@ def build_block(
         for field, name in wanted:
             series = frame.set_index("symbol")[field]
             for symbol, value in series.items():
+                if wanted_set is not None and str(symbol) not in wanted_set:
+                    continue
                 try:
                     numeric = float(value)
                 except (TypeError, ValueError):
@@ -327,6 +423,8 @@ def build_block(
                     continue
                 block.setdefault(str(symbol), {})[name] = numeric
 
+    # 辅助列（分母）用 base loader 算：当日叠加行不参与，只要 T-1 的成交量。
+    _attach_prev_day_volume(block, base_loader, str(trade_date))
     with _lock:
         _block_cache[key] = block
     return block

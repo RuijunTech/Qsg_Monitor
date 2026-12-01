@@ -1,0 +1,30 @@
+[signal]
+name        = "snap_px_location_speed"
+description = "§4.7 位置/涨速：触板决策时点 t0 前，距日内低点的位置（since_open 用 ≤t0 快照最低价锚、逐笔 [t0-3s,t0) 最高价；w1800s/w3600s 用最后 600/1200 根 bar 最低价锚）与累计最高价涨速（runmax 由快照价格累计，锚点按墙钟 t0−120s）；共 4 字段；仅在触板时输出"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "transaction"
+ts_source = "transaction.data_time"
+
+[signal.data_sources]
+sources = ["tick", "transaction"]
+fields  = ["Time", "Price", "PreClose"]
+
+[signal.expression]
+formula = "since_open=(max(trd.px[t0-3s,t0))-min(P))/min(P); w1800s=P[-1]/min(P[-600:])-1; w3600s=P[-1]/min(P[-1200:])-1; w120s=runmax[-1]/runmax[idx]-1, runmax=maximum.accumulate(P), idx=last bar with day_ms<=t0_ms-120000"
+outputs = ["snap_px_ret_from_min_since_open", "snap_px_ret_from_min_w1800s", "snap_px_ret_from_min_w3600s", "snap_run_px_max_ret_w120s"]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "/tmp/rust/target/release/libsnap_px_location_speed.so"
+class  = "SnapPxLocationSpeed"

@@ -15,7 +15,7 @@ import os
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from . import groups, prev_pool, sources
 from .exclusions import (  # noqa: F401 - re-export：保持 `_snapshot_common.is_excluded` 等旧导入路径可用
@@ -41,8 +41,12 @@ AUCTION_END_NS = (9 * 3600 + 30 * 60) * 1_000_000_000
 AUCTION_MATCH_NS = (9 * 3600 + 25 * 60) * 1_000_000_000
 
 
-# 09:15:00 起判定竞价入池：与集合竞价窗口起点一致。
-AUCTION_ENTRY_START_NS = (9 * 3600 + 15 * 60) * 1_000_000_000
+# 竞价入池计算起点：09:20:00。09:15–09:20 只观察不判定（旧规则从 09:15 起判）。
+AUCTION_POOL_START_NS = (9 * 3600 + 20 * 60) * 1_000_000_000
+# 相对涨幅门槛 = 涨停幅度 × 该比例（0.7：10% 板要求 7%，20% 板要求 14%）。
+AUCTION_POOL_LIMIT_RATIO = float(
+    os.getenv("BOARD_AUCTION_POOL_LIMIT_RATIO", "0.7")
+)
 # 竞价窗口（与 `/market` 的 is_auction 口径一致）：09:15–09:30 开盘竞价、14:57–15:00 收盘竞价
 AUCTION_RANGES_SEC = (
     (9 * 3600 + 15 * 60, 9 * 3600 + 30 * 60),
@@ -79,6 +83,12 @@ INTRADAY_TABLES: frozenset[str] = frozenset(
     {"first_board_intraday_snapshot", "consecutive_intraday_snapshot"}
 )
 INTRADAY_MIN_SEAL_PROB = float(os.getenv("BOARD_INTRADAY_MIN_SEAL_PROB", "0.82"))
+
+# 盘中表「分数驱动」入池（与触板通道并存，只增不删）：
+#   相对涨幅 >= ADMIT_LIMIT_RATIO × 涨停幅度（10% 板→7%，与竞价表同一口径）
+#   且 seal_prob >= ADMIT_SEAL_PROB（默认 0.8，来自准入主模型）
+ADMIT_LIMIT_RATIO = float(os.getenv("BOARD_ADMIT_LIMIT_RATIO", "0.7"))
+ADMIT_SEAL_PROB = float(os.getenv("BOARD_INTRADAY_ADMIT_SEAL_PROB", "0.8"))
 
 
 # 固定来源表（用户策略）不走口径：表里有什么就展示什么（写入链路待接口），无封板概率门槛。
@@ -381,6 +391,35 @@ def coerce_batch(trade_date: str, src: Any) -> tuple[SnapshotBatch, bool]:
     return begin_batch(trade_date, src), True
 
 
+def relative_gain_ok(
+    eff_price: float | None,
+    pre_close: float | None,
+    upper_limit: float | None,
+    ratio_threshold: float,
+) -> bool:
+    """相对涨幅是否达到涨停幅度的 ``ratio_threshold``（任意门槛，见两个调用点）。"""
+    if eff_price is None or pre_close is None or upper_limit is None:
+        return False
+    if eff_price <= 0 or pre_close <= 0 or upper_limit <= pre_close:
+        return False
+    ratio = (eff_price - pre_close) / (upper_limit - pre_close)
+    return ratio >= ratio_threshold - 1e-9
+
+
+def auction_pool_relative_gain_ok(
+    eff_price: float | None,
+    pre_close: float | None,
+    upper_limit: float | None,
+) -> bool:
+    """相对涨幅是否达到涨停幅度的 `AUCTION_POOL_LIMIT_RATIO`（默认 0.7）。
+
+    以涨停幅度为基准而不是固定 7%：10% 板要求 7%，20% 板要求 14%，
+    ST 5% 板要求 3.5%。等价于：
+    ``(eff_price - pre_close) / (upper_limit - pre_close) >= ratio``。
+    """
+    return relative_gain_ok(eff_price, pre_close, upper_limit, AUCTION_POOL_LIMIT_RATIO)
+
+
 def write_auction_snapshot(
     table: str,
     trade_date: str,
@@ -388,19 +427,26 @@ def write_auction_snapshot(
     eligible: Any,
     align_price: bool = False,
 ) -> int:
-    """竞价类快照表写入：**只增不删**——`[09:15, 09:30)` 内触到一次涨停即永久留表。
+    """竞价类快照表写入：**只增不删**，09:20 起按「相对涨幅」入池。
 
     ``eligible(is_limit_up) -> bool`` 是各表自己的"昨日"池判据（首板 `== 0` / 连板 `== 1`；
     ``None``=未知，两边都不进）。
-    统一判定窗口 `[09:15, 09:30)`，与集合竞价窗口起点一致。
-    有效价：`<09:25` 用虚拟撮合价 `bid_p1`（无撮合价），
-    `[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）；取到一次 `>= 涨停价` 即入池。
 
-    - `09:15–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
+    入池窗口 ``[09:20, 09:30)``（09:15–09:20 只观察不判定）；新票须同时满足：
+
+    1. 相对涨幅 ≥ 涨停幅度 × ``AUCTION_POOL_LIMIT_RATIO``（默认 0.7：10% 板→7%）；
+    2. ``eligible(...)`` 池判据（昨日是否涨停）。
+
+    封板概率不参与入池（展示层仍可按分数门槛过滤）；分数产出与入池解耦，
+    避免「没分数→不入池→没池→Runner 不出分」的死循环。
+
+    有效价：`<09:25` 用虚拟撮合价 `bid_p1`（无撮合价），
+    `[09:25, 09:30)` 用撮合价 `price`（缺失回落 `bid_p1`）。
+
+    - `09:20–09:25`：金额/竞价金额取**虚拟撮合金额** `bid_p1 × bid_v1`（尚未撮合，
       累计成交额恒 0）；
     - `09:25–09:30`：仍可新增（用撮合价判定）；对**所有已入表行**把冻结列
-      `auction_pct/auction_amount` 更新为**09:25 撮合价 / 真实累计成交额**（即使其
-      09:25 有效价低于涨停价也照写）；
+      `auction_pct/auction_amount` 更新为**09:25 撮合价 / 真实累计成交额**；
     - `>=09:30`：名单冻结——不再新增行，只更新已入表行的实时列，冻结列不动。
 
     ``align_price=True`` 时，``#11 最新价`` 按竞价价对齐（仅首板组两张表）；``#12 竞价涨幅``
@@ -420,23 +466,20 @@ def write_auction_snapshot(
             known = ts_code in existing
             if not known and tick_ns >= end_ns:
                 continue  # >=09:30 名单冻结：名单外的票一律不新增
-            if not known and tick_ns < AUCTION_ENTRY_START_NS:
-                continue  # 09:15 前不判定竞价入池
+            if not known and tick_ns < AUCTION_POOL_START_NS:
+                continue  # 09:20 前不计算入池
             if tick_ns < end_ns:
                 eff_price, auction_pct, row_amount = auction_fields(
                     tick_ns, price, pre_close, bid_p1, bid_v1, amount
                 )
             else:
                 eff_price, auction_pct, row_amount = None, None, amount
-            if not known and not (
-                upper_limit
-                and upper_limit > 0
-                and eff_price
-                and eff_price > 0
-                and eff_price >= upper_limit
-                and eligible(limit_state.get(ts_code))
-            ):
-                continue  # 只增不删：仅「触到涨停」的票入池
+            if not known:
+                if not eligible(limit_state.get(ts_code)):
+                    continue
+                if not auction_pool_relative_gain_ok(eff_price, pre_close, upper_limit):
+                    continue
+            # 到这里的未知票已满足全部入池条件；已知票只做只增不删的实时更新。
             shown_price = (
                 aligned_price_of(tick_ns, price, bid_p1) if align_price else price
             )  # #11 最新价
@@ -482,8 +525,18 @@ def write_intraday_snapshot(
     snapshots: dict[str, dict[str, Any]] | SnapshotBatch,
     eligible: Any,
     align_price: bool = False,
+    seal_probs: Mapping[str, float] | None = None,
+    admit_ratio: float | None = None,
+    admit_seal_prob: float | None = None,
 ) -> int:
-    """盘中类快照表写入（实时视图，**只增不删**）：`>=09:30` 触到一次涨停即永久留表。
+    """盘中类快照表写入（实时视图，**只增不删**）。
+
+    入池有两条通道（取并集）：
+    1. **触板**：`>=09:30` 且 `price >= 涨停价`；
+    2. **分数驱动**：相对涨幅 `>= admit_ratio × 涨停幅度`（默认 0.7）**且**
+       `seal_probs[ts_code] >= admit_seal_prob`（默认 0.8）—— 用于把「预测将封板」
+       的票提前放进看板；`seal_probs` 为空时该通道不生效。
+    入池后**只增不删**（分数/涨幅回落都不移出）。
 
     入池判据仍用**原始** `price`；``align_price=True`` 时只把存入的 ``price``（#11）按 `/market` 口径对齐。
     未满足判据时**不删除**，只继续更新实时列 `pct_chg/amount/price`（`time` 冻结在首次入池；仅在有有效价时更新）。
@@ -496,20 +549,32 @@ def write_intraday_snapshot(
         conn = batch.conn
         existing = batch.existing(table)
         end_ns = AUCTION_END_NS
+        ratio_th = ADMIT_LIMIT_RATIO if admit_ratio is None else admit_ratio
+        seal_th = ADMIT_SEAL_PROB if admit_seal_prob is None else admit_seal_prob
         for ts_code, tick_ns, price, pre_close, amount, bid_p1, _bid_v1, upper_limit, pct in batch.rows:
             if tick_ns < end_ns:
                 continue  # <09:30 是竞价表的窗口，本表一个字节都不动
             if price is None or price <= 0:
                 continue  # 无有效价，不动已入表行
             known = ts_code in existing
+            is_eligible = eligible(limit_state.get(ts_code))
+            # 通道 1：触板（价 >= 涨停价）
             qualifies = bool(
                 upper_limit
                 and upper_limit > 0
                 and price >= upper_limit
-                and eligible(limit_state.get(ts_code))
+                and is_eligible
             )
+            # 通道 2：分数驱动（相对涨幅够高 + 准入模型预测封板）
+            if not qualifies and is_eligible and seal_probs:
+                prob = seal_probs.get(ts_code)
+                qualifies = (
+                    prob is not None
+                    and prob >= seal_th
+                    and relative_gain_ok(price, pre_close, upper_limit, ratio_th)
+                )
             if not known and not qualifies:
-                # 名单外：只有「此刻价 ≥ 涨停价」才可能入池（榜单外绝大多数票在此丢弃）
+                # 名单外且两条通道都不满足：丢弃（榜单外绝大多数票在此结束）
                 continue
             shown_price = aligned_price_of(tick_ns, price, bid_p1) if align_price else price  # #11
             if qualifies:

@@ -46,6 +46,17 @@ def main(argv: list[str] | None = None) -> int:
     shm_dir = Path(os.getenv("QSG_SHM_DIR", "").strip() or "/dev/shm")
     immutable_db = Path(os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db"))
     factor_segment = _resolve(os.getenv("QSG_FACTOR_SEGMENT", "qsg_factors"), shm_dir)
+    # 按模型指定独立因子段：`QSG_MODEL_FACTOR_SEGMENT="live_clf=qsg_factors_live"`
+    # （逗号分隔多组；未列出的模型用 QSG_FACTOR_SEGMENT）。
+    model_factor_sources: dict[str, Path] = {}
+    for item in os.getenv("QSG_MODEL_FACTOR_SEGMENT", "").split(","):
+        item = item.strip()
+        if not item or "=" not in item:
+            continue
+        model_id, _, source = item.partition("=")
+        model_id, source = model_id.strip(), source.strip()
+        if model_id and source:
+            model_factor_sources[model_id] = _resolve(source, shm_dir)
     score_segment = _resolve(os.getenv("QSG_SCORES_V2", "qsg_scores_v2"), shm_dir)
     models_root = Path(os.getenv("QSG_MODELS_ROOT", "").strip() or mc.DEFAULT_MODELS_ROOT)
     capacity = int(os.getenv("QSG_MULTI_CAPACITY", str(mc.DEFAULT_V2_CAPACITY)))
@@ -56,6 +67,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not factor_segment.is_file():
         logger.warning("multi: 因子段尚未就绪（%s），启动后每轮重试", factor_segment)
+    for model_id, source in model_factor_sources.items():
+        if not source.is_file():
+            logger.warning(
+                "multi: 模型 %s 的独立因子段尚未就绪（%s），启动后每轮重试",
+                model_id, source,
+            )
     if not score_segment.is_file():
         try:
             create_segment(score_segment, capacity=capacity)
@@ -72,7 +89,31 @@ def main(argv: list[str] | None = None) -> int:
         release_id=os.getenv("QSG_SCORE_RELEASE_ID", ""),
         task_id=os.getenv("QSG_SCORE_TASK_ID", ""),
         round_interval=interval,
+        factor_sources=model_factor_sources,
     )
+    if model_factor_sources:
+        logger.info(
+            "multi: 按模型映射因子段：%s",
+            ", ".join(f"{m}={p}" for m, p in model_factor_sources.items()),
+        )
+
+    # 落库消费者并入本进程：分数段 → model_score_latest（看板的得分值/封板概率
+    # 就读这张表）。app 进程里那条同名线程在回放/重建段场景下会静默不写
+    # （实测：帧在段里、库一行不动、无任何报错），放在产出帧的同一进程最可靠；
+    # UPSERT 带 produced_at 守卫，与 app 内那条线程重复写也无副作用。
+    consumer = None
+    if os.getenv("QSG_RUNNER_CONSUMER", "1").strip() not in {"0", "false", "False"}:
+        try:
+            from ..scoring.multi_consumer import MultiConsumerRuntime
+
+            consumer = MultiConsumerRuntime(
+                immutable_db, segment_path=score_segment, poll_interval=1.0
+            )
+            consumer.start()
+            logger.info("multi: 落库消费者已启动（%s → %s）", score_segment, immutable_db)
+        except Exception as exc:  # noqa: BLE001 - 落库失败不影响出分
+            logger.warning("multi: 落库消费者启动失败（只写段不落库）：%s", exc)
+            consumer = None
 
     stop = threading.Event()
 
@@ -93,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("multi: 分数段不可恢复：%s", exc)
         return 3
     finally:
+        if consumer is not None:
+            consumer.stop()
         runner.close()
     return 0
 

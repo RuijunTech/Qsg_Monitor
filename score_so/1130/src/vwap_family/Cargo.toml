@@ -1,0 +1,12 @@
+[package]
+name = "vwap_family"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+signal            = { workspace = true }
+market_data_types = { workspace = true }
+serde_json        = { workspace = true }

@@ -57,41 +57,90 @@ def _stub_unpickle(path: Path) -> Any:
 
 def _find_booster(obj: Any) -> Any:
     """从包装对象自取 ``lightgbm.Booster``。"""
-    try:
-        import lightgbm
-    except ImportError as exc:  # pragma: no cover - 环境缺依赖
-        raise PklBoosterError("未安装 lightgbm，无法加载 pkl 权重") from exc
+    lgb = None
+    xgb = None
+    try:  # LightGBM 是可选依赖
+        import lightgbm as lgb  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        lgb = None
+    try:  # XGBoost 同为可选依赖（2026-11-25 起 limit_up 权重可为 xgboost）
+        import xgboost as xgb  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        xgb = None
 
-    if isinstance(obj, lightgbm.Booster):
+    def _is_booster(value: Any) -> bool:
+        if lgb is not None and isinstance(value, lgb.Booster):
+            return True
+        if xgb is not None and isinstance(value, (xgb.Booster, xgb.XGBModel)):
+            return True
+        return False
+
+    if _is_booster(obj):
         return obj
     state = vars(obj) if hasattr(obj, "__dict__") else {}
     for name in _BOOSTER_ATTRS:
         value = state.get(name)
-        if isinstance(value, lightgbm.Booster):
+        if _is_booster(value):
             return value
     for value in state.values():
-        if isinstance(value, lightgbm.Booster):
+        if _is_booster(value):
             return value
     raise PklBoosterError(
-        f"对象 {type(obj).__name__} 里找不到 lightgbm.Booster"
+        f"对象 {type(obj).__name__} 里找不到 lightgbm / xgboost booster"
         f"（字段：{sorted(state)}）"
     )
 
 
+def _num_features(booster: Any) -> int:
+    """booster 需要的特征数（LightGBM / XGBoost 兼容）。"""
+    for attr in ("num_feature", "num_features"):
+        fn = getattr(booster, attr, None)
+        if callable(fn):
+            try:
+                return int(fn())
+            except Exception:  # noqa: BLE001 - 新老版本 API 差异
+                continue
+        elif isinstance(fn, int):
+            return fn
+    names = getattr(booster, "feature_names", None) or []
+    return len(names)
+
+
 def _feature_names(obj: Any, booster: Any) -> list[str]:
-    """特征顺序：包装对象记录的列名 > booster 自带特征名。"""
+    """特征顺序：包装对象记录的列名 > booster 自带特征名 > 位置占位名。
+
+    XGBoost 的 ``Booster`` 默认不带特征名（``feature_names = None``），而 qlib 的
+    训练侧按位置传列（第 i 列 = ``huaxin_v1_i``），所以无名时按位置生成同名占位。
+    """
     state = vars(obj) if hasattr(obj, "__dict__") else {}
     for name in ("_cols", "_feature_names", "_columns", "features"):
         value = state.get(name)
         if isinstance(value, (list, tuple)) and value and all(isinstance(v, str) for v in value):
             return [str(v) for v in value]
-    names = list(booster.feature_name() or [])
-    # LightGBM 未记录名字时给 Column_0..N 之类的占位符：按位置喂值仍然可用。
-    return names
+    names: list[str] = []
+    fn = getattr(booster, "feature_name", None)
+    if callable(fn):
+        names = list(fn() or [])
+    elif isinstance(getattr(booster, "feature_names", None), (list, tuple)):
+        names = list(booster.feature_names or [])
+    if names:
+        return names
+    return [f"huaxin_v1_{i}" for i in range(_num_features(booster))]
 
 
-def _objective(booster: Any) -> str:
-    return str((booster.params or {}).get("objective") or "")
+def _objective(booster: Any, hint: str | None = None) -> str:
+    if hint:
+        return str(hint)
+    params = getattr(booster, "params", None)
+    if isinstance(params, dict) and params.get("objective"):
+        return str(params["objective"])
+    try:  # xgboost 把 objective 存在 config 里
+        import json  # noqa: PLC0415
+
+        config = json.loads(booster.save_config())
+        return str(config["learner"]["objective"]["name"])
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def load_model(model_path: str | Path, *, output_name: str = "prob",
@@ -104,24 +153,49 @@ def load_model(model_path: str | Path, *, output_name: str = "prob",
     obj = _stub_unpickle(pkl)
     booster = _find_booster(obj)
     features = _feature_names(obj, booster)
-    if len(features) != booster.num_feature():
+    needed = _num_features(booster)
+    if needed and len(features) != needed:
         raise PklBoosterError(
-            f"特征数不匹配：记录 {len(features)} 个，booster 需要 {booster.num_feature()}"
+            f"特征数不匹配：记录 {len(features)} 个，booster 需要 {needed}"
         )
-    return PklBoosterModel(booster, features, output_name=output_name, transform=transform)
+    state = vars(obj) if hasattr(obj, "__dict__") else {}
+    hint = None
+    params = state.get("_params")
+    if isinstance(params, dict):
+        hint = params.get("objective")
+    return PklBoosterModel(
+        booster, features, output_name=output_name, transform=transform,
+        objective_hint=str(hint) if hint else None,
+    )
+
+
+def raw_predict(booster: Any, data: Any) -> Any:
+    """统一推理入口：LightGBM 吃 numpy，XGBoost 3.x 的 predict 只吃 DMatrix。"""
+    fn = getattr(booster, "inplace_predict", None)
+    if callable(fn):  # xgboost 2/3.x：直接吃 numpy，不用建 DMatrix
+        return fn(data)
+    try:
+        return booster.predict(data)
+    except TypeError:
+        import xgboost  # noqa: PLC0415
+
+        return booster.predict(xgboost.DMatrix(data))
 
 
 class PklBoosterModel:
     """``predict(rows, trade_date) -> [{ts_code, <output_name>}, ...]``。"""
 
     def __init__(self, booster: Any, features: list[str], *,
-                 output_name: str = "prob", transform: str = "auto") -> None:
+                 output_name: str = "prob", transform: str = "auto",
+                 objective_hint: str | None = None) -> None:
         self.booster = booster
         self.features = list(features)
         self.output_name = output_name
-        objective = _objective(booster)
+        objective = _objective(booster, objective_hint)
         if transform == "auto":
-            transform = "raw" if objective == "binary" else "sigmoid"
+            # binary:logistic / binary 的 predict 本身就是概率；其它目标（lambdarank /
+            # regression）原始分要过 sigmoid 才映射到 (0,1)。
+            transform = "raw" if objective.startswith("binary") else "sigmoid"
         if transform not in ("raw", "sigmoid"):
             raise PklBoosterError(f"未知 transform：{transform}")
         self.transform = transform
@@ -167,7 +241,14 @@ class PklBoosterModel:
         matrix = [self._row_values(row) for row in rows]
         if not matrix:
             return []
-        raw = [float(v) for v in self.booster.predict(matrix)]
+        # XGBoost 的 Booster.predict 对 list 的支持随版本而异，统一转成 numpy。
+        try:
+            import numpy as np  # noqa: PLC0415
+
+            data: Any = np.asarray(matrix, dtype="float64")
+        except ImportError:  # pragma: no cover
+            data = matrix
+        raw = [float(v) for v in raw_predict(self.booster, data)]
         out: list[dict] = []
         for index, (row, value) in enumerate(zip(rows, raw)):
             if not math.isfinite(value):

@@ -1,0 +1,30 @@
+[signal]
+name        = "uz_features"
+description = "factor-uz UZ（不确定性区间）特征族：触板决策时点 t0 前（含 t0）的 3 秒快照与逐笔成交上，25 个亚 tick 特征（SPREAD 10 + ZONE 2 + POTENTIAL 10 + Z 3）；仅在触板时输出"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "transaction"
+ts_source = "transaction.data_time"
+
+[signal.data_sources]
+sources = ["tick", "transaction"]
+fields  = ["Time", "Price", "PreClose", "Volume", "Turnover", "AccVolume", "AccTurnover", "BidPrice10_0", "AskPrice10_0"]
+
+[signal.expression]
+formula = "t0=ceil3s(first trade at high_limit); bar=(snap Price>0 & time>=09:25 & time<=t0); quote bar=ask1>0; mid=(bid1+ask1)/2 else bid1+delta/2; h=mean|P-mid|; hq=mean(ask-bid)/2; h_60s/h_300s last 20/100 quote bars; spread_ticks=(ask-bid)/delta last quote; mid_gap=(P_t0-mid_last)/delta; pi0=share of zero dP (tx Price>0 & time<=t0); roll=2*sqrt(-cov(dP_t,dP_t-1))/delta; alpha=min(1,h/delta); zone=delta/h; pot_X=clip((P_t0-X)/h,+-300); potq_X=clip((P_t0-X)/hq,+-300); X in {last=P_{n-2}, mid, vwap60, vwap300=sum(Turnover)/sum(Volume) last 20/100 bars, daily_vwap=AccTurnover/AccVolume @t0}; z_w=clip((P_t0-mean)/sigma,+/-300), w=60/300/900s, sigma=std(log returns) population; no-touch -> no emit"
+outputs = ["uz_h", "uz_h_60s", "uz_h_300s", "uz_hq", "uz_hq_60s", "uz_hq_300s", "uz_spread_ticks", "uz_mid_gap_ticks", "uz_pi0", "uz_roll_spread_ticks", "uz_alpha_spread", "uz_zone_per_tick", "uz_pot_last", "uz_pot_mid", "uz_pot_vwap60", "uz_pot_vwap300", "uz_pot_daily_vwap", "uz_potq_last", "uz_potq_mid", "uz_potq_vwap60", "uz_potq_vwap300", "uz_potq_daily_vwap", "uz_z_60s", "uz_z_300s", "uz_z_900s"]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "/tmp/rust/target/release/libuz_features.so"
+class  = "UzFeatures"

@@ -1,6 +1,6 @@
 [signal]
 name        = "f5_probe"
-description = "F5 竞价试盘：9:15–9:20 参考价区间（对昨收）+ 9:20 参考价修复率 + 9:20 未匹配卖量占昨日成交量的比率。emit 窗口 [09:20:00, 09:30:00]（含两端）内**每笔 tick 输出一行**，四字段取截至该 tick 的累计口径（故各行数值相同、时间戳递增）（TimeSeries, tick）。参考价 ref：Price>0 取 Price，否则买一>0 取买一，再退卖一。"
+description = "F5 竞价试盘：9:15–9:20 参考价区间（对昨收）+ 9:20 参考价修复率 + 9:20 未匹配卖量（绝对股数 = max(TotalAskVolume - TotalBidVolume, 0)，2026-11-24 起不再除昨日成交量）。emit 窗口 [09:20:00, 09:30:00]（含两端）内**每笔 tick 输出一行**，四字段取截至该 tick 的累计口径（故各行数值相同、时间戳递增）（TimeSeries, tick）。参考价 ref：Price>0 取 Price，否则买一>0 取买一，再退卖一。"
 version     = "1.0.0"
 
 [signal.factor_type]
@@ -10,7 +10,7 @@ ts_source = "tick.data_time"
 
 [signal.data_sources]
 sources = ["tick"]
-fields  = ["last_price", "pre_close", "bid_price_0", "ask_price_0", "total_bid_vol", "total_ask_vol", "acc_volume"]
+fields  = ["last_price", "pre_close", "bid_price_0", "ask_price_0", "total_bid_vol", "total_ask_vol"]
 # 竞价期（09:15–09:25）快照 last_price 常为 0，但买一/卖一载有虚拟参考价；
 # loader 若按 last_price<=0 丢弃，本信号收不到竞价数据。
 keep_auction = true
@@ -21,7 +21,7 @@ ref          = Price>0 ? Price : (Bid1>0 ? Bid1 : Ask1)          # 仅 ref>0 的
 f5_min_price_ratio      = min(ref, 09:15:00<=t<09:20:00) / PreClose
 f5_max_price_ratio      = max(ref, 09:15:00<=t<09:20:00) / PreClose
 f5_recovery             = ref(09:20 后首笔有效) / min(ref, 9:15-9:20) - 1
-f5_unmatched_sell_ratio = max(TotalAskVolume - TotalBidVolume, 0)(09:20 后首笔有效) / Volume(T-1)
+f5_unmatched_sell_ratio = max(TotalAskVolume - TotalBidVolume, 0)   # 09:20 后首笔有效快照，绝对股数
 
 # emit：窗口 [09:20:00, 09:30:00] 内每笔 tick 一行（ts_source = 该 tick 的 data_time）
 """
@@ -37,10 +37,9 @@ depends_on = []
 is_derived = false
 
 [signal.history]
-# Volume(T-1) 取上一交易日最后一条 tick 的 acc_volume：
-# 回放区间必须比因子起始日早覆盖至少 1 个交易日，否则该字段为 NaN（Python 版从 daily panel 取）。
-intraday_only = false
-lookback_days = 1
+# 2026-11-24 起不再依赖 Volume(T-1)，只需当日盘中数据
+intraday_only = true
+lookback_days = 0
 
 [signal.impl]
 lang   = "rust"

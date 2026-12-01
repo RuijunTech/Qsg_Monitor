@@ -1,0 +1,30 @@
+[signal]
+name        = "snap_bid_total_diff"
+description = "§4.10 有效买量变化（snap）：触板决策时点 t0 前，3 秒快照全部买量（含十档外）在最后 9/15/30/60 秒（3/5/10/20 根 bar）的变化量 TotalBid[-1]−TotalBid[-1−w]，共 4 字段；仅在触板时输出"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "transaction"
+ts_source = "transaction.data_time"
+
+[signal.data_sources]
+sources = ["tick", "transaction"]
+fields  = ["Time", "Price", "PreClose", "TotalBidVolume"]
+
+[signal.expression]
+formula = "t0=ceil3s(first trade at high_limit); bar=(snap Price>0 & time>=09:25 & time<=t0); S=TotalBidVolume ascending; diff.w9s=S[-1]-S[-1-3]; diff.w15s=S[-1]-S[-1-5]; diff.w30s=S[-1]-S[-1-10]; diff.w60s=S[-1]-S[-1-20]; n<=w -> NaN"
+outputs = ["snap_depth_bid_total_diff_w9s", "snap_depth_bid_total_diff_w15s", "snap_depth_bid_total_diff_w30s", "snap_depth_bid_total_diff_w60s"]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "/tmp/rust/target/release/libsnap_bid_total_diff.so"
+class  = "SnapBidTotalDiff"

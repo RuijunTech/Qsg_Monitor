@@ -67,6 +67,49 @@ def test_build_factor_cmd_replay_and_symbols(monkeypatch):
     assert manager._build_factor_cmd("live")[-2:] == ["--symbols", "600000,000001"]
 
 
+def test_build_factor_cmd_replay_uses_speed_without_start_offsets(monkeypatch):
+    """回放：按请求倍速配速，且不能用 live 的续跑起点（否则跳过上午）。"""
+    _patch_factor_paths(monkeypatch)
+    monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_START_TICK", "23181612")
+    monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_START_ORDER", "418319589")
+    monkeypatch.setattr(sig_mod, "QSG_REPLAY_START_RECV_IDX", "")
+    monkeypatch.setattr(sig_mod, "QSG_REPLAY_START_ORDER_RECV_IDX", "")
+    manager = SignalIngestManager()
+    manager._date = "20260909"
+    manager._factor_signals = ["/x/a.so"]
+    manager._speed = 1.0
+
+    replay = manager._build_factor_cmd("replay")
+    assert replay[replay.index("--speed") + 1] == "1.0"
+    assert "--start-tick" not in replay
+    assert "--start-order" not in replay
+
+    # live 续跑仍透传起始位置
+    live = manager._build_factor_cmd("live")
+    assert live[live.index("--start-tick") + 1] == "23181612"
+    assert live[live.index("--start-order") + 1] == "418319589"
+
+
+def test_replay_start_offsets_apply_to_both_chains(monkeypatch):
+    """QSG_REPLAY_START_* 只作用于 replay：跳段回放（如 09:15）两条链一致。"""
+    _patch_factor_paths(monkeypatch)
+    monkeypatch.setattr(sig_mod, "QSG_REPLAY_START_RECV_IDX", "98627")
+    monkeypatch.setattr(sig_mod, "QSG_REPLAY_START_ORDER_RECV_IDX", "1770000")
+    manager = SignalIngestManager()
+    manager._date = "20260909"
+    manager._factor_signals = ["/x/a.so"]
+    manager._speed = 1.0
+
+    factor = manager._build_factor_cmd("replay")
+    assert factor[factor.index("--start-tick") + 1] == "98627"
+    assert factor[factor.index("--start-order") + 1] == "1770000"
+    assert "--start-tick" not in manager._build_factor_cmd("live")
+
+    quote = manager._build_cmd("replay", "20260909", speed=1.0)
+    assert quote[quote.index("--start") + 1] == "98627"
+    assert quote[quote.index("--speed") + 1] == "1.0"
+
+
 def test_factor_binary_ready(tmp_path, monkeypatch):
     host = tmp_path / "qsg-signal-live"
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_BIN", str(host))

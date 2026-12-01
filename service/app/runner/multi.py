@@ -110,6 +110,20 @@ def load_admission_output(conn: sqlite3.Connection, *, enabled_only: bool = True
     return str(row[0]) if row else None
 
 
+def _trade_date_hint() -> str | None:
+    """signal_ingest 写入的当前交易日（live/replay）。无/非法返回 None。
+
+    竞价开始前/开盘初期，池表可能还没有任何当日行；若 Runner 仍取池表
+    ``MAX(trade_date)`` 会回落到昨日，导致当日入池后分数仍写到昨日。
+    """
+    path = Path(os.getenv("QSG_TRADE_DATE_FILE", "/dev/shm/qsg_trade_date"))
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value if len(value) == 8 and value.isdigit() else None
+
+
 def load_pool(conn: sqlite3.Connection) -> tuple[str, set[str]]:
     """看板快照表当日行并集（展示过滤前，D8）；返回 ``(trade_date, codes)``。
 
@@ -133,6 +147,42 @@ def load_pool(conn: sqlite3.Connection) -> tuple[str, set[str]]:
         return time.strftime("%Y%m%d"), set()
     trade_date = max(codes_by_date)
     return trade_date, codes_by_date[trade_date]
+
+
+def admit_candidates(segment: str | None = None) -> set[str]:
+    """相对涨幅 >= `BOARD_ADMIT_LIMIT_RATIO` × 涨停幅度 的票（池外候选）。
+
+    用途：盘中表有「分数驱动」入池通道（相对涨幅 ≥0.7 且 seal_prob ≥0.8），
+    而 Runner 原本只给「池 ∩ 因子段」打分 → 池外票永远没有 seal_prob。
+    这里把「接近涨停」的全市场票加进喂模型的输入集，分数由下游入池逻辑消费。
+
+    读 shm 快照（与 board 同一份）；段不可用 → 返回空集（不影响原有行为）。
+    """
+    from ..board._snapshot_common import ADMIT_LIMIT_RATIO, relative_gain_ok
+    from ..persistence.snapshot_reader import MarketSnapshotReader
+
+    path = (segment or os.getenv(
+        "MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregation_snapshot")).strip()
+    reader = MarketSnapshotReader(path)
+    if not reader.open():
+        return set()
+    try:
+        snapshots = reader.read_snapshots()
+    except Exception as exc:  # noqa: BLE001 - 段损坏不阻断打分
+        logger.warning("multi: 读行情快照失败（候选集跳过）：%s", exc)
+        return set()
+    finally:
+        reader.close()
+    out: set[str] = set()
+    for code, snap in snapshots.items():
+        if not code.endswith((".SH", ".SZ", ".BJ")):
+            continue
+        if relative_gain_ok(
+            snap.get("price"), snap.get("pre_close"), snap.get("upper_limit"),
+            ADMIT_LIMIT_RATIO,
+        ):
+            out.add(code)
+    return out
 
 
 def load_pool_for_date(conn: sqlite3.Connection, trade_date: str) -> set[str]:
@@ -326,9 +376,16 @@ class MultiRunner:
         now_s: Callable[[], float] = time.time,
         pool_trade_date: str | None = None,
         exclude_models: Optional[set[str]] = None,
+        factor_sources: Optional[dict[str, str | Path]] = None,
     ) -> None:
         self.immutable_db = Path(immutable_db)
         self.factor_source = Path(factor_source)
+        # 按模型指定独立因子段（如 live_clf → qsg_factors_live）；
+        # 未列出的模型沿用默认 factor_source。
+        self.factor_sources: dict[str, Path] = {
+            str(model_id): Path(source)
+            for model_id, source in (factor_sources or {}).items()
+        }
         self.score_segment = Path(score_segment)
         self.models_root = Path(models_root or mc.DEFAULT_MODELS_ROOT)
         self.release_id = release_id
@@ -496,6 +553,11 @@ class MultiRunner:
             if self.pool_trade_date is not None:
                 trade_date = self.pool_trade_date
                 pool = load_pool_for_date(conn, trade_date)
+            elif (hint := _trade_date_hint()) is not None:
+                # 以 signal_ingest 的当前交易日为准（replay 日是回放日）。
+                # 池可能为空（尚未入池）；本轮无输入行则空转，入池后再出分。
+                trade_date = hint
+                pool = load_pool_for_date(conn, trade_date)
             else:
                 trade_date, pool = load_pool(conn)
         except sqlite3.Error as exc:
@@ -509,6 +571,19 @@ class MultiRunner:
         report.trade_date = trade_date
         report.pool_size = len(pool)
 
+        # 「分数驱动」入池的前置：池外「接近涨停」的票也要出分（否则查不到 seal_prob）。
+        # 只扩大喂模型的输入集，池表本身仍由盘中表写入逻辑决定。
+        try:
+            candidates = admit_candidates()
+        except Exception as exc:  # noqa: BLE001 - 候选集失败不影响原有池内打分
+            logger.debug("multi: 候选集读取失败（忽略）：%s", exc)
+            candidates = set()
+        if candidates:
+            extra = candidates - pool
+            if extra:
+                logger.debug("multi: 候选集 +%d 只（接近涨停、池外）", len(extra))
+            pool = pool | candidates
+
         # 因子快照（一次读取、签名校验；不稳定重试由 FactorSnapshot 内部处理）。
         # 必须用上下文管理器：Snapshot 持有 mmap/fd，逐轮不关会持续泄漏。
         try:
@@ -520,20 +595,39 @@ class MultiRunner:
             self._finish_round(report)
             return report
         grouped = _group_by_symbol(reading)
-        # 打分范围 = **因子段覆盖集**（当日有行情的全市场），不是看板池。
-        # 出分范围与展示范围分开：池只决定看板显示谁，模型该看见全部候选。
-        rows = [grouped[code] for code in sorted(grouped)]
+        # 独立因子段：按模型各取一次快照（同一轮内），未配置的模型沿用默认 grouped。
+        grouped_by_model: dict[str, dict] = {}
+        for model_id, source in self.factor_sources.items():
+            try:
+                with FactorSnapshot(source) as extra:
+                    grouped_by_model[model_id] = _group_by_symbol(extra.read())
+            except FactorSnapshotError as exc:
+                # 单模型降级：本轮跳过该模型，不影响其它模型。
+                logger.warning(
+                    "multi: 模型 %s 的因子段不可用（本轮跳过）：%s", model_id, exc
+                )
+                report.errors.append(f"{model_id}: 因子段不可用")
+        # 输入行 = 池 ∩ 因子覆盖集（D23）：只有当日快照表里的标的才打分。
+        # 池内无因子的标的不出分、不喂全零行；池外标的一律不参与推理。
+        rows = [grouped[code] for code in sorted(pool) if code in grouped]
         report.input_rows = len(rows)
-
-        if not rows:
-            self._empty_pool_rounds += 1
-            logger.debug("multi: 池为空，本轮空转")
-            self._finish_round(report)
-            return report
 
         pairs = self._ensure_adapters()
         if not pairs:
             report.errors.append("无可运行模型")
+        # 每个模型的输入行（独立段的模型用自己的覆盖集，其余用默认 rows）。
+        rows_by_model: dict[str, list[dict]] = {}
+        for spec in self._specs.values():
+            own = grouped_by_model.get(spec.model_id)
+            rows_by_model[spec.model_id] = (
+                rows if own is None else [own[code] for code in sorted(pool) if code in own]
+            )
+
+        if not any(rows_by_model.values()):
+            self._empty_pool_rounds += 1
+            logger.debug("multi: 无输入行（池为空或池内标的无因子覆盖），本轮空转")
+            self._finish_round(report)
+            return report
         trade_date_int = int(trade_date)
         writer = None
         try:
@@ -551,9 +645,18 @@ class MultiRunner:
                 logger.warning("multi: 模型 %s 上一轮仍在执行，本轮跳过", spec.model_id)
                 continue
             self._inflight.add(spec.model_id)
-            futures.append(
-                (spec, executor.submit(adapter.predict, rows, trade_date_int))
+            model_rows = rows_by_model.get(spec.model_id) or []
+            if not model_rows:
+                self._inflight.discard(spec.model_id)
+                logger.debug("multi: 模型 %s 本轮无输入行（因子覆盖为空），跳过", spec.model_id)
+                continue
+            future = executor.submit(adapter.predict, model_rows, trade_date_int)
+            # 超时后仍保持 inflight（线程未结束），但必须在真正结束时释放；
+            # 否则一次软超时会让该模型永久跳过（历史上连续 600+ 轮空转）。
+            future.add_done_callback(
+                lambda _f, mid=spec.model_id: self._inflight.discard(mid)
             )
+            futures.append((spec, future))
 
         input_ts = int(self._now_s() * 1000)  # 快照取用时刻（因子段无帧级时间戳）
         produced_base = int(self._now_s() * 1000)

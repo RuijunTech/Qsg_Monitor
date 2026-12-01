@@ -1,0 +1,20 @@
+# train 因子集 workspace：与 live/ 分开编译（训练/回放出数用，非实时口径）。
+# 依赖指向 hlib_rs 的公共 crate（signal / market_data_types），
+# 与 qsg-signal-live 宿主同一份源码，保证 vtable/结构体布局一致。
+[workspace]
+resolver = "2"
+members = [
+    "auction_cancel",
+    "f5_probe",
+    "f6_auction",
+    "limit_up_cancel_v4",
+    "limit_up_jump",
+    "limit_up_momentum",
+    "limit_up_strength",
+    "limit_up_time",
+]
+
+[workspace.dependencies]
+signal            = { path = "../../../../hlib_rs/src/signal" }
+market_data_types = { path = "../../../../hlib_rs/src/market_data_types" }
+serde_json        = "1"

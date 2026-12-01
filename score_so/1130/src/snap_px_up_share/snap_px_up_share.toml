@@ -1,0 +1,30 @@
+[signal]
+name        = "snap_px_up_share"
+description = "§4.6 上涨占比：触板决策时点 t0 前，按 3/15/30/60 秒时间桶取每桶首条快照价，统计最近 N 个可用桶中价格严格上涨的桶占比；4 桶宽 × N∈{10,30,70} 共 12 字段；仅在触板时输出"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "transaction"
+ts_source = "transaction.data_time"
+
+[signal.data_sources]
+sources = ["tick", "transaction"]
+fields  = ["Time", "Price", "PreClose"]
+
+[signal.expression]
+formula = "b=ms//(bar_sec*1000); px=first snapshot price per bucket; up=diff(px)>0; k=min(N,available pairs); up_share=last k up count / k; bar in {3,15,30,60}, N in {10,30,70}"
+outputs = ["snap_px_up_share_3s_10bars", "snap_px_up_share_3s_30bars", "snap_px_up_share_3s_70bars", "snap_px_up_share_15s_10bars", "snap_px_up_share_15s_30bars", "snap_px_up_share_15s_70bars", "snap_px_up_share_30s_10bars", "snap_px_up_share_30s_30bars", "snap_px_up_share_30s_70bars", "snap_px_up_share_60s_10bars", "snap_px_up_share_60s_30bars", "snap_px_up_share_60s_70bars"]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "/tmp/rust/target/release/libsnap_px_up_share.so"
+class  = "SnapPxUpShare"

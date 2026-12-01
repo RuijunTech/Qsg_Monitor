@@ -11,7 +11,9 @@
 为什么单列一个实现：平台侧只登记了 composite spec（`code_content: null`），
 本地装配 84 列时需要可执行版本。
 
-缺日口径（已确认）：**窗口内缺任何一天 → NaN**，不做插值、不做截断窗口。
+缺日口径（2026-11-24 修订）：**窗口内缺日不插值**；历史不足 20 天时按**实际可得天数**
+求均值（`min_periods=1`），使 f7 在数据刚接入/缺日时仍可用。仍"不含当日"
+（先 rolling 再 shift(1)）。分子/分母都取不到才为 NaN。
 `amount_0925_last30.csv` 是滚动 30 天快照，若某天未更新，用它的那 20 天窗口
 自然为 NaN。
 
@@ -85,11 +87,26 @@ class Factor:
         index = pd.DatetimeIndex([pd.Timestamp(d) for d in calendar])
         aligned = amount.reindex(index=index, columns=list(universe))
 
-        # mean(T-1 .. T-20)：先 20 日滚动均值再整体后移 1 日
-        base = aligned.rolling(LOOKBACK_DAYS, min_periods=LOOKBACK_DAYS).mean().shift(1)
+        # 截面缩尾：单日 9:25 竞价额可能是均值的几百倍（一字板/大单），
+        # 实测 max=251、p99≈6 → 按当日实际分布的 p99 封顶，避免极端值主导模型。
+        # mean(T-1 .. T-20)：先 20 日滚动均值再整体后移 1 日。
+        # `min_periods=1`：历史不足 20 个交易日时（数据刚接入/缺日），
+        # **分母也用实际可得的天数**（如 19 天），不再整列作废成 NaN。
+        # 注意仍是「不含当日」：先 rolling 再 shift(1)，当日 amount 只作分子。
+        base = aligned.rolling(LOOKBACK_DAYS, min_periods=1).mean().shift(1)
         with np.errstate(divide="ignore", invalid="ignore"):
             ratio = aligned / base
         ratio = ratio.where(base > 0.0)
+        # 逐列（按 date 轴）取当日 p99 作上界做缩尾；有效值太少（<20 个）时跳过
+        frame = ratio.dropna(how="all")
+        if len(frame.index):
+            frame = frame.where(frame.notna(), np.nan)
+        for ts in ratio.index:
+            row = ratio.loc[ts]
+            valid = row[np.isfinite(row)]
+            if valid.size >= 20:
+                cap = float(valid.quantile(0.99))
+                ratio.loc[ts] = row.clip(upper=cap)
 
         wanted = pd.DatetimeIndex([pd.Timestamp(d) for d in days])
         # pandas 3.x：stack() 默认保留 NaN 行（不再有 dropna 参数）

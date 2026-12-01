@@ -1,0 +1,13 @@
+[package]
+name        = "limit_up_strength"
+version     = "0.1.0"
+edition     = "2024"
+
+[lib]
+name       = "limit_up_strength"
+path       = "limit_up_strength.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+signal            = { workspace = true }
+market_data_types = { workspace = true }

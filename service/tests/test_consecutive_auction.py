@@ -86,20 +86,20 @@ def test_writer_requires_prev_limit_up(monkeypatch, tmp_path):
     assert rows["600001.SH"]["auction_pct"] == 10.0
 
 
-def test_consecutive_auction_entry_starts_at_0915(monkeypatch, tmp_path):
-    """连板竞价与首板竞价一致：09:15:00 起判定入池。"""
+def test_consecutive_auction_entry_starts_at_0920(monkeypatch, tmp_path):
+    """连板竞价与首板竞价一致：09:20:00 起判定入池。"""
     path = _db(monkeypatch, tmp_path)
     _seed_daily_limit(path, "20260915", {"600001.SH": 1})
 
-    before = _snap(_ns(9, 14, 59), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
+    before = _snap(_ns(9, 19, 59), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
     consecutive_auction.update_snapshot("20260915", {"600001.SH": before})
     assert _read(path, "20260915") == {}
 
-    at_start = _snap(_ns(9, 15), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
+    at_start = _snap(_ns(9, 20), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
     consecutive_auction.update_snapshot("20260915", {"600001.SH": at_start})
     rows = _read(path, "20260915")
     assert set(rows) == {"600001.SH"}
-    assert rows["600001.SH"]["time"] == "09:15:00"
+    assert rows["600001.SH"]["time"] == "09:20:00"
 
 
 def test_writer_freezes_auction_and_updates_live_only(monkeypatch, tmp_path):
@@ -146,34 +146,26 @@ def test_build_panels_merges_consecutive_auction(monkeypatch, tmp_path):
     assert row["auction_pct"] == 10.0  # 竞价表：取自己 <09:30 从实时行情冻结的值
 
 
-def test_consecutive_auction_time_based_seal_prob_threshold(monkeypatch, tmp_path):
-    """连板竞价与首板竞价一致：09:15–09:20 用 0.82，>=09:20 用 0.70。"""
+def test_consecutive_auction_late_seal_prob_threshold(monkeypatch, tmp_path):
+    """连板竞价 >=09:20 使用 0.70 展示门槛。"""
     path = _db(monkeypatch, tmp_path)
-    _seed_daily_limit(path, "20260915", {code: 1 for code in [
-        "600001.SH", "600002.SH", "600003.SH", "600004.SH"
-    ]})
+    _seed_daily_limit(path, "20260915", {code: 1 for code in ["600003.SH", "600004.SH"]})
     monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
-    monkeypatch.setattr(_snapshot_common, "AUCTION_EARLY_MIN_SEAL_PROB", 0.82)
     monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.70)
 
-    early = _snap(_ns(9, 16), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
     late = _snap(_ns(9, 21), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
     consecutive_auction.update_snapshot(
         "20260915",
         {
-            "600001.SH": early,   # 0.75，早盘低 -> 隐藏
-            "600002.SH": early,   # 0.85，早盘高 -> 展示
-            "600003.SH": late,    # 0.65，晚盘低 -> 隐藏
-            "600004.SH": late,    # 0.75，晚盘达标 -> 展示
+            "600003.SH": late,    # 0.65 -> 隐藏
+            "600004.SH": late,    # 0.75 -> 展示
         },
     )
-    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.75)
-    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.85)
     _seed_seal_prob(path, "20260915", ["600003.SH"], 0.65)
     _seed_seal_prob(path, "20260915", ["600004.SH"], 0.75)
 
     rows = consecutive_auction.build_rows("20260915")
-    assert {row["row_id"] for row in rows} == {"600002.SH", "600004.SH"}
+    assert {row["row_id"] for row in rows} == {"600004.SH"}
 
 
 def test_consecutive_auction_freeze_at_0930_keeps_membership(monkeypatch, tmp_path):
@@ -184,7 +176,7 @@ def test_consecutive_auction_freeze_at_0930_keeps_membership(monkeypatch, tmp_pa
     monkeypatch.setattr(_snapshot_common, "AUCTION_EARLY_MIN_SEAL_PROB", 0.82)
     monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.70)
 
-    early = _snap(_ns(9, 16), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
+    early = _snap(_ns(9, 20), price=0.0, pre_close=10.0, amount=0.0, bid_p1=11.0, upper_limit=11.0)
     consecutive_auction.update_snapshot("20260915", {"600001.SH": early})
     _seed_seal_prob(path, "20260915", ["600001.SH"], 0.90)
     _snapshot_common.freeze_auction_tables("20260915")

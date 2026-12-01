@@ -50,12 +50,26 @@ def _number(value: Any) -> float:
 
 def resolve(spec: FeatureSpec, row: Mapping[str, Any],
             daily: Mapping[str, float] | None) -> float:
-    """取一列的值；取不到返回 NaN（不填 0）。"""
+    """取一列的值；取不到返回 NaN（不填 0）。
+
+    `spec.divisor` 非空时先取分（shm）再除以日线分母（如 `prev_day_volume`）：
+    分母缺失/非有限/<=0 → NaN。口径上等价于「训练侧那一列 = 分子 / T-1 成交量」，
+    不依赖是否回放过上一交易日。
+    """
     if spec.source == SOURCE_SHM:
         for key in spec.row_keys:  # 具名字段优先，`value` 兜底
             if key in row:
-                return _number(row[key])
-        return NAN
+                numerator = _number(row[key])
+                break
+        else:
+            return NAN
+        if spec.divisor is None:
+            return numerator
+        denominator = _number(daily.get(spec.divisor)) if daily else NAN
+        if (not math.isfinite(numerator) or not math.isfinite(denominator)
+                or denominator <= 0.0):
+            return NAN
+        return numerator / denominator
     if not daily:
         return NAN
     if spec.name not in daily:
@@ -70,19 +84,62 @@ def feature_row(
     return [resolve(spec, row, daily) for spec in SPECS]
 
 
+#: 需要按**当日截面 p99** 缩尾的列（分子/分母都是"量"的比值，长尾极端）。
+# `f5_unmatched_sell_ratio` = 9:20 未匹配卖量 ÷ T-1 累计成交量：低量/次新票能把
+# 比值顶到几百倍（实测 p99=6.6、max=1356），不缩尾会让个别票主导这一维。
+# 缩尾是**单调**变换，不改变同一列内的排序，只压掉尾部幅度。
+CLIP_P99_COLUMNS: frozenset[str] = frozenset({"f5_unmatched_sell_ratio"})
+CLIP_P99_MIN_SAMPLES = 20
+
+
+def _winsorize_p99(matrix: list[list[float]]) -> None:
+    """就地把 `CLIP_P99_COLUMNS` 里各列的 99 分位以上压到分位值（NaN 保持 NaN）。"""
+    if not matrix:
+        return
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - 无 numpy 时跳过缩尾
+        return
+    indices = [
+        index for index, spec in enumerate(SPECS)
+        if spec.name in CLIP_P99_COLUMNS
+    ]
+    if not indices:
+        return
+    array = np.asarray(matrix, dtype="float64")
+    for index in indices:
+        column = array[:, index]
+        finite = column[np.isfinite(column)]
+        if finite.size < CLIP_P99_MIN_SAMPLES:
+            continue
+        cap = float(np.quantile(finite, 0.99))
+        array[:, index] = np.where(np.isfinite(column), np.minimum(column, cap), column)
+    for row_index, row_values in enumerate(array.tolist()):
+        matrix[row_index] = row_values
+
+
 def feature_matrix(
     rows: Iterable[Mapping[str, Any]],
     trade_date: str,
     sources: Mapping[str, str] | None = None,
+    block_codes: Iterable[str] | None = None,
 ) -> tuple[list[str], list[list[float]], dict[str, Mapping[str, float]]]:
-    """一批 rows → `(原始 ts_code 列表, 84 维矩阵, 日线块)`。"""
+    """一批 rows → `(原始 ts_code 列表, 84 维矩阵, 日线块)`。
+
+    ``block_codes`` 透传给 :func:`build_block`：只算这些标的的 13 列日线因子
+    （默认就是本批 rows 对应的票，避免每轮都按全市场 5500+ 只重算）。
+    """
     records = [row for row in rows if isinstance(row, Mapping)]
-    block = build_block(str(trade_date), sources) if trade_date else {}
     codes = [symbol_of(row) for row in records]
+    block = (
+        build_block(str(trade_date), sources, codes=block_codes or codes)
+        if trade_date else {}
+    )
     matrix = [
         feature_row(row, block.get(to_qlib_code(code)))
         for row, code in zip(records, codes)
     ]
+    _winsorize_p99(matrix)
     return codes, matrix, block
 
 

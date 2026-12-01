@@ -94,6 +94,45 @@ def reset_board_snapshots(trade_date: str) -> int:
     return deleted
 
 
+#: 回放重算分数时需要清空的表（模型分数 + 旧链路分数）。
+SCORE_SNAPSHOT_TABLES: tuple[str, ...] = ("model_score_latest", "strategy_score")
+
+
+def reset_score_snapshots(trade_date: str) -> int:
+    """清空指定交易日的模型/旧链路分数，返回删除行数。
+
+    用于**回放切换**：这些分数是实盘当天（或上一次回放）写入的，包含未来信息；
+    不清空会让看板分数列显示收盘附近的值（lookahead）。清空后由 MultiRunner
+    用回放因子重新出分。入池只看行情/池条件，不依赖分数。
+
+    只删给定交易日；其它日期与 `model_score_close`（盘后终值表）不动。
+    """
+    if not trade_date:
+        return 0
+    path = immutable_db_path()
+    if not Path(path).exists():
+        return 0
+    deleted = 0
+    try:
+        conn = sqlite3.connect(path, timeout=30)
+        try:
+            for table in SCORE_SNAPSHOT_TABLES:
+                try:
+                    cur = conn.execute(f"DELETE FROM {table} WHERE trade_date = ?", (trade_date,))
+                    deleted += cur.rowcount or 0
+                except sqlite3.OperationalError:
+                    continue  # 表尚未建
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.warning("board: 清空 %s 分数表失败: %s", trade_date, exc)
+        return 0
+    if deleted:
+        logger.info("board: 清空 %s 分数 %d 行（回放重算）", trade_date, deleted)
+    return deleted
+
+
 # ── 缺省交易日 ────────────────────────────────────────────────────────────────
 
 

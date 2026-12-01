@@ -36,6 +36,10 @@ const groupKey = (id: string, name: string) => {
   return id;
 };
 
+// 前端隐藏的竞价表：表 id 同后端 STRATEGY_TABLES（panels/groups.py）。
+// 只在前端过滤，数据仍随 SSE 下发；盘中表与其它分区不受影响。
+const HIDDEN_TABLE_IDS = new Set(['first_board_auction', 'consecutive_auction']);
+
 // 固定分区：单表整行展示（空表也常显，不再按空表隐藏）。
 /** `YYYY-MM-DD HH:MM:SS` → `HH:MM`；无法解析时原样返回。 */
 function fmtUpdatedAt(value?: string | null): string {
@@ -74,6 +78,7 @@ export default function BoardPage() {
   // 组内表全部渲染（不再按空表隐藏）；仅按分组开关与「资讯组」「用户策略组」过滤。
   const visibleGroups = useMemo(() => groups
     .filter((group) => { const key = groupKey(group.id, group.name); return key !== 'news' && key !== 'user_strategy' && enabledGroups[key] !== false; })
+    .map((group) => ({ ...group, tables: group.tables.filter((table) => !HIDDEN_TABLE_IDS.has(table.id)) }))
     .filter((group) => group.tables.length > 0), [groups, enabledGroups]);
 
   return <main className="flex h-dvh flex-col overflow-hidden bg-slate-100 text-slate-900">

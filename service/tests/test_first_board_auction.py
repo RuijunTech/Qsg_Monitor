@@ -188,20 +188,20 @@ def test_update_snapshot_keeps_when_bid_falls_below_limit(monkeypatch, tmp_path)
     assert row["amount"] == 5.8 * 800_000
 
 
-def test_auction_entry_starts_at_0915(monkeypatch, tmp_path):
-    """09:15:00 起才判定竞价入池；09:14:59 之前不判定。"""
+def test_auction_entry_starts_at_0920(monkeypatch, tmp_path):
+    """09:20:00 起才判定竞价入池；09:19:59 之前不判定。"""
     path = _db(monkeypatch, tmp_path)
-    before = _snap(_ns(9, 14, 59), price=0.0, pre_close=5.36, amount=0.0,
+    before = _snap(_ns(9, 19, 59), price=0.0, pre_close=5.36, amount=0.0,
                    bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
     first_board_auction.update_snapshot("20260915", {"600488.SH": before})
-    assert _read(path, "20260915") == {}  # 09:14:59 尚未进入竞价判定窗口
+    assert _read(path, "20260915") == {}  # 09:19:59 尚未进入入池判定窗口
 
-    at_start = _snap(_ns(9, 15), price=0.0, pre_close=5.36, amount=0.0,
+    at_start = _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0,
                      bid_p1=5.9, upper_limit=5.9, bid_v1=1_000_000)
     first_board_auction.update_snapshot("20260915", {"600488.SH": at_start})
     rows = _read(path, "20260915")
     assert set(rows) == {"600488.SH"}
-    assert rows["600488.SH"]["time"] == "09:15:00"
+    assert rows["600488.SH"]["time"] == "09:20:00"
 
 
 def test_build_rows_falls_back_to_auction_pct_during_auction(monkeypatch, tmp_path):
@@ -452,31 +452,25 @@ def test_envelope_group_metrics_use_day_prices_and_row_price(monkeypatch, tmp_pa
         assert group["metrics"]["close_pct"] is None
 
 
-def test_first_board_auction_time_based_seal_prob_threshold(monkeypatch, tmp_path):
-    """首板竞价：09:15–09:20 用更高门槛，09:20 后用更低门槛。"""
+def test_first_board_auction_late_seal_prob_threshold(monkeypatch, tmp_path):
+    """首板竞价 >=09:20 使用 0.70 展示门槛（09:20 前已不再入池）。"""
     path = _db(monkeypatch, tmp_path)
     monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
-    monkeypatch.setattr(_snapshot_common, "AUCTION_EARLY_MIN_SEAL_PROB", 0.82)
     monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.70)
 
-    early = _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
     late = _snap(_ns(9, 21), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
     first_board_auction.update_snapshot(
         "20260915",
         {
-            "600001.SH": early,   # 09:16, prob 0.75 -> 早盘低概率，隐藏
-            "600002.SH": early,   # 09:16, prob 0.85 -> 早盘高概率，展示
-            "600003.SH": late,    # 09:21, prob 0.65 -> 晚盘低概率，隐藏
-            "600004.SH": late,    # 09:21, prob 0.75 -> 晚盘达标，展示
+            "600003.SH": late,    # 09:21, prob 0.65 -> 隐藏
+            "600004.SH": late,    # 09:21, prob 0.75 -> 展示
         },
     )
-    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.75)
-    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.85)
     _seed_seal_prob(path, "20260915", ["600003.SH"], 0.65)
     _seed_seal_prob(path, "20260915", ["600004.SH"], 0.75)
 
     rows = first_board_auction.build_rows("20260915")
-    assert {row["row_id"] for row in rows} == {"600002.SH", "600004.SH"}
+    assert {row["row_id"] for row in rows} == {"600004.SH"}
 
 
 def test_auction_threshold_applies_to_both_auction_tables(monkeypatch):
@@ -500,7 +494,7 @@ def test_auction_freeze_at_0930_keeps_membership(monkeypatch, tmp_path):
     monkeypatch.setattr(_snapshot_common, "AUCTION_EARLY_MIN_SEAL_PROB", 0.82)
     monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.70)
 
-    early = _snap(_ns(9, 16), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
+    early = _snap(_ns(9, 20), price=0.0, pre_close=5.36, amount=0.0, bid_p1=5.9, upper_limit=5.9)
     first_board_auction.update_snapshot("20260915", {"600001.SH": early})
     _seed_seal_prob(path, "20260915", ["600001.SH"], 0.90)
 

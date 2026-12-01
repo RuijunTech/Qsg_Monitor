@@ -1,10 +1,12 @@
-//! F5 竞价试盘 —— `factors/f5_probe.py` 的原生 hlib 实现，计算口径与 Python 版一致。
+//! F5 竞价试盘 —— 原生 hlib 实现（对齐 `score_src/f5_probe/f5_probe.py` 和 2026-11-24 修订口径）。
 //!
 //! T 为当前交易日，信息截至 9:20（含）后第一笔有效快照：
 //! - f5_min_price_ratio      = Min(参考价, 9:15–9:20) / Close_{T-1}
 //! - f5_max_price_ratio      = Max(参考价, 9:15–9:20) / Close_{T-1}
 //! - f5_recovery             = 参考价(9:20 后首笔) / Min(参考价, 9:15–9:20) - 1
-//! - f5_unmatched_sell_ratio = max(TotalAskVolume(9:20) - TotalBidVolume(9:20), 0) / Volume_{T-1}
+//! - f5_unmatched_sell_ratio = max(TotalAskVolume(9:20) - TotalBidVolume(9:20), 0)
+//!   （**2026-11-24 修订**：不再除 Volume_{T-1}，输出为绝对股数；字段名保留原样，
+//!   名称里的 “ratio” 仅作兼容，语义是“9:20 时点的卖方未匹配委托量”）
 //!
 //! 竞价参考价 ref：快照 last_price>0 取 last_price，否则最优买价>0 取买一，再退卖一；
 //! 9:15:00（含）至 9:25:00（含）内 ref>0 的快照才参与统计；9:20 前取区间最值，
@@ -14,12 +16,11 @@
 //! 但按使用方要求改为**窗口内每笔 tick 都 emit**：`[09:20:00, 09:30:00]`（北京，含两端）内
 //! 每一笔 tick 在 `on_tick` 内输出一行（`ts_event` = 该 tick 的 `data_time`），
 //! 四字段取截至该 tick 的累计口径（p0920 仍为 9:20 后第一笔有效快照，故同一窗口内
-//! 各行数值相同、只有时间戳递增）。`on_stop` 只做跨日结转、不输出。
+//! 各行数值相同、只有时间戳递增）。`on_stop` 只清理当日状态、不输出。
 //! 窗口内无任何 tick 时该日没有输出；9:30:00 之后的 tick 不再输出。
 //!
-//! 跨日输入：本实现只订阅 tick。`lookback_days = 1` 声明需要前一交易日的事件历史；
-//! Close_{T-1} 取当日快照的昨收价 `Tick.pre_close`，Volume_{T-1} 取前一交易日最后一条
-//! 快照的累计成交量 `Tick.acc_volume`（日终累计量）。前一交易日无任何快照时两者按缺失处理。
+//! 跨日输入：**不再需要前一交易日数据**（原 Volume_{T-1} 分母已删除）。
+//! Close_{T-1} 取当日快照的昨收价 `Tick.pre_close`（仅接受 >0 的有效值）。
 
 use std::ffi::{c_char, c_void, CStr};
 
@@ -67,14 +68,8 @@ pub struct F5Probe {
     name: String,
     /// 当前处理日的北京日期序号（UTC+8 的整日数）
     cur_day: Option<i64>,
-    /// 前一交易日累计成交量（最后一条快照的 acc_volume），缺失为 NaN
-    prev_day_volume: f64,
-    /// 当前日最后一条快照的累计成交量
-    today_last_acc_volume: Option<f64>,
-    /// 当前日昨收价（快照 pre_close）
+    /// 目标日的昨收价（快照 pre_close）
     pre_close: f64,
-    /// 当前日是否收到过快照
-    has_today_tick: bool,
     /// 9:15–9:20 有效参考价最小 / 最大值
     min_pre: Option<f64>,
     max_pre: Option<f64>,
@@ -93,10 +88,7 @@ impl F5Probe {
         Self {
             name,
             cur_day: None,
-            prev_day_volume: f64::NAN,
-            today_last_acc_volume: None,
             pre_close: f64::NAN,
-            has_today_tick: false,
             min_pre: None,
             max_pre: None,
             p0920: None,
@@ -118,24 +110,14 @@ impl F5Probe {
         ns / NS_PER_MS
     }
 
-    /// 清空当日竞价状态；不动 `prev_day_volume`。
+    /// 清空当日竞价状态。
     fn reset_today(&mut self) {
-        self.has_today_tick = false;
-        self.today_last_acc_volume = None;
         self.pre_close = f64::NAN;
         self.min_pre = None;
         self.max_pre = None;
         self.p0920 = None;
         self.ask20 = None;
         self.bid20 = None;
-    }
-
-    /// 一天结束（或开始新一天）时，用该日最后一条快照的累计成交量确定 Volume_{T-1}。
-    /// `cur_day` 只有收到过快照才会被设置，因此 Some 即代表该日有行情。
-    fn finalize_open_day(&mut self) {
-        if self.cur_day.is_some() {
-            self.prev_day_volume = self.today_last_acc_volume.unwrap_or(f64::NAN);
-        }
     }
 
     fn update_auction(&mut self, tick: &Tick) {
@@ -171,8 +153,7 @@ impl F5Probe {
         let recovery = safe_ratio(p0920, min_pre) - 1.0;
         let gap = ask20 - bid20;
         let unmatched = if gap.is_finite() { gap.max(0.0) } else { f64::NAN };
-        let sell_ratio = safe_ratio(unmatched, self.prev_day_volume);
-        (min_ratio, max_ratio, recovery, sell_ratio)
+        (min_ratio, max_ratio, recovery, unmatched)
     }
 
     /// emit 窗口内每笔 tick 输出一行，`ts_event` 为本笔快照的事件时间。
@@ -194,9 +175,6 @@ impl Signal for F5Probe {
     }
 
     fn on_start(&mut self, _ctx: &mut SignalContext) {
-        // 兼容两种调度：按日回调时在这里收尾上一天；若上一交易日的行情已回放，
-        // 也在此确定 Volume_{T-1}。随后清空当日状态，等待首条快照确定日期。
-        self.finalize_open_day();
         self.reset_today();
         self.cur_day = None;
     }
@@ -205,8 +183,7 @@ impl Signal for F5Probe {
         let day = Self::beijing_day(tick.data_time);
         match self.cur_day {
             Some(cur) if cur != day => {
-                // 未按日触发 on_start/on_stop 时，在这里完成日切与跨日成交量结转。
-                self.finalize_open_day();
+                // 未按日触发 on_start/on_stop 时，在这里完成日切。
                 self.reset_today();
                 self.cur_day = Some(day);
             }
@@ -216,12 +193,10 @@ impl Signal for F5Probe {
             }
             _ => {}
         }
-        self.has_today_tick = true;
         if tick.pre_close > 0.0 {
             // 只接受有效昨收，避免异常快照把 pre_close 覆盖成 0。
             self.pre_close = tick.pre_close;
         }
-        self.today_last_acc_volume = Some(tick.acc_volume as f64);
         self.update_auction(tick);
 
         // 窗口 [09:20:00, 09:30:00] 内每笔 tick 都输出一行。
@@ -232,14 +207,7 @@ impl Signal for F5Probe {
     }
 
     fn on_stop(&mut self, _ctx: &mut SignalContext) {
-        // 事件已在行情回调内输出；这里只做跨日结转，不产生信号。
-        if self.has_today_tick {
-            // 下一交易日的 Volume_{T-1}
-            self.prev_day_volume = self.today_last_acc_volume.unwrap_or(f64::NAN);
-        } else {
-            // 当日没有快照：不把更早的累计量当作 T-1 成交量。
-            self.prev_day_volume = f64::NAN;
-        }
+        // 事件已在行情回调内输出；这里只清理当日状态（无跨日结转）。
         self.reset_today();
         self.cur_day = None;
     }
@@ -372,17 +340,9 @@ mod tests {
     /// 与 Python 版同一口径：9:15–9:20 最值、9:20 后首笔快照、昨收与昨日累计量分母。
     #[test]
     fn matches_python_formula() {
-        let prev_day = 20_000;
         let day = 20_001;
 
         let mut sig = F5Probe::from_json("{}");
-        // 前一交易日：最后一条快照累计量 1,000,000 股 → Volume_{T-1}
-        let prev = vec![
-            mk_tick(ts(prev_day, AUCTION_END_MS), 9.7, 9.7, 9.7, 0, 0, 900_000, 9.6),
-            mk_tick(ts(prev_day, 54_000_000), 9.9, 9.9, 9.9, 0, 0, 1_000_000, 9.6),
-        ];
-        assert_eq!(run_day(&mut sig, &prev).len(), 1);
-
         let t = vec![
             // 9:14 不在窗口
             mk_tick(ts(day, AUCTION_START_MS - 1), 99.0, 99.0, 99.0, 0, 0, 10, 10.0),
@@ -411,26 +371,16 @@ mod tests {
             assert_close(val(row, "f5_min_price_ratio"), 9.8 / 10.0);
             assert_close(val(row, "f5_max_price_ratio"), 10.4 / 10.0);
             assert_close(val(row, "f5_recovery"), 10.2 / 9.8 - 1.0);
-            assert_close(val(row, "f5_unmatched_sell_ratio"), 3_000.0 / 1_000_000.0);
+            // 未匹配卖量 = max(5,000 - 2,000, 0) = 3,000 股（不再除昨日成交量）
+            assert_close(val(row, "f5_unmatched_sell_ratio"), 3_000.0);
         }
     }
 
     /// emit 窗口 [09:20:00, 09:30:00]（含两端）内每笔 tick 输出一行；窗口外不输出。
     #[test]
     fn emits_every_tick_in_emit_window() {
-        let prev_day = 20_004;
         let day = 20_005;
         let mut sig = F5Probe::from_json("{}");
-        // 前一交易日：给出 Volume_{T-1} = 1,000,000（其 9:20 那笔也会输出一行）
-        assert_eq!(
-            run_day(&mut sig, &[
-                mk_tick(ts(prev_day, AUCTION_0920_MS), 9.9, 9.9, 9.9, 0, 0, 900_000, 9.8),
-                mk_tick(ts(prev_day, 54_000_000), 9.9, 9.9, 9.9, 0, 0, 1_000_000, 9.8),
-            ])
-            .len(),
-            1
-        );
-
         let before = feed(&mut sig, &[
             mk_tick(ts(day, AUCTION_START_MS), 10.0, 9.9, 10.1, 0, 0, 100, 10.0),
             mk_tick(ts(day, AUCTION_0920_MS - 1), 10.1, 10.0, 10.2, 0, 0, 200, 10.0),
@@ -454,7 +404,7 @@ mod tests {
             assert_close(val(row, "f5_min_price_ratio"), 10.0 / 10.0);
             assert_close(val(row, "f5_max_price_ratio"), 10.1 / 10.0);
             assert_close(val(row, "f5_recovery"), 10.2 / 10.0 - 1.0);
-            assert_close(val(row, "f5_unmatched_sell_ratio"), 3_000.0 / 1_000_000.0);
+            assert_close(val(row, "f5_unmatched_sell_ratio"), 3_000.0);
         }
 
         // 09:30:00.001 之后不再输出
@@ -472,7 +422,8 @@ mod tests {
         assert!(stop_day(&mut sig).is_empty(), "on_stop 不应输出");
     }
 
-    /// 只有 9:20 后快照、没有 9:15–9:20 区间时，最值与修复率按缺失处理。
+    /// 只有 9:20 后快照、没有 9:15–9:20 区间时，最值与修复率按缺失处理；
+    /// 未匹配卖量不再有分母，双边为 0 时输出 0（而不是 NaN）。
     #[test]
     fn missing_inputs_are_nan() {
         let day = 20_010;
@@ -482,6 +433,20 @@ mod tests {
         assert!(val(&out, "f5_min_price_ratio").is_nan());
         assert!(val(&out, "f5_max_price_ratio").is_nan());
         assert!(val(&out, "f5_recovery").is_nan());
+        assert_close(val(&out, "f5_unmatched_sell_ratio"), 0.0);
+    }
+
+    /// 9:20–9:25 内没有有效快照（ask20/bid20 缺失）时，未匹配卖量为 NaN。
+    #[test]
+    fn unmatched_is_nan_without_valid_0920_snapshot() {
+        let day = 20_011;
+        let mut sig = F5Probe::from_json("{}");
+        let t = vec![
+            mk_tick(ts(day, AUCTION_START_MS), 10.0, 9.9, 10.1, 0, 0, 100, 10.0),
+            // 窗口内快照全部无效（Price/买一/卖一都为 0）
+            mk_tick(ts(day, AUCTION_0920_MS), 0.0, 0.0, 0.0, 5_000, 2_000, 200, 10.0),
+        ];
+        let out = one(run_day(&mut sig, &t));
         assert!(val(&out, "f5_unmatched_sell_ratio").is_nan());
     }
 
@@ -492,64 +457,26 @@ mod tests {
         assert!(stop_day(&mut sig).is_empty());
     }
 
-    /// 连续两个交易日：第二天的 Volume_{T-1} 取第一天最后的累计量。
+    /// 不再依赖前一交易日成交量：各交易日的未匹配卖量只取当日 9:20 快照的绝对差。
     #[test]
-    fn carries_volume_across_days() {
-        let d1 = 20_020;
-        let d2 = 20_021;
-        let mut sig = F5Probe::from_json("{}");
-        let day1 = vec![
-            mk_tick(ts(d1, AUCTION_0920_MS), 10.0, 9.9, 10.1, 4_000, 1_000, 500, 9.5),
-            mk_tick(ts(d1, 54_000_000), 10.2, 10.1, 10.3, 0, 0, 2_000_000, 9.5),
-        ];
-        assert_eq!(run_day(&mut sig, &day1).len(), 1);
-
-        let day2 = vec![
-            mk_tick(ts(d2, AUCTION_START_MS), 10.0, 9.9, 10.1, 0, 0, 100, 10.2),
-            mk_tick(ts(d2, AUCTION_0920_MS), 10.0, 9.9, 10.1, 8_000, 3_000, 300, 10.2),
-        ];
-        let out = one(run_day(&mut sig, &day2));
-        assert_close(val(&out, "f5_min_price_ratio"), 10.0 / 10.2);
-        assert_close(val(&out, "f5_unmatched_sell_ratio"), 5_000.0 / 2_000_000.0);
-    }
-
-    /// 目标日 on_start 之前已回放上一交易日：on_start 时结转 Volume_{T-1}。
-    #[test]
-    fn on_start_after_prior_day_replay_carries_volume() {
+    fn independent_of_prior_day_volume() {
         let d1 = 20_030;
         let d2 = 20_031;
         let mut sig = F5Probe::from_json("{}");
-        feed(&mut sig, &[
-            mk_tick(ts(d1, AUCTION_0920_MS), 9.9, 9.9, 9.9, 0, 0, 100, 9.8),
-            mk_tick(ts(d1, 54_000_000), 9.9, 9.9, 9.9, 0, 0, 1_234_000, 9.8),
-        ]);
+
         start_day(&mut sig);
-        let out = one(run_day(&mut sig, &[
-            mk_tick(ts(d2, AUCTION_START_MS), 10.0, 9.9, 10.1, 0, 0, 10, 10.0),
-            mk_tick(ts(d2, AUCTION_0920_MS), 10.0, 9.9, 10.1, 6_000, 2_000, 20, 10.0),
+        let out1 = one(run_day(&mut sig, &[
+            mk_tick(ts(d1, AUCTION_0920_MS), 10.0, 9.9, 10.1, 4_000, 1_000, 500, 9.5),
         ]));
-        assert_close(val(&out, "f5_unmatched_sell_ratio"), 4_000.0 / 1_234_000.0);
-    }
+        assert_close(val(&out1, "f5_unmatched_sell_ratio"), 3_000.0);
 
-    /// 按日触发 on_start / on_stop 时也正确结转。
-    #[test]
-    fn per_day_callbacks_carry_volume() {
-        let d1 = 20_040;
-        let d2 = 20_041;
-        let mut sig = F5Probe::from_json("{}");
+        // 第二天：没有前一日行情也能算出（旧实现这里会因 Volume_{T-1} 缺失变 NaN）
         start_day(&mut sig);
-        let day1 = vec![
-            mk_tick(ts(d1, AUCTION_0920_MS), 10.0, 9.9, 10.1, 3_000, 1_000, 500, 9.9),
-            mk_tick(ts(d1, 54_000_000), 10.0, 9.9, 10.1, 0, 0, 700_000, 9.9),
-        ];
-        assert_eq!(run_day(&mut sig, &day1).len(), 1);
-
-        start_day(&mut sig);
-        let day2 = vec![
-            mk_tick(ts(d2, AUCTION_START_MS), 10.1, 10.0, 10.2, 0, 0, 10, 10.0),
-            mk_tick(ts(d2, AUCTION_0920_MS), 10.1, 10.0, 10.2, 5_000, 1_000, 20, 10.0),
-        ];
-        let out = one(run_day(&mut sig, &day2));
-        assert_close(val(&out, "f5_unmatched_sell_ratio"), 4_000.0 / 700_000.0);
+        let out2 = one(run_day(&mut sig, &[
+            mk_tick(ts(d2, AUCTION_START_MS), 10.0, 9.9, 10.1, 0, 0, 100, 10.2),
+            mk_tick(ts(d2, AUCTION_0920_MS), 10.0, 9.9, 10.1, 8_000, 3_000, 300, 10.2),
+        ]));
+        assert_close(val(&out2, "f5_min_price_ratio"), 10.0 / 10.2);
+        assert_close(val(&out2, "f5_unmatched_sell_ratio"), 5_000.0);
     }
 }

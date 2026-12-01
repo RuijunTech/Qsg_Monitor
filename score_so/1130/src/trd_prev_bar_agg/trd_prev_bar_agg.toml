@@ -1,0 +1,30 @@
+[signal]
+name        = "trd_prev_bar_agg"
+description = "§4.2 逐笔成交聚合（窗口 prev_bar）：触板前 [ms[-2],t0) 内逐笔成交金额/数量及买卖占比；仅在触板时输出"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "transaction"
+ts_source = "transaction.data_time"
+
+[signal.data_sources]
+sources = ["tick", "transaction"]
+fields  = ["Time", "Price", "Volume", "BSFlag", "PreClose"]
+
+[signal.expression]
+formula = "lo=snap_ms[-2]; win=(trd_ms>=lo)&(trd_ms<t0); total_amt=sum(px*vol,win); total_vol=sum(vol,win); buy=win&BSFlag==66; sell=win&BSFlag==83; buy_amt/sell_amt/buy_vol/sell_vol; shares=buy/total,sell/total"
+outputs = ["trd_turnover_sum_prev_bar", "trd_volume_sum_prev_bar", "trd_turnover_sum_prev_bar_buy", "trd_turnover_sum_prev_bar_sell", "trd_volume_sum_prev_bar_buy", "trd_volume_sum_prev_bar_sell", "trd_turnover_share_prev_bar_buy", "trd_turnover_share_prev_bar_sell", "trd_volume_share_prev_bar_buy", "trd_volume_share_prev_bar_sell"]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "/tmp/rust/target/release/libtrd_prev_bar_agg.so"
+class  = "TrdPrevBarAgg"

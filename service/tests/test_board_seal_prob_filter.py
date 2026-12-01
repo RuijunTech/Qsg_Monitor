@@ -43,7 +43,9 @@ def _seed_scores(path: str, trade_date: str, scores: dict[str, float | None]) ->
     conn.close()
 
 
-def test_rows_below_seal_prob_threshold_are_hidden(db):
+def test_rows_below_seal_prob_threshold_are_hidden(db, monkeypatch):
+    # 竞价表 >=09:20 的门槛是 0.70；本测试按全局 0.75 口径验证，显式覆盖。
+    monkeypatch.setattr(_snapshot_common, "AUCTION_LATE_MIN_SEAL_PROB", 0.75)
     _seed_snapshot(
         db,
         "first_board_auction_snapshot",

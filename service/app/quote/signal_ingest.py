@@ -176,6 +176,27 @@ def resolve_signal_paths(
 QSG_SIGNAL_LIVE_SIGNALS = os.getenv("QSG_SIGNAL_LIVE_SIGNALS", str(SIGNALS_DIR))
 QSG_FACTOR_SEGMENT = os.getenv("QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
 QSG_FACTOR_FLUSH_MS = int(os.getenv("QSG_FACTOR_FLUSH_MS", "2000"))
+# 因子快照表槽位（透传宿主 `--slots` / `--slot-size`；0 = 不传，用宿主默认 65536×1600）。
+# **换信号集就要重算**：单槽可写 payload = slot_size - 80（key 区）。84 特征那 8 支的
+# 单信号 payload 都 < 1.5KB，1600 够；249 特征那 11 支里有三支远超：
+# snap_depth_book 43 字段 ≈2.7KB、snap_volatility 65 字段 ≈2.9KB、
+# snap_ma_momentum 67 字段 ≈3.1KB —— 不调大到 >=4096，宿主会逐条报
+# `payload 超槽`，这几个信号整段写不进去（其它信号照写，表现是「部分列永远 NaN」）。
+QSG_FACTOR_SLOTS = int(os.getenv("QSG_FACTOR_SLOTS", "0"))
+QSG_FACTOR_SLOT_SIZE = int(os.getenv("QSG_FACTOR_SLOT_SIZE", "0"))
+# 第二条因子链的槽位（两套信号集的 payload 体量差很远，不共用一个值）。
+QSG_FACTOR_SLOTS_LIVE = int(os.getenv("QSG_FACTOR_SLOTS_LIVE", "0"))
+QSG_FACTOR_SLOT_SIZE_LIVE = int(os.getenv("QSG_FACTOR_SLOT_SIZE_LIVE", "0"))
+
+
+def _slot_args(slots: int, slot_size: int) -> list[str]:
+    """因子表的槽位参数（`--slots` / `--slot-size`）；未配置时返回空（用宿主默认）。"""
+    args: list[str] = []
+    if slots > 0:
+        args += ["--slots", str(slots)]
+    if slot_size > 0:
+        args += ["--slot-size", str(slot_size)]
+    return args
 # 因子宿主内存围栏：单进程合并后不再用 RLIMIT_AS（与 MDBX mmap 的数十 GB
 # 虚拟地址空间冲突），改由进程内 RSS 看门狗承担（宿主 --watchdog-anon-mb）。
 # 看门狗阈值（MB，透传宿主；0=关闭）。
@@ -204,8 +225,34 @@ QSG_SIGNAL_LIVE_ROUND_SPAN_MS = os.getenv(
 # 时由外部把当前读到的 ticks/orders 填进来；信号状态会从该点冷启动。
 QSG_SIGNAL_LIVE_START_TICK = os.getenv("QSG_SIGNAL_LIVE_START_TICK", "").strip()
 QSG_SIGNAL_LIVE_START_ORDER = os.getenv("QSG_SIGNAL_LIVE_START_ORDER", "").strip()
+# 回放起始 RecvIdx（空 = 从 1）：用于「直接从 09:15 开始」这类跳段回放。
+# 同时作用于 quote-ingest（快照表来源）与 qsg-signal-live（因子链）；
+# 只影响 replay，live 仍走上面的续跑起点/游标。
+QSG_REPLAY_START_RECV_IDX = os.getenv("QSG_REPLAY_START_RECV_IDX", "").strip()
+QSG_REPLAY_START_ORDER_RECV_IDX = os.getenv(
+    "QSG_REPLAY_START_ORDER_RECV_IDX", ""
+).strip()
 # 配速（透传宿主 `--speed`）：空 = 全速。给 1 = 按 1 倍实时节奏睡，压 CPU 用。
 QSG_SIGNAL_LIVE_SPEED = os.getenv("QSG_SIGNAL_LIVE_SPEED", "").strip()
+# 交易所时间截断（透传 qsg-signal-live 的 `--close-tick-time HH:MM:SS`）：只喂
+# <= 该时刻的事件，读完 EOF 收尾退出 → **精确定点**，落点与墙钟/机器快慢无关。
+# 只对 qsg-signal-live 生效：老链路 `quote-ingest` 不支持该参数（传了会 rc=1 退出），
+# 它的定点靠"因子链收尾后立即 SIGSTOP 快照链"（见 tools/ 里的回放脚本说明）。
+QSG_CLOSE_TICK_TIME = os.getenv("QSG_CLOSE_TICK_TIME", "").strip()
+QSG_CLOSE_GRACE_MS = os.getenv("QSG_CLOSE_GRACE_MS", "").strip()
+
+# 第二条因子链（可选）：同一宿主二进制、另一套 `.so`、另一个因子段。
+# 用途：新旧两套因子并行出分（如 live 10s 网格版 vs 旧版），Runner 按模型映射段。
+# 空 `QSG_FACTOR_SEGMENT_LIVE` = 不启用。
+QSG_FACTOR_SEGMENT_LIVE = os.getenv("QSG_FACTOR_SEGMENT_LIVE", "").strip()
+QSG_SIGNAL_LIVE_SIGNALS_LIVE = os.getenv("QSG_SIGNAL_LIVE_SIGNALS_LIVE", "").strip()
+QSG_SIGNAL_LIVE_START_TICK_LIVE = os.getenv("QSG_SIGNAL_LIVE_START_TICK_LIVE", "").strip()
+QSG_SIGNAL_LIVE_START_ORDER_LIVE = os.getenv("QSG_SIGNAL_LIVE_START_ORDER_LIVE", "").strip()
+# 当前交易日提示文件：signal_ingest 启动（live/replay）时写入，供独立进程
+# （MultiRunner）判断该给哪个 trade_date 出分，不依赖看板池表的 MAX(date)。
+# 原因：竞价入池改为「分数驱动」后，池表可能暂时没有当日行，Runner 若取
+# MAX(date) 会回落到昨日，形成「没池→不出分→没池」的死循环。
+QSG_TRADE_DATE_FILE = os.getenv("QSG_TRADE_DATE_FILE", "/dev/shm/qsg_trade_date")
 
 # ── 链路三：进程内打分（factor_store → limit_up 模型 → strategy_score）────────
 # 灰度开关（P4-07）：runner = 旧进程内打分关闭，正式输出由 supervisor/Runner 负责；
@@ -308,6 +355,9 @@ class SignalIngestManager:
         self._score_factor_generation: int | None = None
         self._factor_restarts: list[float] = []  # 宿主重启时间戳（monotonic）
         self._factor_next_retry = 0.0
+        # 准入模型封板概率快照（盘中表「分数驱动」入池用；1s TTL，避免 0.5s 轮询打库）
+        self._seal_probs: dict[str, float] = {}
+        self._seal_probs_at = 0.0
         # 门闩（决定 2/3）：等待任务与 generation
         self._startup_task: asyncio.Task | None = None
         self._gate_gen = 0
@@ -317,6 +367,23 @@ class SignalIngestManager:
         self._proc_next_retry = 0.0
         self._proc_closed = False
         self._factor_tail = StderrTail()
+        # ── 第二条因子链（可选）──
+        self._factor_live = bool(QSG_FACTOR_SEGMENT_LIVE and QSG_SIGNAL_LIVE_SIGNALS_LIVE)
+        self._factor_live_signals: list[str] = []
+        if self._factor_live:
+            try:
+                self._factor_live_signals = resolve_signal_paths(
+                    QSG_SIGNAL_LIVE_SIGNALS_LIVE
+                )
+            except FileNotFoundError as exc:
+                self._factor_live_signals = []
+                logger.error("signal ingest: 第二因子链 %s", exc)
+        self._factor_live_proc: asyncio.subprocess.Process | None = None
+        self._factor_live_degraded = ""
+        self._factor_live_closed = False
+        self._factor_live_restarts: list[float] = []
+        self._factor_live_next_retry = 0.0
+        self._factor_live_tail = StderrTail()
 
     # ── 对外状态 ────────────────────────────────────────────────
     @property
@@ -356,6 +423,19 @@ class SignalIngestManager:
         return self._factor_degraded
 
     @property
+    def factor_live_running(self) -> bool:
+        """第二条因子链（live 因子集）是否在跑。"""
+        return (
+            self._factor_live_proc is not None
+            and self._factor_live_proc.returncode is None
+        )
+
+    @property
+    def factor_live_degraded(self) -> str:
+        """第二条因子链降级原因；空串表示未降级/未启用。"""
+        return self._factor_live_degraded
+
+    @property
     def factor_closed(self) -> bool:
         """宿主是否已正常收盘退出（非降级、不再自动重启）。"""
         return self._factor_closed
@@ -391,6 +471,23 @@ class SignalIngestManager:
             self._factor_degraded = f"因子信号目录为空：{QSG_SIGNAL_LIVE_SIGNALS}"
             logger.error("signal ingest: %s", self._factor_degraded)
 
+    def _log_factor_live_signals(self) -> None:
+        """打印第二条因子链实际加载的 .so 清单。"""
+        if not self._factor_live:
+            return
+        paths = self._factor_live_signals
+        logger.info(
+            "signal ingest: 第二因子链 %d 支（来源=%s）：%s",
+            len(paths),
+            QSG_SIGNAL_LIVE_SIGNALS_LIVE,
+            ", ".join(_signal_name_of(Path(p)) for p in paths) or "（空）",
+        )
+        if not paths:
+            self._factor_live_degraded = (
+                f"第二因子链信号目录为空：{QSG_SIGNAL_LIVE_SIGNALS_LIVE}"
+            )
+            logger.error("signal ingest: %s", self._factor_live_degraded)
+
     @staticmethod
     def _binary_ready() -> bool:
         """quote-ingest 二进制是否可用（本机可能没有 Rust 工具链）。"""
@@ -405,12 +502,35 @@ class SignalIngestManager:
             and bool(QSG_SIGNAL_LIVE_SIGNALS.strip())
         )
 
+    def _factor_live_ready(self) -> bool:
+        """第二条因子链是否具备静态启动条件（未配置时恒 False）。"""
+        return (
+            self._factor_live
+            and os.path.isfile(QSG_SIGNAL_LIVE_BIN)
+            and os.access(QSG_SIGNAL_LIVE_BIN, os.X_OK)
+            and bool(self._factor_live_signals)
+            and bool(QSG_FACTOR_SEGMENT_LIVE)
+        )
+
     @staticmethod
     def _score_ready() -> bool:
         """链路三是否具备静态启动条件。"""
         manifest = Path(QSG_SCORE_MODEL_DIR) / "manifest.json"
         predict = _SCORE_PACKAGE_DIR / "limit_up" / "predict.py"
         return QSG_SCORE_ENABLED and manifest.is_file() and predict.is_file()
+
+    @staticmethod
+    def _write_trade_date_hint(date: str) -> None:
+        """把当前 trade_date 写到共享提示文件（原子替换；失败不影响启动）。"""
+        if not date:
+            return
+        path = Path(QSG_TRADE_DATE_FILE)
+        try:
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(date, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:  # pragma: no cover - /dev/shm 异常
+            logger.warning("signal ingest: 写 trade_date 提示失败 %s: %s", path, exc)
 
     @staticmethod
     def _today() -> str:
@@ -426,9 +546,15 @@ class SignalIngestManager:
             cmd += ["--signal", so]
         cmd += ["--segment", QUOTE_INGEST_SEGMENT]
         if mode == "replay":
-            cmd += ["--start", "1", "--catchup"]
+            # 回放可用 QSG_REPLAY_START_RECV_IDX 跳段（如直接从 09:15 开始）；
+            # 空值 = 从当日第一条。
+            start = QSG_REPLAY_START_RECV_IDX or "1"
+            cmd += ["--start", start, "--catchup"]
             if speed > 0:
                 cmd += ["--speed", str(speed)]
+            # 注意：`quote-ingest`（老链路）**不支持** --close-tick-time，
+            # 传进去会让它打印 usage 后 rc=1 退出（实测 crash 循环）。
+            # 交易所时间截断只给 qsg-signal-live；链路一的定点见 QSG 文档说明。
         return cmd
 
     def _build_factor_cmd(self, mode: str) -> list[str]:
@@ -441,6 +567,7 @@ class SignalIngestManager:
             "--flush-interval-ms", str(QSG_FACTOR_FLUSH_MS),
             "--watchdog-anon-mb", str(QSG_SIGNAL_LIVE_WATCHDOG_MB),
         ]
+        cmd += _slot_args(QSG_FACTOR_SLOTS, QSG_FACTOR_SLOT_SIZE)
         for so in self._factor_signals:
             cmd += ["--signal", so]
         if mode == "replay":
@@ -451,15 +578,76 @@ class SignalIngestManager:
             cmd += ["--round-batches", QSG_SIGNAL_LIVE_ROUND_BATCHES]
         if QSG_SIGNAL_LIVE_ROUND_SPAN_MS:
             cmd += ["--round-span-ms", QSG_SIGNAL_LIVE_ROUND_SPAN_MS]
-        # 配速（透传宿主 `--speed`；0/空=全速）。live 下给 1 = 按 1 倍实时跟随。
-        if QSG_SIGNAL_LIVE_SPEED:
+        # 配速：replay 用调用方传入的倍速（与 quote-ingest 同节奏）；live 用
+        # QSG_SIGNAL_LIVE_SPEED（通常空=全速，给 1 = 按 1 倍实时跟随）。
+        # 宿主只在 --catchup 下生效；replay 已经带了 --catchup。
+        if mode == "replay":
+            if self._speed > 0:
+                cmd += ["--speed", str(self._speed)]
+        elif QSG_SIGNAL_LIVE_SPEED:
             cmd += ["--speed", QSG_SIGNAL_LIVE_SPEED]
-        # 起始读位置（透传宿主 `--start-tick` / `--start-order`；空=从当日第一条）。
-        # 盘中重启时填当前读到的 ticks/orders 即可跳过历史（不重放）。
-        if QSG_SIGNAL_LIVE_START_TICK:
-            cmd += ["--start-tick", QSG_SIGNAL_LIVE_START_TICK]
-        if QSG_SIGNAL_LIVE_START_ORDER:
-            cmd += ["--start-order", QSG_SIGNAL_LIVE_START_ORDER]
+        # 起始读位置：live 用续跑位置（盘中重启跳过历史）；replay 用可选的
+        # QSG_REPLAY_START_* 跳段，未配置时从当日第一条开始。
+        if mode == "replay":
+            if QSG_REPLAY_START_RECV_IDX:
+                cmd += ["--start-tick", QSG_REPLAY_START_RECV_IDX]
+            if QSG_REPLAY_START_ORDER_RECV_IDX:
+                cmd += ["--start-order", QSG_REPLAY_START_ORDER_RECV_IDX]
+        else:
+            if QSG_SIGNAL_LIVE_START_TICK:
+                cmd += ["--start-tick", QSG_SIGNAL_LIVE_START_TICK]
+            if QSG_SIGNAL_LIVE_START_ORDER:
+                cmd += ["--start-order", QSG_SIGNAL_LIVE_START_ORDER]
+        if QSG_CLOSE_TICK_TIME:
+            cmd += ["--close-tick-time", QSG_CLOSE_TICK_TIME]
+            if QSG_CLOSE_GRACE_MS:
+                cmd += ["--close-grace-ms", QSG_CLOSE_GRACE_MS]
+        if QSG_SIGNAL_LIVE_NO_CLOSE_CHECK:
+            cmd.append("--no-close-check")
+        if QSG_SIGNAL_LIVE_SYMBOLS:
+            cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
+        return cmd
+
+    def _build_factor_cmd_live(self, mode: str) -> list[str]:
+        """构建第二条因子链（live 因子集）启动命令。"""
+        cmd = [
+            QSG_SIGNAL_LIVE_BIN,
+            "--db-root", MDBX_ROOT,
+            "--date", self._date,
+            "--segment", QSG_FACTOR_SEGMENT_LIVE,
+            "--flush-interval-ms", str(QSG_FACTOR_FLUSH_MS),
+            "--watchdog-anon-mb", str(QSG_SIGNAL_LIVE_WATCHDOG_MB),
+        ]
+        cmd += _slot_args(QSG_FACTOR_SLOTS_LIVE, QSG_FACTOR_SLOT_SIZE_LIVE)
+        for so in self._factor_live_signals:
+            cmd += ["--signal", so]
+        if mode == "replay":
+            cmd.append("--catchup")
+        if QSG_SIGNAL_LIVE_MERGE_MODE:
+            cmd += ["--merge-mode", QSG_SIGNAL_LIVE_MERGE_MODE]
+        if QSG_SIGNAL_LIVE_ROUND_BATCHES:
+            cmd += ["--round-batches", QSG_SIGNAL_LIVE_ROUND_BATCHES]
+        if QSG_SIGNAL_LIVE_ROUND_SPAN_MS:
+            cmd += ["--round-span-ms", QSG_SIGNAL_LIVE_ROUND_SPAN_MS]
+        if mode == "replay":
+            if self._speed > 0:
+                cmd += ["--speed", str(self._speed)]
+        elif QSG_SIGNAL_LIVE_SPEED:
+            cmd += ["--speed", QSG_SIGNAL_LIVE_SPEED]
+        if mode == "replay":
+            if QSG_REPLAY_START_RECV_IDX:
+                cmd += ["--start-tick", QSG_REPLAY_START_RECV_IDX]
+            if QSG_REPLAY_START_ORDER_RECV_IDX:
+                cmd += ["--start-order", QSG_REPLAY_START_ORDER_RECV_IDX]
+        else:
+            if QSG_SIGNAL_LIVE_START_TICK_LIVE:
+                cmd += ["--start-tick", QSG_SIGNAL_LIVE_START_TICK_LIVE]
+            if QSG_SIGNAL_LIVE_START_ORDER_LIVE:
+                cmd += ["--start-order", QSG_SIGNAL_LIVE_START_ORDER_LIVE]
+        if QSG_CLOSE_TICK_TIME:
+            cmd += ["--close-tick-time", QSG_CLOSE_TICK_TIME]
+            if QSG_CLOSE_GRACE_MS:
+                cmd += ["--close-grace-ms", QSG_CLOSE_GRACE_MS]
         if QSG_SIGNAL_LIVE_NO_CLOSE_CHECK:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
@@ -512,6 +700,7 @@ class SignalIngestManager:
         self._mode = mode
         self._persist_kline = _resolve_persist_kline(mode)
         self._date = date or self._today()
+        self._write_trade_date_hint(self._date)
         self._speed = speed
         self._paused = False
         self._degraded = ""
@@ -538,6 +727,23 @@ class SignalIngestManager:
         self._proc_next_retry = 0.0
         self._proc_closed = False
         self._factor_tail = StderrTail()
+        # ── 第二条因子链（可选）──
+        self._factor_live = bool(QSG_FACTOR_SEGMENT_LIVE and QSG_SIGNAL_LIVE_SIGNALS_LIVE)
+        self._factor_live_signals: list[str] = []
+        if self._factor_live:
+            try:
+                self._factor_live_signals = resolve_signal_paths(
+                    QSG_SIGNAL_LIVE_SIGNALS_LIVE
+                )
+            except FileNotFoundError as exc:
+                self._factor_live_signals = []
+                logger.error("signal ingest: 第二因子链 %s", exc)
+        self._factor_live_proc: asyncio.subprocess.Process | None = None
+        self._factor_live_degraded = ""
+        self._factor_live_closed = False
+        self._factor_live_restarts: list[float] = []
+        self._factor_live_next_retry = 0.0
+        self._factor_live_tail = StderrTail()
 
         # 每次启链路都重扫目录：新丢进来的 .so 在本次启动即生效（依然算「启动时加载」）。
         try:
@@ -548,13 +754,16 @@ class SignalIngestManager:
             self._factor_signals = []
             logger.error("signal ingest: %s", exc)
         self._log_factor_signals()
+        self._log_factor_live_signals()
 
         # 回放切换：清空当日 6 张看板快照表——后端初始 live 阶段（续传游标、全速）会先写入
         # 一批盘中行，不清理会让回放页面残留 live 时点的旧数据。
         if mode == "replay":
-            from ..board.sources import reset_board_snapshots
+            from ..board.sources import reset_board_snapshots, reset_score_snapshots
 
             await asyncio.to_thread(reset_board_snapshots, self._date)
+            # 分数也清空：否则 09:20 入池会读到实盘/上次回放的收盘分数（lookahead）。
+            await asyncio.to_thread(reset_score_snapshots, self._date)
 
         # 当日 MDBX 库 09:15 才由 quote_server 创建（后端 09:00 启动）：
         #   - 决定 1：非交易日不进入等待（日历判定见 trade_calendar）
@@ -597,6 +806,12 @@ class SignalIngestManager:
                 f"信号: {QSG_SIGNAL_LIVE_SIGNALS}"
             )
             logger.warning("signal ingest: %s，因子链路降级", self._factor_degraded)
+        if self._factor_live and not self._factor_live_ready():
+            self._factor_live_degraded = (
+                f"第二因子链不可用: {QSG_SIGNAL_LIVE_BIN} / "
+                f"信号: {QSG_SIGNAL_LIVE_SIGNALS_LIVE}"
+            )
+            logger.warning("signal ingest: %s", self._factor_live_degraded)
 
     def _enable_score_link(self) -> bool:
         """链路三：进程内打分引擎 + 模型预加载（幂等）。
@@ -678,6 +893,18 @@ class SignalIngestManager:
                 "signal ingest: %s，因子链路降级", self._factor_degraded
             )
 
+        # 链路二（第二条，可选）：live 因子集 → 独立段
+        if self._factor_live_ready():
+            self._reset_segment(QSG_FACTOR_SEGMENT_LIVE)
+            await self._spawn_factor_live(mode)
+            started = True
+        elif self._factor_live:
+            self._factor_live_degraded = (
+                f"第二因子链不可用: {QSG_SIGNAL_LIVE_BIN} / "
+                f"信号: {QSG_SIGNAL_LIVE_SIGNALS_LIVE}"
+            )
+            logger.warning("signal ingest: %s", self._factor_live_degraded)
+
         # 链路三：进程内打分（只依赖 factor_store、本地模型包；独立跳过）。
         # Real model loading happens in a worker thread so a dependency or model
         # failure degrades only this link, not FastAPI startup.
@@ -723,6 +950,25 @@ class SignalIngestManager:
             start_new_session=True,  # 独立会话，退出时整组回收
         )
         asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live", self._factor_tail))
+
+    async def _spawn_factor_live(self, mode: str) -> None:
+        """拉起第二条因子链（live 因子集，独立会话）。"""
+        cmd = self._build_factor_cmd_live(mode)
+        logger.info(
+            "signal ingest: 启动 qsg-signal-live(live) mode=%s segment=%s cmd=%s",
+            mode, QSG_FACTOR_SEGMENT_LIVE, cmd,
+        )
+        self._factor_live_proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        asyncio.create_task(
+            self._drain_stderr(
+                self._factor_live_proc, "qsg-signal-live(live)", self._factor_live_tail
+            )
+        )
 
     async def _load_score_model(self) -> None:
         """Background-load the model; failure degrades only link three."""
@@ -778,6 +1024,7 @@ class SignalIngestManager:
             while self._active:
                 await self._maybe_restart_quote_ingest()
                 await self._maybe_restart_factor()
+                await self._maybe_restart_factor_live()
                 await self._poll_quote_ingest()
                 await self._poll_factors()
                 await self._update_board_snapshots()
@@ -933,6 +1180,47 @@ class SignalIngestManager:
         except Exception:  # noqa: BLE001
             pass
 
+    def _seal_prob_snapshot(self, trade_date: str) -> dict[str, float]:
+        """准入主模型当前一轮的 ``{ts_code: seal_prob}``（1 秒 TTL）。
+
+        用于盘中表的「分数驱动」入池（`BOARD_INTRADAY_ADMIT_SEAL_PROB`）。
+        读不到（模型未出分 / 库不可用）→ 空 dict，则该通道当轮不生效。
+        """
+        import time as _time
+
+        now = _time.monotonic()
+        if self._seal_probs and now - self._seal_probs_at < 1.0:
+            return self._seal_probs
+        out: dict[str, float] = {}
+        try:
+            import sqlite3
+
+            from ..board import sources as _sources
+
+            admission = _sources.load_admission_output() or ""
+            if "." not in admission:
+                return self._seal_probs
+            model_id, _, output = admission.partition(".")
+            conn = sqlite3.connect(
+                f"file:{_sources.immutable_db_path()}?mode=ro", uri=True, timeout=2
+            )
+            try:
+                for code, value in conn.execute(
+                    "SELECT ts_code, value FROM model_score_latest "
+                    "WHERE trade_date = ? AND model_id = ? AND output_name = ?",
+                    (trade_date, model_id, output),
+                ):
+                    if code and value is not None:
+                        out[str(code)] = float(value)
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 - 入池增强，失败只降级
+            logger.debug("signal ingest: 读取封板概率失败（本轮不做分数入池）：%s", exc)
+            return self._seal_probs
+        self._seal_probs = out
+        self._seal_probs_at = now
+        return out
+
     async def _update_board_snapshots(self) -> None:
         """策略表快照：读一次 shm 行情快照，更新各快照表（复用同一 0.5s 心跳）。
 
@@ -976,6 +1264,7 @@ class SignalIngestManager:
                 user_strategy.update_snapshot,
             )
             date = self._date
+            probs = await asyncio.to_thread(self._seal_prob_snapshot, date)
 
             def _update_tables() -> tuple[int, bool]:
                 # 一轮 5 张表共用：列式读 shm（不组装逐槽 dict）+ 共享列只算一次 +
@@ -987,7 +1276,14 @@ class SignalIngestManager:
                             return 0, False
                         after_auction = any(row[1] >= AUCTION_END_NS for row in batch.rows)
                         for updater in updaters:
-                            updater(date, batch)
+                            # 盘中表（首板/连板）额外接收封板概率，用于「分数驱动」入池
+                            if updater in (
+                                first_board_intraday.update_snapshot,
+                                consecutive_intraday.update_snapshot,
+                            ):
+                                updater(date, batch, seal_probs=probs)
+                            else:
+                                updater(date, batch)
                         batch.commit()
                         return len(batch.rows), after_auction
                     finally:
@@ -1108,6 +1404,45 @@ class SignalIngestManager:
         await self._spawn_factor(self._mode)
         await self._wait_open(self._factor_reader, QSG_FACTOR_SEGMENT, "qsg-signal-live")
 
+    async def _maybe_restart_factor_live(self) -> None:
+        """第二条因子链崩溃自动重启（不碰链路二的 factor_store / 打分状态）。"""
+        if not self._factor_live:
+            return
+        proc = self._factor_live_proc
+        if proc is None or proc.returncode is None:
+            return
+        if self._factor_live_degraded:
+            return
+        if proc.returncode == 0:
+            if not self._factor_live_closed:
+                self._factor_live_closed = True
+                logger.info(
+                    "signal ingest: qsg-signal-live(live) 正常退出（收盘/无数据），不再自动重启"
+                )
+            return
+        now = time.monotonic()
+        self._factor_live_restarts = [
+            t for t in self._factor_live_restarts if now - t < _FACTOR_RESTART_WINDOW
+        ]
+        if len(self._factor_live_restarts) >= _FACTOR_RESTART_MAX:
+            self._factor_live_degraded = (
+                f"第二因子链重启超限（{_FACTOR_RESTART_MAX} 次/小时），等待人工处置"
+            )
+            logger.error("signal ingest: %s", self._factor_live_degraded)
+            return
+        if now < self._factor_live_next_retry:
+            return
+        idx = min(len(self._factor_live_restarts), len(_FACTOR_RESTART_BACKOFF) - 1)
+        backoff = _FACTOR_RESTART_BACKOFF[idx]
+        self._factor_live_restarts.append(now)
+        self._factor_live_next_retry = now + backoff
+        logger.warning(
+            "signal ingest: qsg-signal-live(live) 退出（rc=%s），%.0fs 后重启（窗口内第 %d 次）",
+            proc.returncode, backoff, len(self._factor_live_restarts),
+        )
+        self._reset_segment(QSG_FACTOR_SEGMENT_LIVE)
+        await self._spawn_factor_live(self._mode)
+
     # ── 停止 / 暂停 ────────────────────────────────────────────
     async def stop(self) -> None:
         """停止轮询 + 终止两条链路的子进程。"""
@@ -1139,6 +1474,8 @@ class SignalIngestManager:
             self._model_load_task = None
         await self._terminate_group(self._factor_proc)
         self._factor_proc = None
+        await self._terminate_group(self._factor_live_proc)
+        self._factor_live_proc = None
         self._score_engine = None
         self._score_model_ready = False
         self._score_model_error = ""
@@ -1194,6 +1531,7 @@ class SignalIngestManager:
         for proc, tag in (
             (self._proc, "quote-ingest"),
             (self._factor_proc, "qsg-signal-live"),
+            (self._factor_live_proc, "qsg-signal-live(live)"),
         ):
             if proc is not None and proc.returncode is None:
                 try:
@@ -1208,6 +1546,7 @@ class SignalIngestManager:
         for proc, tag in (
             (self._proc, "quote-ingest"),
             (self._factor_proc, "qsg-signal-live"),
+            (self._factor_live_proc, "qsg-signal-live(live)"),
         ):
             if proc is not None and proc.returncode is None:
                 try:

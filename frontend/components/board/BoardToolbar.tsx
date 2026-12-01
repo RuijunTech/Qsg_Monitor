@@ -23,8 +23,8 @@ interface Props {
 
 // 分组开关：id 与后端 groups[].id 对应，括号内副标题同 groups[].subtitle（panels.GROUP_LAYOUT）
 const GROUPS: [string, string, string][] = [
-  ['first', '首板组', '竞价+盘中'],
-  ['consecutive', '连板组', '竞价+盘中'],
+  ['first', '首板组', '盘中'],
+  ['consecutive', '连板组', '盘中'],
   ['capacity', '容量组', '翘板+容量'],
 ];
 

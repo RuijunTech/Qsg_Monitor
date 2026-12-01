@@ -18,13 +18,20 @@ TABLE = "first_board_intraday_snapshot"
 TABLE_ID = "first_board_intraday"
 
 
-def update_snapshot(trade_date: str, snapshots: dict[str, dict[str, Any]] | None = None) -> int:
+def update_snapshot(
+    trade_date: str,
+    snapshots: dict[str, dict[str, Any]] | None = None,
+    seal_probs: Mapping[str, float] | None = None,
+) -> int:
     """读 shm 快照并维护盘中表（满足即 UPSERT，不满足即 DELETE），返回处理行数。"""
     if snapshots is None:
         snapshots = read_snapshots()
     if not snapshots:
         return 0
-    return write_intraday_snapshot(TABLE, trade_date, snapshots, lambda state: state == 0, align_price=True)
+    return write_intraday_snapshot(
+        TABLE, trade_date, snapshots, lambda state: state == 0,
+        align_price=True, seal_probs=seal_probs,
+    )
 
 
 def build_rows(trade_date: str) -> list[dict[str, Any]]:

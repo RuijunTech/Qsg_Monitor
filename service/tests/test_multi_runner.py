@@ -23,6 +23,9 @@ def env(tmp_path, monkeypatch):
     shm.mkdir()
     monkeypatch.setenv("QSG_SHM_DIR", str(shm))
     monkeypatch.setenv("QSG_SCORING_RUNTIME_DIR", str(tmp_path / "runtime"))
+    # Runner 会读 signal_ingest 写的交易日提示；测试默认指向不存在的临时文件，
+    # 避免使用宿主机 /dev/shm 里的真实日期。
+    monkeypatch.setenv("QSG_TRADE_DATE_FILE", str(tmp_path / "qsg_trade_date"))
     db = str(tmp_path / "immutable.db")
     init_immutable_db(db)
     return {"db": db, "shm": shm, "tmp": tmp_path}
@@ -217,6 +220,36 @@ def test_soft_timeout_discards_result(env):
         assert reader.poll() == []
 
 
+def test_soft_timeout_releases_inflight_after_thread_finishes(env):
+    """软超时后线程真正结束必须释放 inflight，否则该模型永久跳过。"""
+    slow = _write_model(env["tmp"], "stub_slow", SLOW_MODEL)
+    _registry_set(env["db"], [
+        {"model_id": "stub_slow", "expanded_path": slow,
+         "entry": "stub_slow:load_model", "timeout_s": 0.05},
+    ])
+    _seed_pool(env["db"], "first_board_auction_snapshot", ["600001.SH"])
+    factor = _factor(env, [("limit_up_strength", "600001.SH", 3.0)])
+    runner = _make_runner(env, factor)
+    assert runner.run_round().models_ok == 0   # 0.05s 超时，线程继续跑
+    time.sleep(0.7)                            # 等慢模型线程结束（sleep 0.5s）
+    assert "stub_slow" not in runner._inflight  # 回调已释放，不再永久跳过
+    assert any("timeout" in e for e in runner.run_round().errors)
+    runner.close()
+
+
+def test_trade_date_hint_reads_signal_ingest_file(env, monkeypatch, tmp_path):
+    """Runner 用 signal_ingest 写的当日提示，而不是池表 MAX(date)（池可能为空）。"""
+    from app.runner.multi import _trade_date_hint
+
+    hint = tmp_path / "qsg_trade_date"
+    hint.write_text("20261018", encoding="utf-8")
+    monkeypatch.setenv("QSG_TRADE_DATE_FILE", str(hint))
+    assert _trade_date_hint() == "20261018"
+
+    hint.write_text("bad", encoding="utf-8")
+    assert _trade_date_hint() is None
+
+
 def test_output_count_over_limit_rejects_model(env):
     """D25：每模型输出 ≤8；超限该模型当轮整体作废。"""
     fat = _write_model(env["tmp"], "stub_fat", TOO_MANY_OUTPUTS)
@@ -233,13 +266,14 @@ def test_output_count_over_limit_rejects_model(env):
         assert reader.poll() == []
 
 
-def test_empty_pool_round_is_noop(env):
-    """D8/§7：空池空转不报错、不写帧。"""
+def test_empty_pool_scores_nothing(env):
+    """池为空 → 不出分；打分范围只取快照表当日池。"""
     factor = _seeded_env(env, pool_codes=[], with_factors=["600001.SH"])
     runner = _make_runner(env, factor)
     report = runner.run_round()
     runner.close()
     assert report.pool_size == 0
+    assert report.input_rows == 0
     assert report.errors == []
     with ScoreReaderV2(env["shm"] / "qsg_scores_v2") as reader:
         assert reader.poll() == []
@@ -407,8 +441,9 @@ def test_run_round_with_pinned_trade_date(env):
     report = runner.run_round()
     runner.close()
     assert report.trade_date == "20261018"
-    assert report.pool_size == 1  # 只取 20261018 的池
+    assert report.pool_size == 1  # 池只取 20261018
     with ScoreReaderV2(seg) as reader:
         frames = reader.poll()
+    # 打分范围 = 该日池 ∩ 因子覆盖集：池外的 600002 即使有因子也不出分
     assert [f.ts_code for f in frames] == ["600001.SH"]
-    assert frames[0].trade_date == 20261018
+    assert all(f.trade_date == 20261018 for f in frames)

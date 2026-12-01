@@ -6,11 +6,14 @@
 数据流：shm 行情快照 ──(0.5s 轮询，`quote/signal_ingest.py::_poll_loop`)──▶
 ``consecutive_auction_snapshot`` 表 ──▶ ``build_panels`` 只读表。
 
-规则（见 docs/design/board/board-contract.md §6）：池 = 昨日涨停（`is_limit_up == 1`）∧ 竞价价 ≥ 涨停价；
-`09:15–09:25` 实时观察列表（触涨停入池、跌出涨停不移出）、
-`09:25–09:30` 撮合结算（含冻结列）、
-`>=09:30` 名单冻结、只更已入表行的实时列。写入逻辑见 `_snapshot_common`。
-池判据：`stock_last_limit.is_limit_up == 1`（昨日涨停）∧ 竞价价 ≥ 涨停价。
+规则（见 docs/design/board/board-contract.md §6）：池 = 昨日涨停（`is_limit_up == 1`）；
+
+- `09:15–09:20`：只观察，不判定入池；
+- `09:20–09:30`：相对涨幅 ≥ 涨停幅度 × 0.7（10% 板→7%）才入池（不看封板概率）；
+- 入池后只增不删（涨幅回落不移出）；
+- `09:25–09:30` 撮合结算（含冻结列）；`>=09:30` 名单冻结、只更已入表行的实时列。
+
+写入逻辑见 `_snapshot_common.write_auction_snapshot`。
 """
 from __future__ import annotations
 

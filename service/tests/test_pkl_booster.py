@@ -1,7 +1,12 @@
-"""裸 LightGBM pkl 适配器（pkl_booster）。
+"""裸 pkl 适配器（pkl_booster）：LightGBM / XGBoost 权重都能读。
 
 权重是 QuantNext 导出的 user model：模块 ``qlib_user_models.u_*`` 不在本机，
-加载靠 ``find_class`` 桩类兜底；这里用仓库根 ``pkl/`` 下的真实权重做冒烟。
+加载靠 ``find_class`` 桩类兜底。
+
+**用哪份权重做冒烟**：固定用**部署 bundle** 里的 84 特征那一套
+（`service/models/limit_up_v2/v1/model/`），而不是仓库根 `pkl/` ——
+`pkl/` 现在是 249 特征的新权重（`:mod:`app.models.pkl249` 的输入），
+拿它当"84 特征冒烟"会掩蔀本适配器的列数断言。
 """
 
 from pathlib import Path
@@ -10,13 +15,17 @@ import pytest
 
 from app.models.pkl_booster import PklBoosterError, load_model
 
-PKL_DIR = Path(__file__).resolve().parents[2] / "pkl"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PKL_DIR = REPO_ROOT / "service" / "models" / "limit_up_v2" / "v1" / "model"
 CLF = PKL_DIR / "limit_up_b0_clf.pkl"
-RANK = PKL_DIR / "limit_up_b0_rank.pkl"
+RANK = next(
+    (p for p in (PKL_DIR / "limit_up_b0_reg.pkl", PKL_DIR / "limit_up_b0_rank.pkl") if p.is_file()),
+    PKL_DIR / "limit_up_b0_reg.pkl",
+)
 
 pytestmark = pytest.mark.skipif(
     not CLF.is_file() or not RANK.is_file(),
-    reason="仓库根 pkl/ 下缺少 limit_up_b0_{clf,rank}.pkl",
+    reason="service/models/limit_up_v2/v1/model 下缺少 limit_up_b0_clf.pkl / reg(rank).pkl",
 )
 
 
@@ -24,7 +33,8 @@ def test_load_binary_classifier_without_source_module():
     model = load_model(CLF)
     assert len(model.features) == 84
     assert model.features[0] == "huaxin_v1_0"
-    assert model.objective == "binary"
+    # xgboost 给 `binary:logistic`，LightGBM 给 `binary`：两种都算二分类正类概率
+    assert model.objective.startswith("binary")
     assert model.transform == "raw"  # binary 的 predict 已经是概率
 
 
@@ -48,9 +58,12 @@ def test_missing_keys_become_nan_not_zero():
     )
 
 
-def test_lambdarank_gets_sigmoid_unless_raw():
+def test_score_model_gets_sigmoid_unless_raw():
     model = load_model(RANK)
-    assert model.objective == "lambdarank"
+    # 回归目标（xgboost 是 ``reg:squarederror``，LightGBM 是 ``regression``）：
+    # 非 binary 的原始分要过 sigmoid 才落到 (0,1)，否则用 transform="raw"。
+    assert not model.objective.startswith("binary")
+    assert model.objective == "regression" or model.objective.startswith("reg:")
     assert model.transform == "sigmoid"
     out = model.predict([{}])[0]
     assert 0.0 < out["prob"] < 1.0

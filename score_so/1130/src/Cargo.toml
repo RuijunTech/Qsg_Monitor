@@ -1,0 +1,24 @@
+# 1130 因子集 workspace（11 支 cdylib）。
+#
+# 说明：这批 crate 由 hlib_rs 提供源码，依赖 hlib 的 `signal` / `market_data_types`
+# 公共 crate（与宿主 qsg-signal-live 同一份源码，保证 vtable/结构体布局一致）。
+[workspace]
+resolver = "2"
+members = [
+    "snap_bid_total_diff",
+    "snap_depth_book",
+    "snap_large_orders",
+    "snap_ma_momentum",
+    "snap_px_location_speed",
+    "snap_px_up_share",
+    "snap_volatility",
+    "touch_price_baseline",
+    "trd_prev_bar_agg",
+    "uz_features",
+    "vwap_family",
+]
+
+[workspace.dependencies]
+signal            = { path = "/home/liuhong/qbuild/hlib_rs/src/signal" }
+market_data_types = { path = "/home/liuhong/qbuild/hlib_rs/src/market_data_types" }
+serde_json        = "1"

@@ -54,8 +54,9 @@ data/
 
 # 模型权重（LightGBM pkl）：按部署放置，不进仓库（与 service/models/ 同口径）
 pkl/
-# 新因子信号 .so 构建产物；源码在 score_src/，mapping.txt 入库
-score_so/*.so
+# 新因子信号 .so 构建产物（含子目录快照与 .bak 备份）；源码在 score_src/、score_so/1130/src/，
+# mapping.txt 入库。仓库历史上从未跟踪过 .so，部署时按目录放置构建产物。
+score_so*/**/*.so*
 
 # 盘后/运行时产物（close 状态、锁文件、看板记档备份、旧信号备份）
 service/data/close_status/

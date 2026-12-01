@@ -88,6 +88,10 @@ def _cmd_symbol(rows: list[dict], daily: dict, symbol: str) -> int:
         if spec.source == "shm":
             present = [k for k in spec.row_keys if k in row]
             note = "取:" + present[0].split(".", 1)[1] if present else "段内无此键"
+            if spec.divisor:  # 该列 = 分子 ÷ 日线分母
+                numerator = row.get(present[0]) if present else None
+                denominator = symbol_daily.get(spec.divisor)
+                note += f"  分子={numerator} ÷ {spec.divisor}={denominator}"
         elif not symbol_daily:
             note = "日线块无此票"
         print(f"{index:>3}  {feature:<12} {spec.name:<38} {spec.source:<5} "

@@ -1,0 +1,30 @@
+[signal]
+name        = "snap_large_orders"
+description = "§4.9 大单族：触板决策时点 t0 前 300 秒内单笔金额≥20 万元的大额委托与大额撤单（分买卖方向统计笔数与金额），以及买/卖大单金额比与笔数比，共 10 字段；仅在触板时输出"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "entrust"
+ts_source = "transaction.data_time"
+
+[signal.data_sources]
+sources = ["tick", "transaction", "entrust"]
+fields  = ["Time", "Price", "PreClose", "Volume", "BSFlag", "BidOrder", "AskOrder", "FunctionCode", "OrderKind", "OrderNumber", "OrderOriNo"]
+
+[signal.expression]
+formula = "t0=ceil3s(first trade at high_limit); w=[t0-300s, t0]; add=(kind!=68 & price>0 & volume>0); KEY=OrderOriNo(SSE)/OrderNumber(SZSE); ord_amt=sum(price*volume per KEY); side=first row FunctionCode(66=buy); ord_ms=min time per KEY; ord_big=ord_amt>=200000; cxl_SSE=OrderKind 68 rows at cancel time, amt=price*volume, side=FunctionCode; cxl_SZ=transaction Price==0 rows at cancel time, amt=volume*original order price (lookup latest prior entrust price, missing=0), side=BidOrder if AskOrder==0 else AskOrder; x_amount_large_ratio=buy_amt/sell_amt; x_count_large_ratio=buy_cnt/sell_cnt; denom==0 -> NaN"
+outputs = ["ord_count_large_w300s_sell", "ord_amount_large_w300s_sell", "ord_count_large_w300s_buy", "ord_amount_large_w300s_buy", "cxl_count_large_w300s_sell", "cxl_amount_large_w300s_sell", "cxl_count_large_w300s_buy", "cxl_amount_large_w300s_buy", "x_amount_large_ratio_w300s", "x_count_large_ratio_w300s"]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "/tmp/rust/target/release/libsnap_large_orders.so"
+class  = "SnapLargeOrders"

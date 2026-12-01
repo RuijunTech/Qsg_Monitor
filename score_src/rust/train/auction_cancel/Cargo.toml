@@ -1,0 +1,13 @@
+[package]
+name        = "auction_cancel"
+version     = "0.1.0"
+edition     = "2024"
+
+[lib]
+name       = "auction_cancel"
+path       = "limit_up_cancel.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+signal            = { workspace = true }
+market_data_types = { workspace = true }

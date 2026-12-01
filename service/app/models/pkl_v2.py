@@ -9,15 +9,24 @@
 **bundle 形态**（部署放置，不入 git）::
 
     service/models/limit_up_v2/v1/model/
-    ├── limit_up_b0_clf.pkl        # LightGBM 分类模型（84 特征）
+    ├── limit_up_b0_clf.pkl        # LightGBM 分类模型（84 特征）→ seal_prob
+    ├── limit_up_b0_reg.pkl        # LightGBM 回归模型（84 特征）→ score
+    │                              # （兼容旧 rank 权重：limit_up_b0_rank.pkl）
     └── feature_sources.json       # 三个日线数据文件路径
 
 `load_model()` 收到的是 ``<expanded_path>/model``，所以 bundle 自包含、不依赖
 仓库内相对路径；`feature_sources.json` 里的相对路径按仓库根解析。
 
-**输出口径**：只接分类模型，``seal_prob`` = 概率（原样）、``score`` = 概率×100
-（保持看板 0–100 的显示语义）。``limit_up_b0_rank.pkl`` 暂不接 —— lambdarank 的
-原始分跨日不可比，等阈值标定后再决定。
+**输出口径（两个模型各管一列，都跑）**：
+
+- ``seal_prob`` ← ``limit_up_b0_clf.pkl``，二分类正类概率，原样（0–1）；
+- ``score``     ← ``limit_up_b0_reg.pkl``（缺失时回退 ``limit_up_b0_rank.pkl``），
+  **直接取模型回归原值**，不做当日截面分位/缩放。两列是**两个独立模型**，
+  不要互相推导。
+
+``limit_up_b0_reg.pkl`` / ``limit_up_b0_rank.pkl`` 都缺失时**降级**为
+``score = seal_prob``（0–1）并打一条 warning，不让整轮作废 ——
+生产上权重没同步过来不该让看板空白。
 
 **缺失口径**：取不到的列一律 NaN，不填 0（见 `pkl84.assemble`）。注意与
 `qlib_pipeline` 的"列级缺失即抛错"刻意不同：`auction_cancel` 的 7 列对绝大多数
@@ -46,8 +55,17 @@ logger = logging.getLogger(__name__)
 OUT_SEAL_PROB = "seal_prob"
 OUT_SCORE = "score"
 
-#: bundle 内的权重文件名（`load_model` 找不到时按 `*.pkl` 兜底）。
-MODEL_FILENAME = "limit_up_b0_clf.pkl"
+#: bundle 内的权重文件名。**两个都要显式给文件名**：`_find_pkl` 的
+#: "只有一个 *.pkl 才敢猜" 兜底在双权重目录里必然失效（会报「多个 pkl」）。
+CLF_FILENAME = "limit_up_b0_clf.pkl"
+#: score 权重：新回归模型优先，旧 lambdarank 兼容。
+REG_FILENAME = "limit_up_b0_reg.pkl"
+RANK_FILENAME = "limit_up_b0_rank.pkl"
+SCORE_FILENAMES: tuple[str, ...] = (REG_FILENAME, RANK_FILENAME)
+#: 兼容旧名字（历史上只有一个 clf）。
+MODEL_FILENAME = CLF_FILENAME
+
+#: bundle 内的数据文件清单文件名。
 SOURCES_FILENAME = "feature_sources.json"
 
 DEFAULT_SOURCES: dict[str, str] = {
@@ -77,23 +95,42 @@ def _read_sources(bundle: Path) -> dict[str, str]:
     return merged
 
 
-def _find_pkl(bundle: Path) -> Path:
-    preferred = bundle / MODEL_FILENAME
-    if preferred.is_file():
-        return preferred
+def _find_pkl(bundle: Path, filename: str) -> Path:
+    """按文件名取权重。找不到时**只在目录里恰好一个 pkl** 时才兜底。"""
+    path = bundle / filename
+    if path.is_file():
+        return path
     candidates = sorted(bundle.glob("*.pkl"))
     if not candidates:
-        raise PklV2Error(f"模型权重缺失：{bundle} 下没有 *.pkl")
+        raise PklV2Error(f"模型权重缺失：{bundle} 下没有 *.pkl（需要 {filename}）")
     if len(candidates) > 1:
         raise PklV2Error(
-            f"{bundle} 下有多个 *.pkl（{ [p.name for p in candidates] }），"
-            f"请指定 {MODEL_FILENAME}"
+            f"{bundle} 下没有 {filename}，且存在多个 *.pkl"
+            f"（{[p.name for p in candidates]}），无法判断用哪个"
         )
+    logger.warning("pkl_v2: 无 %s，退回目录里唯一的 %s", filename, candidates[0].name)
     return candidates[0]
 
 
+def _find_score_pkl(bundle: Path) -> tuple[Path, str] | None:
+    """score 权重：按 ``SCORE_FILENAMES`` 顺序取第一个存在的文件。
+
+    只认精确文件名，不做 *.pkl 兜底 —— 猜错会把 clf 与 score 模型对调。
+    """
+    for filename in SCORE_FILENAMES:
+        path = bundle / filename
+        if path.is_file():
+            return path, filename
+    if any(bundle.glob("*.pkl")):
+        logger.warning(
+            "pkl_v2: 未找到 %s，score 降级为 seal_prob",
+            " / ".join(SCORE_FILENAMES),
+        )
+    return None
+
+
 class PklV2Model:
-    """84 特征 pkl 打分器。"""
+    """84 特征 pkl 打分器：clf 出封板概率，reg/rank 出得分值。"""
 
     def __init__(self, model_path: str | Path) -> None:
         bundle = Path(model_path)
@@ -102,22 +139,48 @@ class PklV2Model:
                 f"模型目录不存在：{bundle}（应为 <model_id>/<version>/model/）"
             )
         self.bundle = bundle
-        self.booster = load_booster(_find_pkl(bundle), output_name=OUT_SEAL_PROB)
-        features = tuple(self.booster.features)
-        if features != FEATURE_NAMES:
-            raise PklV2Error(
-                f"特征不匹配：模型 {len(features)} 个（{features[:1]}…{features[-1:]}），"
-                f"规格 {len(FEATURE_NAMES)} 个（{FEATURE_NAMES[:1]}…{FEATURE_NAMES[-1:]}）"
-            )
+        self.booster = load_booster(_find_pkl(bundle, CLF_FILENAME),
+                                    output_name=OUT_SEAL_PROB)
+        self._check_features(self.booster.features, CLF_FILENAME)
+
+        score_pkl = _find_score_pkl(bundle)
+        self.score_booster = None
+        self.score_model_filename: str | None = None
+        if score_pkl is not None:
+            score_path, score_filename = score_pkl
+            # transform="raw"：原始分留给 _score_from_raw 按口径映射，
+            # 不用 pkl_booster 的 sigmoid 默认值（那是给单输出场景用的）。
+            self.score_booster = load_booster(score_path, output_name=OUT_SCORE,
+                                              transform="raw")
+            self._check_features(self.score_booster.features, score_filename)
+            self.score_model_filename = score_filename
+
+        # 兼容旧属性名（历史测试/诊断引用 rank_booster）。
+        self.rank_booster = self.score_booster
         self.sources = _read_sources(bundle)
         self._daily_warned = False
+
+    @staticmethod
+    def _check_features(features: Iterable[str], source: str) -> None:
+        names = tuple(features)
+        if names != FEATURE_NAMES:
+            raise PklV2Error(
+                f"{source} 特征不匹配：模型 {len(names)} 个"
+                f"（{names[:1]}…{names[-1:]}），"
+                f"规格 {len(FEATURE_NAMES)} 个"
+                f"（{FEATURE_NAMES[:1]}…{FEATURE_NAMES[-1:]}）"
+            )
 
     # ---- 推理 ----
 
     def predict(
         self, rows: Iterable[Mapping[str, Any]] | Any, trade_date: int | str = 0
     ) -> list[dict]:
-        """返回 ``[{ts_code, seal_prob, score}]``；概率非有限的票被丢弃。"""
+        """返回 ``[{ts_code, seal_prob, score}]``；概率非有限的票被丢弃。
+
+        ``seal_prob`` 来自 clf，``score`` 来自 rank（rank 缺失时退回
+        ``seal_prob*100``）。两个模型共用同一份 84 维矩阵，只算一次特征。
+        """
         records = self._records(rows)
         if not records:
             return []
@@ -132,34 +195,41 @@ class PklV2Model:
             codes, matrix, _ = feature_matrix(records, "", self.sources)
         if not matrix:
             return []
-        probabilities = self._predict_matrix(matrix)
+        probabilities = self._predict_with(self.booster, matrix, OUT_SEAL_PROB)
+        if self.score_booster is None:
+            scores = probabilities
+        else:
+            scores = self._predict_with(self.score_booster, matrix, OUT_SCORE)
         out: list[dict] = []
-        for code, probability in zip(codes, probabilities):
+        for code, probability, score in zip(codes, probabilities, scores):
             value = float(probability)
             if not math.isfinite(value):
                 continue
-            out.append(
-                {
-                    "ts_code": code,
-                    OUT_SEAL_PROB: value,
-                    OUT_SCORE: value * 100.0,
-                }
-            )
+            item = {"ts_code": code, OUT_SEAL_PROB: value}
+            score_value = float(score)
+            # score 取不到（rank 输入异常）时**不写这一列**，看板显示 '-'，
+            # 而不是拿 seal_prob*100 顶上 —— 两列语义不同，混填会误导排序。
+            if math.isfinite(score_value):
+                item[OUT_SCORE] = score_value
+            out.append(item)
         return out
 
-    def _predict_matrix(self, matrix: list[list[float]]) -> np.ndarray:
-        """LightGBM 原生吃 NaN（= 缺失），不必填 0。"""
+    def _predict_with(self, model: Any, matrix: list[list[float]],
+                      output_name: str) -> np.ndarray:
+        """原生推理（LightGBM / XGBoost）：两者都把 NaN 当作缺失，不必填 0。"""
         data = np.asarray(matrix, dtype="float64")
-        raw = getattr(self.booster, "booster", None)
+        raw = getattr(model, "booster", None)
         if raw is not None and hasattr(raw, "predict"):
-            return np.asarray(raw.predict(data), dtype="float64")
+            from ..models.pkl_booster import raw_predict
+
+            return np.asarray(raw_predict(raw, data), dtype="float64")
         # 兜底：走 pkl_booster 的 dict 路径（较慢，但语义一致）
         items = [
             {"ts_code": "", **dict(zip(FEATURE_NAMES, row))} for row in matrix
         ]
-        results = self.booster.predict(items)
+        results = model.predict(items)
         return np.asarray(
-            [item.get(OUT_SEAL_PROB, float("nan")) for item in results],
+            [item.get(output_name, float("nan")) for item in results],
             dtype="float64",
         )
 
@@ -181,6 +251,10 @@ class PklV2Model:
 
     def contract(self) -> dict:
         """输入输出声明（供自检/诊断；与 manifest 的字段名对齐）。"""
+        if self.score_booster is None:
+            formula = "score = seal_prob（score 权重缺失，降级）"
+        else:
+            formula = "score = score_raw（回归模型原值）"
         return {
             "input_schema_version": 4,
             "output_schema_version": 1,
@@ -196,13 +270,17 @@ class PklV2Model:
                         "signal": spec.signal,
                         "field": spec.field,
                         "factor": spec.factor,
+                        "divisor": spec.divisor,
                     }
                     for spec, feature in zip(SPECS, FEATURE_NAMES)
                 ],
             },
             "output": {
                 "fields": [OUT_SEAL_PROB, OUT_SCORE],
-                "score_formula": "score = seal_prob * 100",
+                "seal_prob_model": CLF_FILENAME,
+                "score_model": self.score_model_filename,
+                "score_mode": None,
+                "score_formula": formula,
             },
             "sources": dict(self.sources),
         }
@@ -213,5 +291,6 @@ def load_model(model_path: str | Path) -> PklV2Model:
 
     只校验权重与特征数；日线数据文件的问题留到 ``predict()`` 里降级处理
     （13 列 NaN，71 列照常出分），避免整个模型因数据文件缺失而失效。
+    rank 权重缺失同样降级（score=seal_prob*100），不阻断 seal_prob。
     """
     return PklV2Model(model_path)

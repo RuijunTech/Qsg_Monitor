@@ -1,0 +1,14 @@
+[package]
+name        = "f6_auction"
+version     = "0.1.0"
+edition     = "2024"
+
+[lib]
+name       = "f6_auction"
+path       = "lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+signal            = { workspace = true }
+market_data_types = { workspace = true }
+serde_json        = { workspace = true }

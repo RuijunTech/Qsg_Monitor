@@ -1,0 +1,30 @@
+[signal]
+name        = "touch_price_baseline"
+description = "§4.1 时点与价格基准：首触涨停价成交所在 3 秒窗口 [t0-3000ms,t0) 内逐笔成交价 max/min、涨停价记录值与决策时点 t0"
+version     = "1.0.0"
+
+[signal.factor_type]
+kind      = "time_series"
+trigger   = "transaction"
+ts_source = "transaction.data_time"
+
+[signal.data_sources]
+sources = ["tick", "transaction"]
+fields  = ["PreClose", "Price", "Time"]
+
+[signal.expression]
+formula = "t0=(ceil_3s(touch)); trd_px_max_bar3s=max(Price | ts in [t0-3000ms,t0)); trd_px_min_bar3s=min(同窗口); limit_px_recorded=trd_px_max_bar3s; t0_at_t0=day_ms(t0)"
+outputs = ["trd_px_max_bar3s", "trd_px_min_bar3s", "limit_px_recorded", "t0_at_t0"]
+
+[signal.dependencies]
+depends_on = []
+is_derived = false
+
+[signal.history]
+intraday_only = true
+lookback_days = 0
+
+[signal.impl]
+lang   = "rust"
+script = "/tmp/rust/target/release/libtouch_price_baseline.so"
+class  = "TouchPriceBaseline"
