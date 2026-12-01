@@ -104,7 +104,7 @@ class TestBarAggregator:
         assert bars.iloc[1]['time'] == '09:35:00'
 
     def test_auction_period(self):
-        """集合竞价时段（09:15-09:25）单独成 bar"""
+        """集合竞价 tick 与连续竞价 tick 一样按分钟成 bar（当前聚合口径）"""
         from app.market.bar_aggregator import BarAggregator
         
         csv_data = """code,time,price,acc_volume,acc_turover,match_item,pre_close,open,high,low,upper_limit,lower_limit
@@ -115,12 +115,12 @@ class TestBarAggregator:
         agg = BarAggregator()
         bars = agg.aggregate_1m_from_csv(StringIO(csv_data))
         
-        # 集合竞价时段应合并为一根 bar（09:15 or 09:25）
-        # 连续竞价正常聚合
-        assert len(bars) >= 1
-        # 第一根可能是集合竞价 bar
-        first_bar = bars.iloc[0]
-        assert first_bar['time'] in ['09:15:00', '09:25:00', '09:30:00']
+        # 按 HH:MM 分组：集合竞价两个 tick 分属不同分钟，各自成 bar
+        assert len(bars) == 3
+        assert list(bars['time']) == ['09:20:00', '09:24:00', '09:30:00']
+        # 竞价 bar 的 close 取该分钟末 tick 价
+        assert bars.iloc[0]['close'] == pytest.approx(10.50)
+        assert bars.iloc[1]['close'] == pytest.approx(10.60)
 
     def test_multiple_codes(self):
         """多只股票：按 code 分组聚合"""

@@ -6,10 +6,17 @@ from app.market.snapshot import TickSnapshotCache
 
 
 class TestAuctionPendingSpread:
-    """集合竞价状态下的挂单量差和金额差计算"""
+    """集合竞价状态下的挂单量差和金额差计算
+
+    口径（见 docs/final_implementation_report.md）：
+      pending_vol_spread = (买一量 + 买二量) - (卖一量 + 卖二量)
+      pending_amt_spread = (买一价*买一量 + 买二价*买二量)
+                         - (卖一价*卖一量 + 卖二价*卖二量)，单位万元
+    仅在集合竞价且 买一价 == 卖一价 == 涨停价 时计算，否则为 None。
+    """
 
     def test_pending_vol_spread_buy_side_stronger(self):
-        """买二量 > 卖二量 → 买方更强（正值）"""
+        """买方两档总量 > 卖方两档总量 → 买方更强（正值）"""
         cache = TickSnapshotCache()
         tick = QuoteTick(
             code="000001",  # 深圳股票，无需除100
@@ -24,21 +31,23 @@ class TestAuctionPendingSpread:
             recv_idx=1,
             bid_p1=11.0,  # 涨停价
             bid_v1=500000,  # 买一（50 万股）
+            bid_p2=11.0,
             bid_v2=1000000,  # 买二（100 万股）← 买方更强
             ask_p1=11.0,  # 涨停价
             ask_v1=300000,  # 卖一（30 万股）
+            ask_p2=11.0,
             ask_v2=200000,  # 卖二（20 万股）
         )
         
         snap = cache.update(tick)
         
-        # 买二量 - 卖二量 = 100万 - 20万 = 80万（正值，买方强）
-        assert snap.pending_vol_spread == 800000
-        # (100万 - 20万) * 11 = 80万股 * 11元 = 880万元
-        assert snap.pending_amt_spread == pytest.approx(880.0, rel=1e-2)
+        # (50万 + 100万) - (30万 + 20万) = 100万（正值，买方强）
+        assert snap.pending_vol_spread == 1000000
+        # 100万股 * 11元 = 1100万元
+        assert snap.pending_amt_spread == pytest.approx(1100.0, rel=1e-2)
 
     def test_pending_vol_spread_sell_side_stronger(self):
-        """卖二量 > 买二量 → 卖方更强（负值）"""
+        """卖方两档总量 > 买方两档总量 → 卖方更强（负值）"""
         cache = TickSnapshotCache()
         tick = QuoteTick(
             code="000001",
@@ -53,21 +62,23 @@ class TestAuctionPendingSpread:
             recv_idx=1,
             bid_p1=11.0,
             bid_v1=200000,
+            bid_p2=11.0,
             bid_v2=100000,  # 买二（10 万股）
             ask_p1=11.0,
             ask_v1=150000,
+            ask_p2=11.0,
             ask_v2=500000,  # 卖二（50 万股）← 卖方更强
         )
         
         snap = cache.update(tick)
         
-        # 买二量 - 卖二量 = 10万 - 50万 = -40万（负值，卖方强）
-        assert snap.pending_vol_spread == -400000
-        # -40万股 * 11元 = -440万元
-        assert snap.pending_amt_spread == pytest.approx(-440.0, rel=1e-2)
+        # (20万 + 10万) - (15万 + 50万) = -35万（负值，卖方强）
+        assert snap.pending_vol_spread == -350000
+        # -35万股 * 11元 = -385万元
+        assert snap.pending_amt_spread == pytest.approx(-385.0, rel=1e-2)
 
     def test_pending_spread_zero_when_balanced(self):
-        """买二量 = 卖二量 → 均衡（零值）"""
+        """买卖两侧两档量完全相等 → 均衡（零值）"""
         cache = TickSnapshotCache()
         tick = QuoteTick(
             code="300001",
@@ -81,11 +92,13 @@ class TestAuctionPendingSpread:
             lower_limit=18.0,
             recv_idx=1,
             bid_p1=22.0,
-            bid_v1=300000,
-            bid_v2=500000,  # 买二 = 50 万
+            bid_v1=200000,  # 买一 = 卖一
+            bid_p2=22.0,
+            bid_v2=500000,  # 买二 = 卖二
             ask_p1=22.0,
             ask_v1=200000,
-            ask_v2=500000,  # 卖二 = 50 万（均衡）
+            ask_p2=22.0,
+            ask_v2=500000,
         )
         
         snap = cache.update(tick)

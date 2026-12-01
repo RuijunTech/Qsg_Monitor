@@ -44,7 +44,7 @@ class StockSnapshot:
     is_sealed:     bool  = False # 当前封板（price >= ul AND bid_v1 > 0）
     is_one_word:   bool  = False # 开盘一字板（open >= upper_limit）
     # 集合竞价挂单强弱（#49，仅 auction_status 时有值）
-    pending_vol_spread: int | None   = None  # 挂单量差（bid_v2 - ask_v2）
+    pending_vol_spread: int | None   = None  # 挂单量差（买一+买二 - 卖一-卖二）
     pending_amt_spread: float | None = None  # 挂单金额差（万元）
     # 封板状态（来自 SectorEngine realtime cache，可选）
     seal_state:    str   = ""

@@ -1,9 +1,8 @@
 """日内分钟 K 线聚合器（#34）
 
-从 tick CSV 聚合生成分钟 bar（OHLCV），支持：
-- 1 分钟 bar（09:30-11:30, 13:00-15:00）
-- 集合竞价时段（09:15-09:25, 14:57-15:00）
-- Volume/Amount 增量计算
+从 tick CSV 聚合生成分钟 bar（OHLCV）：
+- 按 code + HH:MM 分组聚合，集合竞价 tick 也按其自身分钟成 bar（不做 09:15-09:25 特殊合并）
+- Volume/Amount 按分钟取末条累计值，再按 code 做跨分钟差分得增量
 """
 
 import pandas as pd

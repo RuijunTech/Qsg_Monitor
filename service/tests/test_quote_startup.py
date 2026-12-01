@@ -17,16 +17,17 @@ def _control() -> QuoteControl:
 
 def test_build_source_live():
     """live 模式建 LiveJsonQuoteSource。"""
-    src, csv_path = _control()._build_source("live", "", 0.0)
+    src, csv_path, data_type = _control()._build_source("live", "", 0.0)
     assert isinstance(src, LiveJsonQuoteSource)
     assert csv_path == ""
+    assert data_type == "live"
 
 
 def test_build_source_live_host_port(monkeypatch):
     """QUOTE_LIVE_HOST/PORT 传递给 LiveJsonQuoteSource。"""
     monkeypatch.setenv("QUOTE_LIVE_HOST", "192.168.1.10")
     monkeypatch.setenv("QUOTE_LIVE_PORT", "9999")
-    src, _ = _control()._build_source("live", "", 0.0)
+    src, _, _ = _control()._build_source("live", "", 0.0)
     assert isinstance(src, LiveJsonQuoteSource)
     assert src._host == "192.168.1.10"
     assert src._port == 9999

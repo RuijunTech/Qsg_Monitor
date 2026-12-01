@@ -36,8 +36,12 @@ def test_list_replay_dates_missing_root(tmp_path):
 
 def test_resolve_replay_csv(tmp_path):
     root = _make_replay_root(tmp_path, ["20260911"])
-    assert resolve_replay_csv("20260911", root).name == "limit_tick.csv"
-    assert resolve_replay_csv("20260101", root) is None
+    csv_path, data_type = resolve_replay_csv("20260911", root)
+    assert csv_path is not None and csv_path.name == "limit_tick.csv"
+    assert data_type == "limit_only"  # 无 tick.csv 时降级到 limit_tick.csv
+    missing, missing_type = resolve_replay_csv("20260101", root)
+    assert missing is None
+    assert missing_type == "missing"
 
 
 @pytest.mark.asyncio
