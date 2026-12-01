@@ -1,21 +1,25 @@
-"""MDBX 实时行情源：启动 Rust quote_live 子进程，从其 stdout 消费 tick。
+"""MDBX tick 消费（数据由因子宿主 qsg-signal-live 统一提供）。
 
-替代 socket(51567) JSON 流——socket 缺 bid/ask 字段，而 MDBX 落地的 tick
-记录含完整 10 档买卖盘。quote_live 从 MDBX 增量读 tick，输出 JSON Lines
-(字段名与 CSV 回放一致)，本模块解析为 QuoteTick，并持久化消费游标(RecvIdx)，
-支持服务重启后断点续读 / 当日快速回放。
+背景（见 ``docs/plan_merge_quote_live_into_host.md``）：原先本模块自己 spawn
+Rust ``quote_live`` 子进程，与因子链各读一遍 MDBX。合并后由**因子宿主**
+（``SignalIngestManager`` 拉起）在读线程里按 ``quote_live`` 协议把 tick 写到
+stdout，本模块只做「订阅 → 解析 → 节流落游标 → 产出 QuoteTick」：
 
-架构:
-  quote_server(写) -> /srv/quote/data/<YYYYMMDD>/mdbx.dat
-    -> [Rust quote_live 子进程] --stdout JSON Lines-->
-    -> MdbxQuoteSource.stream() --QuoteTick--> QuoteControl._consume
+    /srv/quote/data/<YYYYMMDD>/mdbx.dat
+        -> qsg-signal-live 读线程（唯一读者）
+        -> stdout JSON Lines（quote_live 协议）
+        -> SignalIngestManager.subscribe_ticks()
+        -> MdbxQuoteSource / MdbxReplaySource  (本模块)
+        -> QuoteControl._consume
+
+进程拉起/门闩/退避统一由 ``SignalIngestManager`` 负责；本模块不再 spawn。
+回放的配速/暂停/快进仍在这里（宿主回放时 ``--speed 0``，管道背压即节流）。
 """
 
 import asyncio
 import logging
 import os
 import sqlite3
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -23,30 +27,12 @@ from zoneinfo import ZoneInfo
 
 from . import trade_calendar
 from .csv_replay import MAX_GAP_SECONDS, ReplayControl, parse_tick_time_ms
-from .gate import (
-    CLEAN,
-    GATE_RETRY_INTERVAL,
-    GAVE_UP,
-    MDBX_ROOT,
-    NOT_READY,
-    OPEN,
-    RetryBudget,
-    StderrTail,
-    classify_exit,
-    gate_status,
-    mdbx_gate,
-    mdbx_ready,
-)
+from .gate import MDBX_ROOT
 from .models import QuoteTick
 from .source import QuoteSource, parse_mdbx_line
 
 logger = logging.getLogger(__name__)
 
-# Rust reader 二进制路径（可用环境变量覆盖）
-QUOTE_LIVE_BIN = os.getenv(
-    "QUOTE_LIVE_BIN",
-    "/home/huajun/ai_projects/Qsg_Monitor/service/bin/quote_live",
-)
 # MDBX 数据根目录由 gate 模块统一持有，这里 re-export（既有引用/测试依赖此名字）
 
 # 游标持久化文件（SQLite，独立于 quote_state，避免语义混淆）
@@ -57,21 +43,6 @@ CURSOR_DB = os.getenv(
 
 # 每消费多少条持久化一次游标（避免每条都写 SQLite）
 PERSIST_EVERY = 1000
-
-
-async def _drain_stderr(proc: asyncio.subprocess.Process, tail: StderrTail) -> None:
-    """持续读取 Rust 子进程 stderr：转发日志 + 留尾部若干行用于退出归因（Q8）。"""
-    try:
-        while True:
-            line = await proc.stderr.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", "replace").strip()
-            if text:
-                tail.add(text)
-                logger.info("[quote_live] %s", text)
-    except Exception:  # noqa: BLE001
-        pass
 
 
 class MdbxCursorStore:
@@ -127,144 +98,74 @@ class MdbxCursorStore:
             logger.warning("mdbx cursor: 保存游标失败(%s)", exc)
 
 
-class MdbxQuoteSource(QuoteSource):
-    """从 MDBX 增量消费 tick 的实时行情源。
-
-    启动 Rust quote_live 子进程，读其 stdout JSON Lines，解析为 QuoteTick。
-    消费游标(RecvIdx)持久化到 SQLite，重启后断点续读。
-    """
+class _HostTickBase(QuoteSource):
+    """订阅因子宿主 stdout 的公共部分：解析 + 游标落库。"""
 
     def __init__(
         self,
         date: str,
-        poll_ms: int = 200,
+        feed,
         cursor_store: Optional[MdbxCursorStore] = None,
     ) -> None:
         self._date = date
         self._db_dir = os.path.join(MDBX_ROOT, date)
-        self._poll_ms = poll_ms
+        self._feed = feed
         self._cursor_store = cursor_store or MdbxCursorStore()
 
     @property
     def db_dir(self) -> str:
         return self._db_dir
 
-    async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
-        """等当日 MDBX 门闩，然后增量消费 tick。
-
-        决定 2/3：09:00 启动不硬闯，先等 ``mdbx.dat``（09:15 由 quote_server 创建）。
-        决定 5：进程异常退出时按退出归因决定「退回等待」还是「退避重启」。
-        """
-        date = self._date
-        if trade_calendar.cached_verdict(date) is False:
-            logger.info("mdbx source: %s 非交易日，live 不启动", date)
+    async def _lines(self) -> AsyncIterator[QuoteTick]:
+        """订阅宿主 tick 流 → QuoteTick（游标每 PERSIST_EVERY 条落一次）。"""
+        if self._feed is None:
+            logger.error("mdbx source: 未注入 tick 宿主管家（SignalIngestManager）")
             return
-
-        start = self._cursor_store.load(date)
-        gen = mdbx_gate.arm(date)
-        outcome = await mdbx_gate.wait(gen)
-        if outcome != OPEN:
-            logger.warning(
-                "mdbx source: 门闩未打开（%s），live 不启动 db=%s", outcome, self._db_dir
-            )
-            return
-        if not os.path.isdir(self._db_dir):
-            # 门闩只认 mdbx.dat；目录凭空消失属异常状态，留给下次模式切换重试。
-            logger.error("mdbx source: 门闩已开但当日数据目录不存在 %s", self._db_dir)
-            return
-
-        logger.info(
-            "mdbx source: 启动 reader db=%s start_recv_idx=%d poll_ms=%d",
-            self._db_dir, start, self._poll_ms,
-        )
-        budget = RetryBudget()
-        while True:
-            tail = StderrTail()
-            proc = await asyncio.create_subprocess_exec(
-                QUOTE_LIVE_BIN,
-                self._db_dir,
-                "--start", str(start),
-                "--poll-ms", str(self._poll_ms),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-
-            # 异步读 stderr，避免 pipe 满阻塞 Rust 进程，同时保留诊断日志
-            stderr_task = asyncio.create_task(_drain_stderr(proc, tail))
-
-            cursor = start
-            emitted = 0
-            try:
-                while True:
-                    raw = await proc.stdout.readline()
-                    if not raw:
-                        break
-                    tick = parse_mdbx_line(raw)  # bytes 直传：jiter 免一次 decode
-                    if tick is None:
-                        continue
-                    cursor = tick.recv_idx + 1
-                    emitted += 1
-                    # 节流持久化游标
-                    if emitted % PERSIST_EVERY == 0:
-                        self._cursor_store.save(self._date, cursor)
-                    yield tick
-            finally:
-                # 结束前保存最终游标（正常退出/取消时都尽力落盘）
-                if cursor > start:
+        cursor = self._cursor_store.load(self._date)
+        emitted = 0
+        try:
+            async for raw in self._feed.subscribe_ticks():
+                if not raw:
+                    continue
+                tick = parse_mdbx_line(raw)  # bytes 直传：jiter 免一次 decode
+                if tick is None:
+                    continue
+                cursor = tick.recv_idx + 1
+                emitted += 1
+                if emitted % PERSIST_EVERY == 0:
                     self._cursor_store.save(self._date, cursor)
-                stderr_task.cancel()
-                try:
-                    await stderr_task
-                except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                    pass
-                if proc.returncode is None:
-                    proc.terminate()
-                    try:
-                        await proc.wait()
-                    except Exception:  # noqa: BLE001
-                        pass
-                logger.info("mdbx source: reader 退出，累计消费 %d 条，游标=%d", emitted, cursor)
-
-            rc = proc.returncode
-            kind = classify_exit(rc, tail.text())
-            if kind == CLEAN:
-                return
-
-            now = time.monotonic()
-            if kind == NOT_READY and not mdbx_ready(date):
-                # 等数据：1s 一轮，不消耗崩溃预算（决定 5 / Q7）
-                if gate_status(date) == GAVE_UP:
-                    logger.error(
-                        "mdbx source: 当日行情迟迟未就绪且已过等待截止，放弃 live db=%s",
-                        self._db_dir,
-                    )
-                    return
-                logger.warning("mdbx source: 当日行情未就绪（rc=%s），%.0fs 后重试", rc, GATE_RETRY_INTERVAL)
-                await asyncio.sleep(GATE_RETRY_INTERVAL)
-                start = cursor
-                continue
-
-            delay = budget.record(now)
-            reason = budget.exhausted_reason(now)
-            if reason:
-                logger.error(
-                    "mdbx source: live 读取 %s，放弃自动重启 db=%s（等待人工处置）",
-                    reason, self._db_dir,
-                )
-                return
-            logger.warning(
-                "mdbx source: reader 异常退出（rc=%s rc_kind=%s），%.0fs 后重启", rc, kind, delay
+                yield tick
+        finally:
+            if cursor > 0:
+                self._cursor_store.save(self._date, cursor)
+            logger.info(
+                "mdbx source: tick 订阅结束，累计消费 %d 条，游标=%d", emitted, cursor
             )
-            await asyncio.sleep(delay)
-            start = cursor
 
 
-class MdbxReplaySource(QuoteSource):
-    """从 MDBX 回放某交易日 tick（替代 CSV 回放，与 live 同源）。
+class MdbxQuoteSource(_HostTickBase):
+    """live：消费当日 MDBX tick（由因子宿主 stdout 提供）。
 
-    启动 Rust quote_live --catchup（从 RecvIdx=1 全速读到底，靠 stdout pipe 背压），
-    Python 侧按 tick 时间差/speed 控制节奏，复用 ReplayControl 的暂停/快进。
-    与 CsvReplayQuoteSource 的节奏控制逻辑完全一致，仅数据来源从 CSV 换成 MDBX。
+    进程生命周期、当日门闩、崩溃退避都由 ``SignalIngestManager`` 管理；
+    宿主重启后订阅会自动续上（同一队列），并按决策 2 从当日第一条重放
+    （看板全天快进，见 ``docs/plan_merge_quote_live_into_host.md`` §1）。
+    """
+
+    async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
+        if trade_calendar.cached_verdict(self._date) is False:
+            logger.info("mdbx source: %s 非交易日，live 不启动", self._date)
+            return
+        logger.info("mdbx source: 订阅宿主 tick 流 db=%s", self._db_dir)
+        async for tick in self._lines():
+            yield tick
+
+
+class MdbxReplaySource(_HostTickBase):
+    """replay：回放某交易日 tick（宿主以 ``--catchup --speed 0`` 全速读）。
+
+    配速/暂停/快进仍由 Python 侧控制（与 CSV 回放一致）：
+    - 宿主不配速，管道背压即节流；
+    - ``wait_if_paused`` / ``_pace`` / ``reached_seek`` 逻辑与合并前完全相同。
     """
 
     def __init__(
@@ -273,68 +174,29 @@ class MdbxReplaySource(QuoteSource):
         delay: float = 0.0,
         speed: float = 0.0,
         control: "ReplayControl | None" = None,
+        feed=None,
     ) -> None:
-        self._date = date
-        self._db_dir = os.path.join(MDBX_ROOT, date)
+        super().__init__(date=date, feed=feed)
         self._delay = delay
         self._speed = speed
         self._control = control
 
-    @property
-    def db_dir(self) -> str:
-        return self._db_dir
-
     async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
-        if not os.path.isdir(self._db_dir):
-            logger.error("mdbx replay: 回放数据目录不存在 %s", self._db_dir)
-            return
         logger.info(
-            "mdbx replay: 启动回放 db=%s speed=%s delay=%s",
+            "mdbx replay: 订阅宿主 tick 流 db=%s speed=%s delay=%s",
             self._db_dir, self._speed, self._delay,
         )
-
-        proc = await asyncio.create_subprocess_exec(
-            QUOTE_LIVE_BIN,
-            self._db_dir,
-            "--catchup",  # 从 RecvIdx=1 全速读到底，靠 stdout pipe 背压
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stderr_task = asyncio.create_task(_drain_stderr(proc, StderrTail()))
-
         prev_ms: int | None = None
-        emitted = 0
-        try:
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                tick = parse_mdbx_line(raw)  # bytes 直传：jiter 免一次 decode
-                if tick is None:
-                    continue
-                cur_ms = parse_tick_time_ms(tick.time)
-                if self._control is not None:
-                    await self._control.wait_if_paused()
-                await self._pace(prev_ms, cur_ms)
-                if cur_ms is not None:
-                    prev_ms = cur_ms
-                emitted += 1
-                yield tick
-                if self._control is not None:
-                    self._control.reached_seek(cur_ms)
-        finally:
-            stderr_task.cancel()
-            try:
-                await stderr_task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-            if proc.returncode is None:
-                proc.terminate()
-                try:
-                    await proc.wait()
-                except Exception:  # noqa: BLE001
-                    pass
-            logger.info("mdbx replay: 回放结束，累计 %d 条", emitted)
+        async for tick in self._lines():
+            cur_ms = parse_tick_time_ms(tick.time)
+            if self._control is not None:
+                await self._control.wait_if_paused()
+            await self._pace(prev_ms, cur_ms)
+            if cur_ms is not None:
+                prev_ms = cur_ms
+            yield tick
+            if self._control is not None:
+                self._control.reached_seek(cur_ms)
 
     async def _pace(self, prev_ms: int | None, cur_ms: int | None) -> None:
         """按配置节奏 sleep；快进（seeking）时不 sleep（极速）。与 CSV 回放一致。"""

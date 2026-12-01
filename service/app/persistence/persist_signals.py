@@ -1,12 +1,14 @@
-"""信号落盘：把共享内存读出的信号（K线/封板）写入 SQLite 不可变状态表。
+"""信号落盘：把共享内存读出的封板信号写入 SQLite 不可变状态表。
 
 复用 Phase 0 的 immutable.db 表结构（见 schema.py）：
-- K线信号 → kline_bar 表
-- 封板事件 → seal_event 表
+- 封板事件 → seal_event 表（不可变事件）
+- 封板最新状态 → stock_status 表（可变，前端读）
 
 信号格式（Rust SignalData JSON）：
-- K线:  {"name":"kline_1min","symbol":"600000.SH","ts":ns,"values":[[value,close],[open,..],[high,..],[low,..],[volume,..]]}
 - 封板: {"name":"seal","symbol":"600000.SH","ts":ns,"values":[[value,event_code],[first_seal_time,..],[zhaban_count,..],[is_one_word,..]]}
+
+注：K 线信号（`kline_1min`）已停用（见 docs/plan_remove_quote_ingest.md Step 1），
+`kline_bar` 表保留历史数据但不再写入。
 """
 
 import logging
@@ -42,20 +44,14 @@ def persist_signals(
     signals: list[dict],
     trade_date: str,
     db_path: Optional[str] = None,
-    *,
-    persist_kline: bool = True,
 ) -> dict:
-    """把信号落盘到 SQLite，返回统计 {kline: n, seal: n}。
-
-    ``persist_kline=False`` 时跳过 ``kline_bar`` 落库（回放模式：历史 K 线服务内无读者，
-    且会覆盖 live 当日已落好的数据）；``seal_event`` / ``stock_status`` 始终落库。
-    """
+    """把封板信号落盘到 SQLite，返回统计 ``{seal: n}``。"""
     # 默认库路径优先取环境变量 IMMUTABLE_DB（与 persist_bootstrap/persist_strategy 一致），
     # 否则 dev/多实例会把信号写进生产库（或就地因无权限而失败）。
     db_path = db_path or os.getenv("IMMUTABLE_DB", "/nas/qsg_monitor/state/immutable.db")
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=30)
-    stats = {"kline": 0, "seal": 0}
+    stats = {"seal": 0}
     try:
         for sig in signals:
             name = sig.get("name", "")
@@ -63,28 +59,7 @@ def persist_signals(
             ts = sig.get("ts", 0)
             vals = _values_map(sig)
 
-            if name == "kline_1min":
-                if not persist_kline:
-                    continue  # 回放：跳过 K 线落库（见 persist_kline 说明）
-                conn.execute(
-                    "INSERT OR REPLACE INTO kline_bar "
-                    "(trade_date, ts_code, timeframe, bar_time, open, high, low, close, volume) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        trade_date,
-                        symbol,
-                        "1min",
-                        ns_to_time(ts),
-                        vals.get("open", 0.0),
-                        vals.get("high", 0.0),
-                        vals.get("low", 0.0),
-                        vals.get("value", 0.0),  # value 字段是 close
-                        vals.get("volume", 0.0),
-                    ),
-                )
-                stats["kline"] += 1
-
-            elif name == "seal":
+            if name == "seal":
                 event_code = vals.get("value", 0.0)
                 zhaban = int(vals.get("zhaban_count", 0.0))
                 is_one_word = int(vals.get("is_one_word", 0.0))
@@ -157,5 +132,5 @@ def persist_signals(
         conn.commit()
     finally:
         conn.close()
-    logger.info("persist signals: kline=%d seal=%d", stats["kline"], stats["seal"])
+    logger.info("persist signals: seal=%d", stats["seal"])
     return stats

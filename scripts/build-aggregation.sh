@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────
-# build-aggregation.sh  ·  本地构建聚合层（quote-ingest + 信号 .so）
+# build-aggregation.sh  ·  本地构建聚合层（quote-ingest + 因子宿主）
+#   注：K 线/封板信号 .so 均已停用（封板判定内置进 quote-ingest），不再产出信号 .so
 #
 # 为什么需要这个脚本：qsg-aggregation 的 Cargo.toml 里是相对路径依赖，
 # 要求三棵树并排存在：
@@ -82,9 +83,7 @@ echo ""
 echo "✓ 产物（与 service/.env.dev 的 QUOTE_INGEST_BIN/QSG_SIGNAL_LIVE_BIN/SIGNALS 对应）："
 ls -lh "$TARGET_DIR/release/quote-ingest" \
        "$TARGET_DIR/release/market-ingest" \
-       "$TARGET_DIR/release/qsg-signal-live" \
-       "$TARGET_DIR/release/libkline_signal.so" \
-       "$TARGET_DIR/release/libseal_signal.so"
+       "$TARGET_DIR/release/qsg-signal-live"
 
 # ── 5. 因子宿主 ──────────────────────────────
 # 单进程合并后 qsg-signal-live 由本 workspace 的 factor-live crate 构建
@@ -93,5 +92,5 @@ ls -lh "$TARGET_DIR/release/quote-ingest" \
 # 因子 .so（lib{n}_signal.so）仍由 hlib_rs 构建，见 .env.dev 的 QSG_SIGNAL_LIVE_SIGNALS。
 
 echo "重启后端即可自动拉起两条链路："
-echo "  链路一 quote-ingest（封板/K线）· 链路二 qsg-signal-live（单进程因子）"
+echo "  链路一 quote-ingest（封板/K线信号已停用，只剩 seal）· 链路二 qsg-signal-live（单进程因子）"
 echo "  kill \$(cat $REPO_ROOT/logs/backend.pid)  # 再按 scripts/start-dev.sh 方式启动"

@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import groups, prev_pool, sources
+from . import groups, prev_pool, sources, value_cache
 from .exclusions import (  # noqa: F401 - re-export：保持 `_snapshot_common.is_excluded` 等旧导入路径可用
     delisting_codes,
     derive_exclusions,
@@ -82,13 +82,13 @@ AUCTION_LATE_MIN_SEAL_PROB = float(
 INTRADAY_TABLES: frozenset[str] = frozenset(
     {"first_board_intraday_snapshot", "consecutive_intraday_snapshot"}
 )
-INTRADAY_MIN_SEAL_PROB = float(os.getenv("BOARD_INTRADAY_MIN_SEAL_PROB", "0.82"))
+INTRADAY_MIN_SEAL_PROB = float(os.getenv("BOARD_INTRADAY_MIN_SEAL_PROB", "0.86"))
 
 # 盘中表「分数驱动」入池（与触板通道并存，只增不删）：
-#   相对涨幅 >= ADMIT_LIMIT_RATIO × 涨停幅度（10% 板→7%，与竞价表同一口径）
-#   且 seal_prob >= ADMIT_SEAL_PROB（默认 0.8，来自准入主模型）
-ADMIT_LIMIT_RATIO = float(os.getenv("BOARD_ADMIT_LIMIT_RATIO", "0.7"))
-ADMIT_SEAL_PROB = float(os.getenv("BOARD_INTRADAY_ADMIT_SEAL_PROB", "0.8"))
+#   距涨停价 <= ADMIT_LIMIT_DISTANCE（默认 3%，以涨停价为基准：price >= 涨停价 × 0.97）
+#   且 seal_prob >= ADMIT_SEAL_PROB（默认 0.86，来自准入主模型）
+ADMIT_LIMIT_DISTANCE = float(os.getenv("BOARD_INTRADAY_ADMIT_LIMIT_DISTANCE", "0.03"))
+ADMIT_SEAL_PROB = float(os.getenv("BOARD_INTRADAY_ADMIT_SEAL_PROB", "0.86"))
 
 
 # 固定来源表（用户策略）不走口径：表里有什么就展示什么（写入链路待接口），无封板概率门槛。
@@ -397,13 +397,30 @@ def relative_gain_ok(
     upper_limit: float | None,
     ratio_threshold: float,
 ) -> bool:
-    """相对涨幅是否达到涨停幅度的 ``ratio_threshold``（任意门槛，见两个调用点）。"""
+    """相对涨幅是否达到涨停幅度的 ``ratio_threshold``（见 ``auction_pool_relative_gain_ok``）。"""
     if eff_price is None or pre_close is None or upper_limit is None:
         return False
     if eff_price <= 0 or pre_close <= 0 or upper_limit <= pre_close:
         return False
     ratio = (eff_price - pre_close) / (upper_limit - pre_close)
     return ratio >= ratio_threshold - 1e-9
+
+
+def within_limit_distance(
+    price: float | None,
+    upper_limit: float | None,
+    distance: float,
+) -> bool:
+    """最新价距涨停价是否在 ``distance`` 以内（以涨停价为基准，含等号）。
+
+    ``price >= upper_limit × (1 - distance)``，如 3% → ``price >= 涨停价 × 0.97``。
+    用于盘中表「分数驱动」入池与 Runner 池外候选集（两处必须同口径）。
+    """
+    if price is None or upper_limit is None:
+        return False
+    if price <= 0 or upper_limit <= 0:
+        return False
+    return price >= upper_limit * (1.0 - distance) - 1e-9
 
 
 def auction_pool_relative_gain_ok(
@@ -526,15 +543,15 @@ def write_intraday_snapshot(
     eligible: Any,
     align_price: bool = False,
     seal_probs: Mapping[str, float] | None = None,
-    admit_ratio: float | None = None,
+    admit_distance: float | None = None,
     admit_seal_prob: float | None = None,
 ) -> int:
     """盘中类快照表写入（实时视图，**只增不删**）。
 
     入池有两条通道（取并集）：
     1. **触板**：`>=09:30` 且 `price >= 涨停价`；
-    2. **分数驱动**：相对涨幅 `>= admit_ratio × 涨停幅度`（默认 0.7）**且**
-       `seal_probs[ts_code] >= admit_seal_prob`（默认 0.8）—— 用于把「预测将封板」
+    2. **分数驱动**：距涨停价 `<= admit_distance`（默认 3%，即 `price >= 涨停价×0.97`）**且**
+       `seal_probs[ts_code] >= admit_seal_prob`（默认 0.86）—— 用于把「预测将封板」
        的票提前放进看板；`seal_probs` 为空时该通道不生效。
     入池后**只增不删**（分数/涨幅回落都不移出）。
 
@@ -549,7 +566,7 @@ def write_intraday_snapshot(
         conn = batch.conn
         existing = batch.existing(table)
         end_ns = AUCTION_END_NS
-        ratio_th = ADMIT_LIMIT_RATIO if admit_ratio is None else admit_ratio
+        dist_th = ADMIT_LIMIT_DISTANCE if admit_distance is None else admit_distance
         seal_th = ADMIT_SEAL_PROB if admit_seal_prob is None else admit_seal_prob
         for ts_code, tick_ns, price, pre_close, amount, bid_p1, _bid_v1, upper_limit, pct in batch.rows:
             if tick_ns < end_ns:
@@ -565,13 +582,13 @@ def write_intraday_snapshot(
                 and price >= upper_limit
                 and is_eligible
             )
-            # 通道 2：分数驱动（相对涨幅够高 + 准入模型预测封板）
+            # 通道 2：分数驱动（距涨停价足够近 + 准入模型预测封板）
             if not qualifies and is_eligible and seal_probs:
                 prob = seal_probs.get(ts_code)
                 qualifies = (
                     prob is not None
                     and prob >= seal_th
-                    and relative_gain_ok(price, pre_close, upper_limit, ratio_th)
+                    and within_limit_distance(price, upper_limit, dist_th)
                 )
             if not known and not qualifies:
                 # 名单外且两条通道都不满足：丢弃（榜单外绝大多数票在此结束）
@@ -762,7 +779,7 @@ def min_seal_prob_for(table: str, row_time: Any) -> float:
     """按表类型返回封板概率准入门槛。
 
     - 竞价表（首板竞价/连板竞价）：按首次入池时间分档（0.82 / 0.70）
-    - 盘中表（首板盘中/连板盘中）：固定 ``BOARD_INTRADAY_MIN_SEAL_PROB``（默认 0.82）
+    - 盘中表（首板盘中/连板盘中）：固定 ``BOARD_INTRADAY_MIN_SEAL_PROB``（默认 0.86）
     - 其它表：``BOARD_MIN_SEAL_PROB``（默认 0.75）
     """
     if table in AUCTION_TABLES:
@@ -857,6 +874,15 @@ def build_rows(
     result: list[dict[str, Any]] = []
     for row in rows:
         ts_code = str(row["ts_code"])
+        # 最新价 / 涨幅 / 成交额：内存实时缓存优先（tick 级），miss 才用落库值。
+        # 缓存只服务当前摄入日（见 board/value_cache）：历史日期/刚启动天然 miss。
+        row_price, row_pct_chg, row_amount = value_cache.pick(
+            ts_code,
+            trade_date,
+            number(row["price"]),
+            number(row["pct_chg"]),
+            number(row["amount"]),
+        )
         event = events.get(ts_code, {})
         score = scores.get(ts_code, {})
         model_values = model_scores.get(ts_code, {})
@@ -878,7 +904,6 @@ def build_rows(
             auc = auction.get(ts_code) or {}
             auction_pct = number(auc.get("pct_chg"))
             auction_amount = number(auc.get("amount"))
-        row_pct_chg = number(row["pct_chg"])
         if own_auction and row_pct_chg is None:
             # 竞价窗口内 shm last_price=0 → #6 实时涨幅缺失；按契约 §2 #6 降级用同源的竞价涨幅。
             row_pct_chg = auction_pct
@@ -904,15 +929,15 @@ def build_rows(
                 "score": model_values.get("limit_up_v1.score", score.get("score")),
                 "seal_prob": seal_prob,
                 "model_values": dict(model_values),
-                "amount": number(row["amount"]),
+                "amount": row_amount,
                 "float_mv": (
                     sources.intraday_float_mv(
-                        float_mv.get(ts_code), float_shares.get(ts_code), number(row["price"])
+                        float_mv.get(ts_code), float_shares.get(ts_code), row_price
                     )
                     if intraday_mv
                     else float_mv.get(ts_code)
                 ),
-                "price": number(row["price"]),
+                "price": row_price,
                 "auction_pct": auction_pct,
                 "auction_amount": auction_amount,
                 "hidden": False,

@@ -150,15 +150,15 @@ def load_pool(conn: sqlite3.Connection) -> tuple[str, set[str]]:
 
 
 def admit_candidates(segment: str | None = None) -> set[str]:
-    """相对涨幅 >= `BOARD_ADMIT_LIMIT_RATIO` × 涨停幅度 的票（池外候选）。
+    """距涨停价 <= `ADMIT_LIMIT_DISTANCE`（默认 3%）的票（池外候选）。
 
-    用途：盘中表有「分数驱动」入池通道（相对涨幅 ≥0.7 且 seal_prob ≥0.8），
+    用途：盘中表有「分数驱动」入池通道（距涨停价 ≤3% 且 seal_prob ≥0.86），
     而 Runner 原本只给「池 ∩ 因子段」打分 → 池外票永远没有 seal_prob。
     这里把「接近涨停」的全市场票加进喂模型的输入集，分数由下游入池逻辑消费。
 
     读 shm 快照（与 board 同一份）；段不可用 → 返回空集（不影响原有行为）。
     """
-    from ..board._snapshot_common import ADMIT_LIMIT_RATIO, relative_gain_ok
+    from ..board._snapshot_common import ADMIT_LIMIT_DISTANCE, within_limit_distance
     from ..persistence.snapshot_reader import MarketSnapshotReader
 
     path = (segment or os.getenv(
@@ -177,9 +177,8 @@ def admit_candidates(segment: str | None = None) -> set[str]:
     for code, snap in snapshots.items():
         if not code.endswith((".SH", ".SZ", ".BJ")):
             continue
-        if relative_gain_ok(
-            snap.get("price"), snap.get("pre_close"), snap.get("upper_limit"),
-            ADMIT_LIMIT_RATIO,
+        if within_limit_distance(
+            snap.get("price"), snap.get("upper_limit"), ADMIT_LIMIT_DISTANCE
         ):
             out.add(code)
     return out

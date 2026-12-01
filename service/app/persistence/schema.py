@@ -94,7 +94,7 @@ DDL = [
         first_touch_time TEXT,
         first_seal_time TEXT
     )""",
-    # K线（每根 bar 收盘后追加，不可变）
+    # K线（历史数据保留；写入已停用——见 docs/plan_remove_quote_ingest.md Step 1）
     """CREATE TABLE IF NOT EXISTS kline_bar (
         trade_date TEXT,
         ts_code TEXT,

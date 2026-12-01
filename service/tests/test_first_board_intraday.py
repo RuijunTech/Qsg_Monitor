@@ -163,11 +163,11 @@ def test_intraday_rows_take_auction_columns_from_auction_limit(monkeypatch, tmp_
     assert rows[0]["auction_amount"] == 2.5e7
 
 
-def test_first_board_intraday_uses_080_entry_threshold(monkeypatch, tmp_path):
-    """首板盘中：新进列表要求 seal_prob >= 0.82。"""
+def test_first_board_intraday_uses_086_entry_threshold(monkeypatch, tmp_path):
+    """首板盘中：新进列表要求 seal_prob >= 0.86。"""
     path = _db(monkeypatch, tmp_path)
     monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
-    monkeypatch.setattr(_snapshot_common, "INTRADAY_MIN_SEAL_PROB", 0.82)
+    monkeypatch.setattr(_snapshot_common, "INTRADAY_MIN_SEAL_PROB", 0.86)
 
     first_board_intraday.update_snapshot(
         "20260915",
@@ -176,8 +176,8 @@ def test_first_board_intraday_uses_080_entry_threshold(monkeypatch, tmp_path):
             "600002.SH": _snap(_ns(10, 1), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0),
         },
     )
-    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.81)
-    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.83)
+    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.85)
+    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.87)
 
     rows = first_board_intraday.build_rows("20260915")
     assert {row["row_id"] for row in rows} == {"600002.SH"}

@@ -148,9 +148,15 @@
 `first_board_auction_snapshot` 与 `consecutive_auction_snapshot`。
 旧变量名 `BOARD_FIRST_AUCTION_EARLY_MIN_SEAL_PROB` / `BOARD_FIRST_AUCTION_LATE_MIN_SEAL_PROB` 仍兼容。
 
-**盘中表门槛**：`first_board_intraday_snapshot` / `consecutive_intraday_snapshot` 新进看板要求
-`seal_prob >= BOARD_INTRADAY_MIN_SEAL_PROB`（默认 `0.82`）；latch 仍只拦新进，
-已展示行跌破 `0.82` 由前端「隐藏跌破行」（默认勾选）过滤。
+**盘中表门槛（2026-12-01 统一为 0.86）**：`first_board_intraday_snapshot` / `consecutive_intraday_snapshot`
+新进看板要求 `seal_prob >= BOARD_INTRADAY_MIN_SEAL_PROB`（默认 `0.86`）；latch 仍只拦新进，
+已展示行跌破 `0.86` 由前端「隐藏跌破行」（默认勾选）过滤。
+
+**盘中表「分数驱动」入池（2026-12-01）**：除触板通道外，距涨停价 `<= BOARD_INTRADAY_ADMIT_LIMIT_DISTANCE`
+（默认 `0.03`，以涨停价为基准，即 `price >= 涨停价 × 0.97`）**且**
+`seal_prob >= BOARD_INTRADAY_ADMIT_SEAL_PROB`（默认 `0.86`）的标的也入池；
+入池后只增不删。Runner 池外候选集（`runner/multi.py::admit_candidates`）与该判据同口径，
+否则距涨停 3% 的票永远拿不到 `seal_prob`。
 
 **竞价表 09:30 冻结（2026-11-11）**：首板竞价01 / 连板竞价05 在 09:30 后**冻结展示成员**。
 快照表本身 `>=09:30` 已不再新增行；冻结进一步锁定“09:30 当时可见的 row_id 集合”，
@@ -170,11 +176,10 @@
 `{date}` 占位），进程重启后仍然生效。灰度开关 `BOARD_SEAL_PROB_LATCH=0` 可退回旧行为
 （跌破即隐藏）。
 
-**跌破标记 + 「隐藏跌破行」（2026-11-06，2026-11-11 调整）**：已展示的行若当前 `seal_prob < 0.82`
-（即 `0.70 <= seal_prob < 0.82` 以及 `< 0.70` 都隐藏）
+**跌破标记 + 「隐藏跌破行」（2026-11-06，2026-12-01 调整）**：已展示的行若当前 `seal_prob < 0.86`
 （`frontend/components/board/BoardTable.tsx::FALLEN_SEAL_PROB`），数据仍在库；
 前端工具栏「隐藏跌破行」默认勾选（`board/page.tsx::hideFallen=true`），**仅前端过滤**这些行（库不删），
-表头「N 只」按实际可见行数计（扣除被过滤行）。取消勾选可临时查看（跌破行底色 `#F5E6B8`）；回到 `>= 0.82` 即恢复无标记。
+表头「N 只」按实际可见行数计（扣除被过滤行）。取消勾选可临时查看（跌破行底色 `#F5E6B8`）；回到 `>= 0.86` 即恢复无标记。
 `seal_prob` 缺失不标记。适用于 6 张表（含豁免门槛的翘板/用户策略——有值才判定）。
 原「隐藏空表」（隐藏 0 候选表）逻辑已移除。
 

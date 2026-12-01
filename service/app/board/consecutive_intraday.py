@@ -5,9 +5,10 @@
 数据流：shm 行情快照 ──(0.5s 轮询，`quote/signal_ingest.py::_poll_loop`)──▶
 ``consecutive_intraday_snapshot`` 表 ──▶ ``build_panels`` 只读表。
 
-规则（见 docs/design/board/board-contract.md §6）：**实时视图**——仅 `tick_time >= 09:30` 且
-`price >= 涨停价`（昨日涨停）时该行存在，炸板即 DELETE；无冻结列。写入逻辑见 `_snapshot_common`。
-池判据：`stock_last_limit.is_limit_up == 1`（昨日涨停）∧ 今日曾触板。
+规则（见 docs/design/board/board-contract.md §6）：**实时视图**——`tick_time >= 09:30` 且
+（`price >= 涨停价`（触板通道）或「距涨停价 ≤3% 且 `seal_prob >= 0.86`」（分数驱动通道）），
+且昨日涨停；炸板不删（只增不删）；无冻结列。写入逻辑见 `_snapshot_common`。
+池判据：`stock_last_limit.is_limit_up == 1`（昨日涨停）。
 """
 from __future__ import annotations
 

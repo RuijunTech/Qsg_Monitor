@@ -39,6 +39,7 @@ class StockSnapshot:
     ask_v2:        int   = 0    # 卖二量
     # 衍生字段（每 tick 更新）
     pct_chg:       float = 0.0  # 实时涨幅 %
+    amount:        float = 0.0  # 累计成交额（元，tick.acc_turover；看板实时列缓存用）
     seal_amount:   float = 0.0  # 封单金额 = bid_p1 × bid_v1（元）
     is_touched:    bool  = False # 今日曾触板（high >= upper_limit）
     is_sealed:     bool  = False # 当前封板（price >= ul AND bid_v1 > 0）
@@ -152,6 +153,7 @@ class TickSnapshotCache:
         snap.ask_p2       = tick.ask_p2
         snap.ask_v2       = av2
         snap.pct_chg      = round(pct_chg, 2)
+        snap.amount       = float(tick.acc_turover or 0.0)
         snap.seal_amount  = seal_amount
         snap.is_touched   = is_touched
         snap.is_sealed    = is_sealed

@@ -51,10 +51,9 @@ function fmtUpdatedAt(value?: string | null): string {
 export default function BoardPage() {
   const [ready, setReady] = useState(false);
   const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true });
-  /** 隐藏「封板概率已跌破 FALLEN_SEAL_PROB（0.77）」的已入板行（仅前端过滤，库不删）；默认勾选。 */
-  // 默认不勾选：新模型（limit_up_v2）的封板概率尚未标定，旧的 0.77 阈值
-  // 会把大部分行静默隐藏。标定完阈值后再改回默认勾选。
-  const [hideFallen, setHideFallen] = useState(false);
+  /** 隐藏「封板概率已跌破 FALLEN_SEAL_PROB（0.86）」的已入板行（仅前端过滤，库不删）；默认勾选。 */
+  // 与后端盘中表入池/展示门槛同为 0.86（2026-12-01 统一口径）。
+  const [hideFallen, setHideFallen] = useState(true);
   // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
   const { data, loading, error } = useBoardPanels(ready);
   const positionAdvice = usePositionAdvice(data?.date);

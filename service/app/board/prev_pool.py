@@ -7,14 +7,14 @@
   - live：`tick.price / tick.pre_close`（`pre_close` 即 D-1 收盘，交易所口径）；
   - 历史/回放：读 D-1 行上的三列；
 - 存储：写在 **D-1 行**，3 列：
-  - ``"close"``：D-1 收盘价（live 取 tick.pre_close；回退取 kline_bar D-1 最后一根 close）
-  - ``next_day_price``：D 最新价（live 每分钟写；回退取 kline_bar D 最后一根 close）
+  - ``"close"``：D-1 收盘价（live 取 tick.pre_close）
+  - ``next_day_price``：D 最新价（live 每分钟写）
   - ``next_day_updated_at``：该价格的时间（`YYYY-MM-DD HH:MM:SS`）
 - live：`close` 从 09:15 首个 tick 写一次；`next_day_price` 从 **09:25** 起每分钟写；
 - 回放：与 live 同一口径——``tick_cache`` 的时间就是回放时钟，同样按分钟把 `close` /
   `next_day_price` 写到 D-1 行（被回放过的历史日因此被补齐）；
-- 历史：读最后落库值；整表没有任何 `next_day_price` 时，允许按 kline_bar 回算
-  （``PREV_POOL_KL_FALLBACK``，默认开；不复权口径）；
+- 历史：读最后落库值；覆盖率不足时回落 Tushare ``daily``（`PREV_POOL_DAILY_FALLBACK`）；
+  （K 线回退已停用，见 docs/plan_remove_quote_ingest.md Step 1）
 - 停牌/无 tick：剔除出均值；无有效样本 → ``None``（前端显示 ``-``）。
 
 本模块只服务看板 6 张策略表（不含 ``user_strategy`` / ``news_supplement``）。
@@ -51,7 +51,7 @@ _AUCTION_START = "09:15:00"
 _PRICE_START = "09:25:00"
 
 _CACHE_TTL_S = 60.0
-# 历史日期不会再变：缓存 1 小时，避免回放每 60s 重算一次 kline 回退。
+# 历史日期不会再变：缓存 1 小时，避免回放每 60s 重算一次回退。
 _HIST_TTL_STATIC = 3600.0
 _CACHE_MAX = 8
 
@@ -59,8 +59,6 @@ _lock = threading.RLock()
 _prev_cache: dict[str, str] = {}
 _pool_cache: dict[tuple[str, str], tuple[str, ...]] = {}
 _hist_cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
-# (trade_date, ts_code) → (close, bar_time)：kline 最后一根 bar 的缓存（历史日静态）。
-_bars_cache: dict[tuple[str, str], tuple[float, str]] = {}
 # trade_date → {ts_code: (close, pre_close)}（Tushare daily，历史回退用）
 _daily_cache: dict[str, tuple[float, dict[str, tuple[float, float]]]] = {}
 _last_persist: dict[tuple[str, str], str] = {}
@@ -77,15 +75,6 @@ def _today() -> str:
     return _now().strftime("%Y%m%d")
 
 
-def _fallback_enabled() -> bool:
-    return os.getenv("PREV_POOL_KL_FALLBACK", "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
-
-
 def _daily_enabled() -> bool:
     return os.getenv("PREV_POOL_DAILY_FALLBACK", "1").strip().lower() not in {
         "0",
@@ -96,7 +85,7 @@ def _daily_enabled() -> bool:
 
 
 # 库存值最低覆盖率：低于该比例视为残缺样本（如 live 只吃到尾部 tick 时写过 12/88），
-# 不拿它算均值，整表交给 kline 回退。设 0 可关闭该保护。
+# 不拿它算均值，改用 Tushare daily 回退。设 0 可关闭该保护。
 MIN_STORED_COVERAGE = 0.8
 
 
@@ -120,7 +109,7 @@ def _iso(date: str, hms: str) -> str:
 
 
 def prev_trade_date(trade_date: str) -> str:
-    """D-1 交易日（进程内缓存）；Tushare 日历优先，失败回退本地 kline_bar。"""
+    """D-1 交易日（进程内缓存）；优先 Tushare 日历。"""
     with _lock:
         cached = _prev_cache.get(trade_date)
     if cached is not None:
@@ -131,20 +120,8 @@ def prev_trade_date(trade_date: str) -> str:
         from ..market.context import prev_trade_date as resolve
 
         prev = resolve(trade_date) or ""
-    except Exception as exc:  # noqa: BLE001 - 日历失败时回退本地
+    except Exception as exc:  # noqa: BLE001 - 日历失败只能返回空（调用方按无数据）
         logger.warning("prev_pool: 解析 %s 的上一交易日失败 (%s)", trade_date, exc)
-
-    if not prev:
-        try:
-            with _connect() as conn:
-                row = conn.execute(
-                    "SELECT MAX(trade_date) FROM kline_bar "
-                    "WHERE timeframe = '1min' AND trade_date < ?",
-                    (trade_date,),
-                ).fetchone()
-            prev = str(row[0]) if row and row[0] else ""
-        except sqlite3.Error:
-            prev = ""
 
     with _lock:
         if len(_prev_cache) >= _CACHE_MAX:
@@ -411,7 +388,7 @@ def _stored_metrics(prev_date: str, table_id: str) -> dict[str, Any] | None:
 
     has_stored = any(row[1] is not None for row in rows)
     if not has_stored:
-        return None  # 交给 kline 回退
+        return None  # 交给 daily 回退
 
     values: list[float] = []
     last = ""
@@ -428,7 +405,7 @@ def _stored_metrics(prev_date: str, table_id: str) -> dict[str, Any] | None:
     n_pool = len(rows)
     if n_pool and len(values) / n_pool < MIN_STORED_COVERAGE:
         logger.info(
-            "prev_pool: %s 库存值覆盖率 %d/%d 低于 %.2f，改用 kline 回退",
+            "prev_pool: %s 库存值覆盖率 %d/%d 低于 %.2f，改用 daily 回退",
             table_id,
             len(values),
             n_pool,
@@ -440,47 +417,6 @@ def _stored_metrics(prev_date: str, table_id: str) -> dict[str, Any] | None:
         "updated_at": last or None,
         "source": "stored",
     }
-
-
-def _last_bars(trade_date: str, codes: tuple[str, ...]) -> dict[str, tuple[float, str]]:
-    """每只股票当天最后一根 1min bar 的 (close, bar_time)。
-
-    用 ``_bars_cache`` 按 ``(trade_date, ts_code)`` 缓存；缺失的代码一次 SQL 取全部 bar
-    再在 Python 里取 max，避免 kline 大表 join/窗口排序。
-    """
-    if not codes:
-        return {}
-    with _lock:
-        cached = {c: _bars_cache[(trade_date, c)] for c in codes if (trade_date, c) in _bars_cache}
-    missing = [c for c in codes if (trade_date, c) not in cached]
-    if missing:
-        placeholders = ",".join("?" for _ in missing)
-        try:
-            with _connect() as conn:
-                rows = conn.execute(
-                    f"SELECT ts_code, bar_time, close FROM kline_bar "
-                    f"WHERE trade_date = ? AND timeframe = '1min' "
-                    f"AND ts_code IN ({placeholders})",
-                    (trade_date, *missing),
-                ).fetchall()
-        except sqlite3.Error as exc:
-            logger.warning("prev_pool: 读取 %s kline 失败 (%s)", trade_date, exc)
-            rows = []
-        fresh: dict[str, tuple[float, str]] = {}
-        for code, bar_time, close in rows:
-            try:
-                value = (float(close), str(bar_time))
-            except (TypeError, ValueError):
-                continue
-            key = str(code)
-            current = fresh.get(key)
-            if current is None or value[1] > current[1]:
-                fresh[key] = value
-        with _lock:
-            for code, value in fresh.items():
-                _bars_cache[(trade_date, code)] = value
-        cached.update(fresh)
-    return cached
 
 
 def _daily_map(trade_date: str) -> dict[str, tuple[float, float]]:
@@ -503,7 +439,7 @@ def _daily_map(trade_date: str) -> dict[str, tuple[float, float]]:
                 continue
             if code and close > 0 and pre > 0:
                 data[code] = (close, pre)
-    except Exception as exc:  # noqa: BLE001 - 网络失败交给 kline 回退
+    except Exception as exc:  # noqa: BLE001 - 网络失败当作无数据（前端显示 "-"）
         logger.warning("prev_pool: 读取 %s daily 失败 (%s)", trade_date, exc)
     ttl = _CACHE_TTL_S if trade_date == _today() else _HIST_TTL_STATIC
     with _lock:
@@ -532,42 +468,6 @@ def _daily_metrics(trade_date: str, table_id: str, prev_date: str) -> dict[str, 
         "avg_pct": round(sum(values) / len(values), 2),
         "updated_at": _iso(trade_date, "15:00:00"),
         "source": "daily",
-    }
-
-
-def _kline_metrics(trade_date: str, table_id: str, prev_date: str) -> dict[str, Any] | None:
-    """回退：整表无库存值时，用 kline_bar 两日最后一根 bar 现算（不复权口径）。"""
-    if not _fallback_enabled():
-        return None
-    codes = pool_codes(table_id, prev_date)
-    if not codes:
-        return None
-    prev_bars = _last_bars(prev_date, codes)
-    day_bars = _last_bars(trade_date, codes)
-    if not prev_bars or not day_bars:
-        return None
-
-    values: list[float] = []
-    last = ""
-    for code in codes:
-        prev_bar = prev_bars.get(code)
-        day_bar = day_bars.get(code)
-        if not prev_bar or not day_bar:
-            continue
-        prev_close, _ = prev_bar
-        day_close, day_time = day_bar
-        if prev_close <= 0 or day_close <= 0:
-            continue
-        values.append((day_close - prev_close) / prev_close * 100.0)
-        stamp = _iso(trade_date, day_time)
-        if stamp > last:
-            last = stamp
-    if not values:
-        return None
-    return {
-        "avg_pct": round(sum(values) / len(values), 2),
-        "updated_at": last or None,
-        "source": "kline",
     }
 
 
@@ -622,7 +522,7 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
         if cached is not None:
             return dict(cached)
         # tick 口径没有有效样本（未到 09:25 / 当天启动较晚 / 盘后重启）：
-        # 回落已落库值 → kline，而不是直接把表头显示成 "-"。
+        # 回落已落库值 → Tushare daily，而不是直接把表头显示成 "-"。
         if not _replay_clock_ok():
             return None
         stored = _stored_metrics(prev_date, table_id)
@@ -631,8 +531,6 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
         daily = _daily_metrics(trade_date, table_id, prev_date)
         if daily is not None:
             return daily
-        # live 不再做重 kline 回退（kline 全表扫描首次可能数秒，避免卡看板）；
-        # 历史日期才走 kline 兜底。
         return None
 
     if not _replay_clock_ok():
@@ -648,8 +546,6 @@ def metrics(trade_date: str, table_id: str) -> dict[str, Any] | None:
     result = _stored_metrics(prev_date, table_id)
     if result is None:
         result = _daily_metrics(trade_date, table_id, prev_date)
-    if result is None:
-        result = _kline_metrics(trade_date, table_id, prev_date)
 
     ttl = _CACHE_TTL_S if trade_date == _today() else _HIST_TTL_STATIC
     with _lock:
@@ -677,7 +573,6 @@ def clear_cache() -> None:
         _prev_cache.clear()
         _pool_cache.clear()
         _hist_cache.clear()
-        _bars_cache.clear()
         _daily_cache.clear()
         _last_persist.clear()
         _live_latest.clear()

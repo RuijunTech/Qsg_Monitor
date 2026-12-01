@@ -12,6 +12,11 @@
 **链路三（进程内打分）**：`factor_store` 最新因子 → 本地解压的 `limit_up` 模型
 → `strategy_score`。不再启动独立打分进程，也不再使用历史 zipapp 发布件。
 
+**tick 出口（原 `quote_live` 进程）**：因子宿主读线程按 `quote_live` 的 JSONL
+协议把原始 tick 写到 stdout，本管理器抽到有界队列供 `QuoteControl` 消费（取代
+此前"quote_live 与因子链各读一遍 MDBX"）。见
+`docs/plan_merge_quote_live_into_host.md`。
+
 前两条子进程链路彼此独立降级；打分只依赖第二条的 `factor_store` 与本地模型，
 也可独立降级。支持 live（实时跟随）与 replay（回放后退出）两种模式。
 """
@@ -51,16 +56,20 @@ from .gate import (
 logger = logging.getLogger(__name__)
 
 # ── 链路一：quote-ingest（既有）─────────────────────────────────────────────
+# 注：K 线信号已停用（Step 1）；封板判定已内置进 quote-ingest，不再加载任何 .so（Step 2）。
 QUOTE_INGEST_BIN = os.getenv(
     "QUOTE_INGEST_BIN",
     "/home/huajun/ai_projects/qsg-aggregation/target/release/quote-ingest",
 )
-QUOTE_INGEST_SIGNALS = os.getenv(
-    "QUOTE_INGEST_SIGNALS",
-    "/home/huajun/ai_projects/qsg-aggregation/target/release/libkline_signal.so,"
-    "/home/huajun/ai_projects/qsg-aggregation/target/release/libseal_signal.so",
-)
 QUOTE_INGEST_SEGMENT = os.getenv("QUOTE_INGEST_SEGMENT", "/dev/shm/qsg_aggregation")
+# 是否由本服务自动拉起 quote-ingest（默认 1=拉起）。
+# 置 0 = 进程由外部/运维单独管理（快照段与 seal 事件段需由外部写入方提供）。
+QUOTE_INGEST_AUTOSTART = os.getenv("QUOTE_INGEST_AUTOSTART", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
 MDBX_ROOT = os.getenv("QUOTE_MDBX_ROOT", "/srv/quote/data")
 # quote-ingest 的 MDBX 消费游标目录（对应 Rust quote-ingest 的 CURSOR_DIR）
 QUOTE_INGEST_CURSOR_DIR = os.getenv(
@@ -69,18 +78,11 @@ QUOTE_INGEST_CURSOR_DIR = os.getenv(
 # 信号轮询间隔（秒）
 POLL_INTERVAL = float(os.getenv("QUOTE_INGEST_POLL", "0.5"))
 
-# kline_bar 落库开关：默认跟随模式（live 写、replay 跳过），QSG_PERSIST_KLINE 可强制覆盖。
-# 回放跳过原因：历史 K 线服务内无读者，且会覆盖 live 当日已落好的数据；live 是 RDS 上游，必须写。
-QSG_PERSIST_KLINE = os.getenv("QSG_PERSIST_KLINE", "").strip().lower()
+# 看板 6 张快照表的落库周期（秒）。展示值由 board/value_cache 实时供给（tick 级），
+# 这里只决定「多久持久化一次」：5s 一拍，落库成功后清空缓存（下一拍 miss 回落库值）。
+QSG_BOARD_WRITE_S = float(os.getenv("BOARD_SNAPSHOT_WRITE_S", "5"))
 
-
-def _resolve_persist_kline(mode: str) -> bool:
-    """是否把 kline_bar 落库：env 覆盖优先，否则 live=True / replay=False。"""
-    if QSG_PERSIST_KLINE in ("1", "true", "yes", "on"):
-        return True
-    if QSG_PERSIST_KLINE in ("0", "false", "no", "off"):
-        return False
-    return mode == "live"
+# 注：K 线信号（`kline_1min` / `kline_bar` 落库）已停用，见 docs/plan_remove_quote_ingest.md Step 1。
 
 # ── 链路二：qsg-signal-live（单进程因子链路，见 qsg-aggregation
 #    docs/plan_factor_chain_single_process.md）───────────────────────────────
@@ -187,6 +189,19 @@ QSG_FACTOR_SLOT_SIZE = int(os.getenv("QSG_FACTOR_SLOT_SIZE", "0"))
 # 第二条因子链的槽位（两套信号集的 payload 体量差很远，不共用一个值）。
 QSG_FACTOR_SLOTS_LIVE = int(os.getenv("QSG_FACTOR_SLOTS_LIVE", "0"))
 QSG_FACTOR_SLOT_SIZE_LIVE = int(os.getenv("QSG_FACTOR_SLOT_SIZE_LIVE", "0"))
+
+# ── tick 出口（原 quote_live 进程，现由因子宿主 stdout 提供）───────────────
+# 见 docs/plan_merge_quote_live_into_host.md。哪个因子链负责输出：
+#   auto     = 有第二因子链（live 11 支）就用它，否则用主链
+#   primary  = 主链（QSG_SIGNAL_LIVE_SIGNALS / QSG_FACTOR_SEGMENT）
+#   live     = 第二因子链（QSG_SIGNAL_LIVE_SIGNALS_LIVE / QSG_FACTOR_SEGMENT_LIVE）
+QSG_TICK_CHAIN = (os.getenv("QSG_TICK_CHAIN", "auto").strip().lower() or "auto")
+# tick 行队列容量（行）。满 = 反压到宿主读线程（不丢 tick）。
+QSG_TICK_QUEUE_MAX = int(os.getenv("QSG_TICK_QUEUE_MAX", "20000"))
+# 是否续读 tick 游标（默认关 = 决策 2 的全天快进；打开后盘中重启跳过历史）。
+QSG_TICK_RESUME = os.getenv("QSG_TICK_RESUME", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
 
 
 def _slot_args(slots: int, slot_size: int) -> list[str]:
@@ -328,7 +343,6 @@ class SignalIngestManager:
         self._score_model_error = ""
         self._score_failed_count = 0
         self._score_last_success_at: float | None = None
-        self._signals = [s.strip() for s in QUOTE_INGEST_SIGNALS.split(",") if s.strip()]
         # 因子信号：目录 → 启动时扫目录（无位置依赖）；兼容旧的逗号串配置。
         try:
             self._factor_signals = resolve_signal_paths(
@@ -340,8 +354,8 @@ class SignalIngestManager:
         self._mode = "live"  # 当前模式（供前端查询）
         self._date = ""      # 当前交易日（落 SQLite 用）
         self._last_board_tick = -1  # 上次看板快照写入时的 tick_count（不变=无新行情）
+        self._last_board_write = 0.0  # 上次看板落库时刻（monotonic，按 QSG_BOARD_WRITE_S 节流）
         self._speed = 0.0    # 回放倍速（0=极速；仅链路一支持）
-        self._persist_kline = True  # kline_bar 是否落库（start() 按模式解析）
         self._paused = False  # 暂停状态（SIGSTOP/SIGCONT）
         self._degraded = ""   # 非空 = 链路一降级原因（如二进制缺失）
         self._factor_degraded = ""  # 非空 = 链路二降级原因
@@ -384,6 +398,11 @@ class SignalIngestManager:
         self._factor_live_restarts: list[float] = []
         self._factor_live_next_retry = 0.0
         self._factor_live_tail = StderrTail()
+        # ── tick 出口（quote_live 协议；见 docs/plan_merge_quote_live_into_host.md）──
+        self._tick_queue: asyncio.Queue | None = None
+        self._tick_drain: asyncio.Task | None = None
+        self._tick_owner = ""          # "primary" | "live" | ""（本期由哪条链输出）
+        self._tick_out_enabled = True  # CSV 回放等场景不需要 stdout tick 流
 
     # ── 对外状态 ────────────────────────────────────────────────
     @property
@@ -449,6 +468,99 @@ class SignalIngestManager:
     def score_degraded(self) -> str:
         """链路三跳过/降级原因；空串表示正常。"""
         return self._score_degraded
+
+    # ── tick 出口（quote_live 协议）────────────────────────────
+    # 见 docs/plan_merge_quote_live_into_host.md：因子宿主读线程把原始 tick 按
+    # quote_live 的 JSONL 协议写到 stdout；本管理器抽到有界队列，供 QuoteControl
+    # 单一订阅者消费（满 = 反压到读线程，不丢 tick）。
+
+    def _new_tick_queue(self) -> asyncio.Queue:
+        return asyncio.Queue(maxsize=QSG_TICK_QUEUE_MAX)
+
+    def _reset_tick_feed(self) -> None:
+        """换模式/停止：唤醒旧订阅者（None），并换一个新队列。
+
+        旧队列里残留的行不能泄漏到新模式（例如 live→replay 时旧 tick 混进来）。
+        """
+        old = self._tick_queue
+        self._tick_queue = self._new_tick_queue()
+        if old is not None:
+            try:
+                old.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+    async def subscribe_ticks(self):
+        """订阅宿主 stdout 的 tick JSONL（单订阅者：QuoteControl）。
+
+        换模式/停止时队列被换新 → 旧订阅者收到 None 结束；宿主崩溃重启时
+        队列不变，订阅自动续上（重启后从当日第一条重放，见决策 2）。
+        """
+        q = self._tick_queue
+        if q is None:
+            q = self._new_tick_queue()
+            self._tick_queue = q
+        while True:
+            line = await q.get()
+            if line is None:
+                return
+            yield line
+
+    async def _drain_tick_stdout(self, proc: asyncio.subprocess.Process, tag: str) -> None:
+        """把宿主 stdout 的 tick 行抽进队列；队列满则等待（背压 → 宿主停读）。"""
+        q = self._tick_queue
+        if q is None or proc.stdout is None:
+            return
+        n = 0
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                if not line.strip():
+                    continue
+                while True:
+                    try:
+                        q.put_nowait(line)
+                        break
+                    except asyncio.QueueFull:
+                        # 背压：等消费者。停止/换模式由 stop() 取消本任务，
+                        # 不能按 _active 提前返回（启动窗口里 _active 还是 False）。
+                        await asyncio.sleep(0.005)
+                n += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("signal ingest: tick 出口读取失败(%s): %s", tag, exc)
+        finally:
+            logger.info("signal ingest: tick 出口结束（%s，%d 行）", tag, n)
+
+    def _start_tick_drain(self, proc: asyncio.subprocess.Process, tag: str) -> None:
+        if self._tick_drain is not None and not self._tick_drain.done():
+            self._tick_drain.cancel()
+        self._tick_drain = asyncio.create_task(self._drain_tick_stdout(proc, tag))
+
+    def _resolve_tick_owner(self) -> str:
+        """本期由哪条因子链输出 tick：explicit > 有第二链用第二链 > 主链。"""
+        if QSG_TICK_CHAIN in ("primary", "live"):
+            return QSG_TICK_CHAIN
+        return "live" if (self._factor_live and self._factor_live_ready()) else "primary"
+
+    def _tick_out_args(self, chain: str) -> list[str]:
+        """给指定链拼 `--tick-out` 参数（仅当它被选为 tick 出口）。"""
+        if not self._tick_out_enabled or self._tick_owner != chain:
+            return []
+        args = ["--tick-out"]
+        if QSG_TICK_RESUME:
+            # 兜底开关：盘中重启跳过历史（默认走决策 2 的全天快进）。
+            try:
+                from .mdbx_source import MdbxCursorStore
+
+                start = MdbxCursorStore().load(self._date)
+            except Exception:  # noqa: BLE001
+                start = 1
+            args += ["--tick-out-start", str(max(1, start))]
+        return args
 
     # ── 就绪检查 ────────────────────────────────────────────────
     def _log_factor_signals(self) -> None:
@@ -541,10 +653,7 @@ class SignalIngestManager:
     def _build_cmd(self, mode: str, date: str, speed: float = 0.0) -> list[str]:
         """构建 quote-ingest 启动命令。"""
         db_dir = os.path.join(MDBX_ROOT, date or self._today())
-        cmd = [QUOTE_INGEST_BIN, db_dir]
-        for so in self._signals:
-            cmd += ["--signal", so]
-        cmd += ["--segment", QUOTE_INGEST_SEGMENT]
+        cmd = [QUOTE_INGEST_BIN, db_dir, "--segment", QUOTE_INGEST_SEGMENT]
         if mode == "replay":
             # 回放可用 QSG_REPLAY_START_RECV_IDX 跳段（如直接从 09:15 开始）；
             # 空值 = 从当日第一条。
@@ -606,6 +715,7 @@ class SignalIngestManager:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
             cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
+        cmd += self._tick_out_args("primary")
         return cmd
 
     def _build_factor_cmd_live(self, mode: str) -> list[str]:
@@ -652,6 +762,7 @@ class SignalIngestManager:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
             cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
+        cmd += self._tick_out_args("live")
         return cmd
 
     # ── 游标 / 段清理 ──────────────────────────────────────────
@@ -694,12 +805,24 @@ class SignalIngestManager:
             pass
 
     # ── 启动 / 停止 ────────────────────────────────────────────
-    async def start(self, mode: str, date: str = "", speed: float = 0.0) -> None:
-        """启动两条链路（各自独立降级）+ 共享内存轮询。"""
+    async def start(
+        self,
+        mode: str,
+        date: str = "",
+        speed: float = 0.0,
+        tick_out: bool = True,
+    ) -> None:
+        """启动两条链路（各自独立降级）+ 共享内存轮询。
+
+        ``tick_out``：是否让因子宿主输出 tick JSONL（CSV 回放等不需要 tick 流的
+        场景置 False，避免 stdout 无人读取把宿主读线程堵住）。
+        """
         await self.stop()
         self._mode = mode
-        self._persist_kline = _resolve_persist_kline(mode)
         self._date = date or self._today()
+        self._tick_out_enabled = tick_out
+        # 新会话：换新队列，结束上一会话的订阅者（旧 tick 不泄漏到新模式）。
+        self._reset_tick_feed()
         self._write_trade_date_hint(self._date)
         self._speed = speed
         self._paused = False
@@ -797,7 +920,7 @@ class SignalIngestManager:
 
     def _mark_unavailable_links(self) -> None:
         """门闩等待期间先把「静态不可用」的链路标出来（与 _launch 口径一致）。"""
-        if not self._binary_ready():
+        if QUOTE_INGEST_AUTOSTART and not self._binary_ready():
             self._degraded = f"quote-ingest 不可用: {QUOTE_INGEST_BIN}"
             logger.warning("signal ingest: %s，封板/K线链路降级", self._degraded)
         if not self._factor_binary_ready():
@@ -864,13 +987,26 @@ class SignalIngestManager:
         # 传进来的 date 可能是空（live 由日历解析）——统一落到已解析的 self._date，
         # 避免 cmd 里的 db 目录与 self._date 不一致（曾踩过：库里日期差一天）。
         date = date or self._date or self._today()
+        # tick 出口归属（原 quote_live 的职责）：每次启动/切换重新解析。
+        self._tick_owner = self._resolve_tick_owner() if self._tick_out_enabled else ""
+        if self._tick_owner:
+            logger.info("signal ingest: tick 出口由 %s 链提供（--tick-out）", self._tick_owner)
+        else:
+            logger.info("signal ingest: tick 出口关闭（本模式不需要 tick 流）")
         # Always clear process-local factor state. If the factor host is
         # unavailable, stale frames from the previous live/replay run must not
         # feed ScoreEngine.
         await asyncio.to_thread(clear_factors)
 
-        # 链路一：quote-ingest
-        if self._binary_ready():
+        # 链路一：quote-ingest（可用 QUOTE_INGEST_AUTOSTART=0 交给外部进程管理）
+        if not QUOTE_INGEST_AUTOSTART:
+            logger.info(
+                "signal ingest: quote-ingest 自动启动已关闭（QUOTE_INGEST_AUTOSTART=0）；"
+                "快照段 %s 与 seal 事件段 %s 需由外部进程写入",
+                f"{QUOTE_INGEST_SEGMENT}_snapshot",
+                QUOTE_INGEST_SEGMENT,
+            )
+        elif self._binary_ready():
             await self._spawn_quote_ingest(mode, date, speed)
             started = True
         else:
@@ -950,6 +1086,8 @@ class SignalIngestManager:
             start_new_session=True,  # 独立会话，退出时整组回收
         )
         asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live", self._factor_tail))
+        if self._tick_out_enabled and self._tick_owner == "primary":
+            self._start_tick_drain(self._factor_proc, "qsg-signal-live")
 
     async def _spawn_factor_live(self, mode: str) -> None:
         """拉起第二条因子链（live 因子集，独立会话）。"""
@@ -969,6 +1107,8 @@ class SignalIngestManager:
                 self._factor_live_proc, "qsg-signal-live(live)", self._factor_live_tail
             )
         )
+        if self._tick_out_enabled and self._tick_owner == "live":
+            self._start_tick_drain(self._factor_live_proc, "qsg-signal-live(live)")
 
     async def _load_score_model(self) -> None:
         """Background-load the model; failure degrades only link three."""
@@ -1051,7 +1191,7 @@ class SignalIngestManager:
             signals = await asyncio.to_thread(self._reader.read_signals, 5000)
             if signals:
                 stats = await asyncio.to_thread(
-                    persist_signals, signals, self._date, persist_kline=self._persist_kline
+                    persist_signals, signals, self._date
                 )
                 apply_signals(signals)
                 logger.info("signal ingest: 消费 %d 条信号 %s", len(signals), stats)
@@ -1163,7 +1303,7 @@ class SignalIngestManager:
             signals = await asyncio.to_thread(self._reader.read_signals, 5000)
             if signals:
                 await asyncio.to_thread(
-                    persist_signals, signals, self._date, persist_kline=self._persist_kline
+                    persist_signals, signals, self._date
                 )
                 apply_signals(signals)
         except Exception:  # noqa: BLE001
@@ -1222,9 +1362,14 @@ class SignalIngestManager:
         return out
 
     async def _update_board_snapshots(self) -> None:
-        """策略表快照：读一次 shm 行情快照，更新各快照表（复用同一 0.5s 心跳）。
+        """策略表快照：按 ``QSG_BOARD_WRITE_S``（默认 5s）读一次 shm 快照并落库。
 
-        无新行情（tick_count 不变）→ 直接返回：不读快照、不写 5 张表。
+        - 无新行情（tick_count 不变）→ 直接返回：不读快照、不写表；
+        - 未到落库周期 → 只推进看板代次（帧重建），不读 shm/不写表；
+        - 落库成功 → 清空 ``board.value_cache``，读侧下一次 miss 回落刚写入的库值。
+
+        展示用的「最新价/涨幅/成交额」不走这些表（见 ``board/value_cache``），
+        所以 5s 的落库周期只影响持久化粒度，不影响看板实时值。
         """
         try:
             from ..board import (
@@ -1234,6 +1379,7 @@ class SignalIngestManager:
                 first_board_auction,
                 first_board_intraday,
                 user_strategy,
+                value_cache,
             )
             from ..board import state as board_state
             from ..board import sources as board_sources
@@ -1245,15 +1391,22 @@ class SignalIngestManager:
             )
             from ..market import state as market_state
 
+            date = self._date
             tick = await asyncio.to_thread(market_tick_count)
             # shm 计数只是「Rust 摄入端有没有新行情」。回放时 Rust 会先把全天 tick 跑完，
             # 之后 tick_count 冻结、而 Python 消费端（tick_cache）仍在推进；此时只推进
             # 代次触发帧重建（不重写快照表），否则 prev_pool / 行内最新价会冻在最后一帧。
             board_state.bump_for_tick_cache(market_state.tick_cache.latest_tick_time)
+            if date:
+                value_cache.set_active_date(date)
             if tick >= 0 and tick == self._last_board_tick:
-                return  # 无新行情：省掉读 shm + 5 张表 UPSERT
+                return  # 无新行情：省掉读 shm + 6 张表 UPSERT
+            now = time.monotonic()
+            if now - self._last_board_write < QSG_BOARD_WRITE_S:
+                return  # 未到落库周期：本轮只推代次，不读 shm、不写表
             if tick >= 0:
                 self._last_board_tick = tick
+            self._last_board_write = now
 
             updaters = (
                 first_board_auction.update_snapshot,
@@ -1263,11 +1416,10 @@ class SignalIngestManager:
                 capacity_mode.update_snapshot,
                 user_strategy.update_snapshot,
             )
-            date = self._date
             probs = await asyncio.to_thread(self._seal_prob_snapshot, date)
 
             def _update_tables() -> tuple[int, bool]:
-                # 一轮 5 张表共用：列式读 shm（不组装逐槽 dict）+ 共享列只算一次 +
+                # 一轮 6 张表共用：列式读 shm（不组装逐槽 dict）+ 共享列只算一次 +
                 # 一个连接、一次 commit（见 begin_batch）。返回写入行数 + 是否已过 09:30。
                 with board_sources.read_scope():
                     batch = begin_batch(date)
@@ -1290,6 +1442,9 @@ class SignalIngestManager:
                         batch.close()
 
             written, after_auction = await asyncio.to_thread(_update_tables)
+            # 落库成功：整表清空实时值缓存 → 下一次读 miss，回落到刚写入的库值，
+            # 随后再被 tick_cache 回填（见 board/value_cache 的时序说明）。
+            value_cache.clear()
             if after_auction:
                 # 09:30 后首次更新：冻结两张竞价表的展示成员。
                 # 冻结在独立线程/连接里做，失败不影响快照表写入。
@@ -1476,6 +1631,15 @@ class SignalIngestManager:
         self._factor_proc = None
         await self._terminate_group(self._factor_live_proc)
         self._factor_live_proc = None
+        # 结束 tick 订阅者（队列换新 = 旧订阅者拿到 None）
+        if self._tick_drain is not None and not self._tick_drain.done():
+            self._tick_drain.cancel()
+            try:
+                await self._tick_drain
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        self._tick_drain = None
+        self._reset_tick_feed()
         self._score_engine = None
         self._score_model_ready = False
         self._score_model_error = ""

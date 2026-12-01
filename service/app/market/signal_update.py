@@ -55,8 +55,8 @@ def _apply_seal_signal(sig: dict[str, Any]) -> None:
 def apply_signals(signals: list[dict[str, Any]]) -> dict[str, int]:
     """把封板信号应用到 snapshot，返回 ``{"seal": n}``。
 
-    只处理 ``name == "seal"``。``kline_1min`` 由 `persist_signals` 直接落
-    `kline_bar`，不经这里，也不再计数（原分支是空操作）。
+    只处理 ``name == "seal"``。``kline_1min`` 已停用（不再落 `kline_bar`），
+    其它信号名也不经这里。
     """
     stats = {"seal": 0}
     for sig in signals:

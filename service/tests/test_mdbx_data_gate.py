@@ -291,62 +291,58 @@ async def test_quote_control_start_initial_non_trading_day(monkeypatch):
     await control.shutdown()
 
 
-# ── MdbxQuoteSource：门闩 + 退出归因 ────────────────────────────────────
+# ── MdbxQuoteSource：订阅宿主 tick 流 ───────────────────────────────────
+class _FakeFeed:
+    """替身：SignalIngestManager.subscribe_ticks()。
+
+    ``lines`` 为 None 表示「永不到 EOF」（live 跟随），用于断言不阻塞。
+    """
+
+    def __init__(self, lines):
+        self._lines = lines
+
+    async def subscribe_ticks(self):
+        if self._lines is None:
+            return
+        for line in self._lines:
+            yield line.encode("utf-8")
+
+
 @pytest.mark.asyncio
 async def test_mdbx_source_skips_non_trading_day(monkeypatch):
     monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: False)
-    source = MdbxQuoteSource(date=NON_TRADING, cursor_store=_FakeCursorStore())
+    source = MdbxQuoteSource(
+        date=NON_TRADING, feed=_FakeFeed([_tick_line(9)]), cursor_store=_FakeCursorStore()
+    )
     assert [tick async for tick in source.stream()] == []
 
 
 @pytest.mark.asyncio
-async def test_mdbx_source_waits_for_gate_then_consumes(tmp_path, monkeypatch):
-    """先无数据 → 不 spawn；数据出现 → 自动读取（9:00 启动、9:15 建库）。"""
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    monkeypatch.setattr(gate_mod, "GATE_POLL_MS", 20)
-    monkeypatch.setattr(mdbx_mod, "mdbx_gate", MdbxDataGate())
+async def test_mdbx_source_consumes_host_tick_feed(monkeypatch):
+    """宿主 stdout → 解析 → 节流落游标（进程生命周期已由 signal_ingest 负责）。"""
     monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: True)
-
-    # 假 reader：输出 2 条 tick 后正常退出
-    fake_bin = tmp_path / "fake_quote_live"
-    fake_bin.write_text(
-        "#!/usr/bin/env python3\n"
-        "import sys\n"
-        f"sys.stdout.write({_tick_line(9)!r} + '\\n')\n"
-        f"sys.stdout.write({_tick_line(10)!r} + '\\n')\n"
-        "sys.stdout.flush()\n",
-        encoding="utf-8",
-    )
-    fake_bin.chmod(0o755)
-    monkeypatch.setattr(mdbx_mod, "QUOTE_LIVE_BIN", str(fake_bin))
-
     store = _FakeCursorStore()
-    source = MdbxQuoteSource(date=DATE, cursor_store=store)
-
-    async def _publish_later():
-        await asyncio.sleep(0.1)
-        _day_dir(tmp_path, DATE, ready=True)
-
-    asyncio.create_task(_publish_later())
+    source = MdbxQuoteSource(
+        date=DATE,
+        feed=_FakeFeed([_tick_line(9), _tick_line(10)]),
+        cursor_store=store,
+    )
     ticks = await asyncio.wait_for(_collect(source), 5)
     assert [t.recv_idx for t in ticks] == [9, 10]
-    assert 10 in store.saved or store.saved[-1] == 11
+    # 结束时落最终游标（recv+1）
+    assert store.saved[-1] == 11
+
+
+@pytest.mark.asyncio
+async def test_mdbx_source_ends_when_feed_closes(monkeypatch):
+    """宿主正常退出（收盘/回放读尽）→ 订阅结束，不重启。"""
+    monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: True)
+    source = MdbxQuoteSource(date=DATE, feed=_FakeFeed([]), cursor_store=_FakeCursorStore())
+    assert await asyncio.wait_for(_collect(source), 5) == []
 
 
 async def _collect(source) -> list:
     return [tick async for tick in source.stream()]
-
-
-@pytest.mark.asyncio
-async def test_mdbx_source_gives_up_when_deadline_passed(tmp_path, monkeypatch):
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    monkeypatch.setattr(gate_mod, "GATE_POLL_MS", 20)
-    monkeypatch.setattr(gate_mod, "GATE_WAIT_UNTIL", "00:00")
-    monkeypatch.setattr(mdbx_mod, "mdbx_gate", MdbxDataGate())
-    monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: True)
-
-    source = MdbxQuoteSource(date=DATE, cursor_store=_FakeCursorStore())
-    assert await asyncio.wait_for(_collect(source), 5) == []
 
 
 # ── SignalIngestManager：门闩 + 链路一监督 ───────────────────────────────

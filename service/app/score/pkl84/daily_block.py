@@ -183,7 +183,7 @@ def snapshot_overlay(segment: str | None = None) -> tuple[dict[str, dict[str, fl
             # 每 30 秒重建一次块，这条只该说一次，不能刷日志
             if not _layout_warned:
                 logger.warning(
-                    "日线块：快照段布局版本 %s < 2（quote-ingest 未升级），"
+                    "日线块：快照段布局版本 %s < 3（quote-ingest 未升级），"
                     "当日开/高/低不可用 → f1 两列与 f4 三列按 NaN 处理",
                     reader.layout_version(),
                 )

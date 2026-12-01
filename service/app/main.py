@@ -431,8 +431,16 @@ async def lifespan(app: FastAPI):
     # 启动信号摄入（live 模式实时跟随）
     # 信号链路是可选的：quote-ingest 缺失/启动失败不应拖垮整个后端（看板、
     # tick 消费、回放控制仍需可用），失败时降级并记 WARNING。
+    # 因子宿主同时是 tick 出口（原 quote_live）：模式/日期/倍速跟随 QuoteControl，
+    # 避免「QuoteControl 在回放、因子链在 live」的错配。CSV 回放不需要 tick 流。
+    qc = state.quote_control.state
     try:
-        await state.signal_ingest.start("live")
+        await state.signal_ingest.start(
+            qc.mode or "live",
+            date=qc.date,
+            speed=qc.speed,
+            tick_out=qc.data_type in ("live", "mdbx"),
+        )
     except Exception as exc:  # noqa: BLE001
         logger.error("signal ingest: 启动失败，信号链路降级：%s", exc)
     # 5. 看板 SSE 广播（单生产者 0.5s 构建 + 多连接共享，供 /board/first-board-auction/stream）
