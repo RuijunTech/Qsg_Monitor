@@ -74,12 +74,18 @@ def record_auction_snapshot(tick: Tick, trade_date: str = "") -> None:
     """采集每只股票 09:25 竞价快照，并在 09:30 前落库一次。
 
     竞价快照每只股票只记一次（09:25 首条 tick 为准）；落库后内存保留，供当日降级读取。
+
+    ``open_price`` 存 09:25 撮合价（= 当日开盘价），无撮合价记 NULL；``pct_chg`` 仍按
+    既有口径（撮合价缺失回落买一价），两者不互相顶替。
     """
     time_text = tick.time[:8]
     if AUCTION_SNAPSHOT_START <= time_text < AUCTION_SNAPSHOT_END:
         ts_code = to_ts_code(tick.code)
         if ts_code not in market_state.auction_snapshot:
-            price = tick.price if tick.price > 0 else tick.bid_p1
+            # 09:25 撮合价 = 当日开盘价；无撮合价时记 NULL（不拿买一价冒充）。
+            matched = tick.price if tick.price > 0 else None
+            # 竞价涨幅沿用历史口径：无撮合价时回落买一价（看板 #12 列语义不变）。
+            price = matched if matched is not None else tick.bid_p1
             pre_close = tick.pre_close
             market_state.auction_snapshot[ts_code] = {
                 "ts_code": ts_code,
@@ -91,6 +97,9 @@ def record_auction_snapshot(tick: Tick, trade_date: str = "") -> None:
                 "pct_chg": round((price / pre_close - 1) * 100, 2) if pre_close > 0 and price > 0 else None,
                 # 竞价成交额 = 09:25 撮合后的累计成交额（tick 原始字段，元）
                 "amount": float(tick.acc_turover) if tick.acc_turover else None,
+                # 09:25 撮合价（= 开盘价）：盘中表「开盘即涨停」排除判据用，
+                # 见 board/_snapshot_common.write_intraday_snapshot。
+                "open_price": matched,
             }
         return
     if time_text >= AUCTION_SNAPSHOT_END:

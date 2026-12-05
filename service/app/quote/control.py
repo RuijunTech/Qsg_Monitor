@@ -175,24 +175,38 @@ class QuoteControl:
         rc = self._replay_ctl
         return QuoteModeState(
             mode=s.mode, date=s.date, speed=s.speed, csv_path=s.csv_path,
+            # data_type 必须透传：main.py 用它在启动 signal_ingest 时判断
+            # 「本模式是否需要 tick 流」（live/mdbx = 需要，CSV 回放 = 不需要）。
+            data_type=s.data_type,
             running=self._task is not None and not self._task.done(),
             paused=rc.paused if rc is not None else False,
             seeking=rc.is_seeking() if rc is not None else False,
         )
 
     def _build_source(self, mode: str, date: str, speed: float) -> tuple[QuoteSource, str, str]:
-        """根据模式构建 QuoteSource，返回 (source, csv_path, data_type)。"""
+        """根据模式构建 QuoteSource，返回 (source, csv_path, data_type)。
+
+        合并后 tick 流由因子宿主（SignalIngestManager）提供，本方法只订阅，
+        不再 spawn quote_live（见 docs/plan_merge_quote_live_into_host.md）。
+        """
+        # 延迟导入避免模块级循环依赖（与 main.py 的装配顺序一致）。
+        from .. import state as app_state
+
+        feed = app_state.signal_ingest
         if mode == "replay":
             # 从 MDBX 落地库回放（与 live 同源，保证实时/回放一致）
             mdbx_dir = os.path.join(MDBX_ROOT, date)
             if not os.path.isdir(mdbx_dir) or not os.path.isfile(os.path.join(mdbx_dir, "mdbx.dat")):
                 raise FileNotFoundError(f"回放数据不存在：{mdbx_dir}")
             self._replay_ctl = ReplayControl()
-            return MdbxReplaySource(date=date, speed=speed, control=self._replay_ctl), mdbx_dir, "mdbx"
-        # live: 从 MDBX 落地库实时消费（替代 socket 51567，因其缺 bid/ask）。
-        # 当日库 09:15 才创建，source 内部先等门闩（见 mdbx_source / gate）。
+            return (
+                MdbxReplaySource(date=date, speed=speed, control=self._replay_ctl, feed=feed),
+                mdbx_dir,
+                "mdbx",
+            )
+        # live: 订阅因子宿主的 tick 出口（宿主由 SignalIngestManager 拉起）。
         self._replay_ctl = None
-        return MdbxQuoteSource(date=trade_calendar.today_str()), "", "live"
+        return MdbxQuoteSource(date=trade_calendar.today_str(), feed=feed), "", "live"
 
     @staticmethod
     def _live_trade_date_or_idle() -> Optional[str]:

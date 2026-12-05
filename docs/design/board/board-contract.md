@@ -16,6 +16,7 @@
 > | §4 | 首板竞价快照旧设计（数据源 / 锁存 / 落库 / 读链） | **已废止，被 §6 取代** |
 > | §4.9 | §4 对 §2 契约的变更清单 | **已废止**（改为 §6.4） |
 > | §6 | 首板竞价01 新端点（shm → 表 → 只读表） | **已实现，测试守护** |
+> | §6.14 | 按交易日读库（历史视图，`/board/dates` + `/board/panels`） | **已实现，测试守护** |
 >
 > 历史文档：`docs/design/board/board-intraday-shm.md`（2026-09-22 的三文档合并稿）——其内容已按主题
 > 拆入本文件与 `docs/remaining_todos_20260916.md`，待归档。
@@ -72,6 +73,10 @@
 （竞价表入池口径）；`pct_chg` 用 09:25 撮合价（`price`，缺失回落 `bid_p1`）算涨幅。
 两者是同一时刻的两个字段，分别服务"入池判定"与"展示涨幅"，不得互相替代。
 
+`auction_limit.open_price`（2026-12-02 增列）存 09:25 **撮合价**（= 当日开盘价，缺失记 NULL），
+与 `bid_p` 分开存：盘中表「竞价涨停 + 开盘即涨停」的排除判据要用撮合价（`open_price >= upper_limit`），
+不能用买一价冒充；判断逻辑见 §6「盘中表排除」。
+
 「按表差异」列：标 **按表** 的列，取值随所属策略表变化；标 `6 表相同` 的列取自同一份 `BoardFacts`，
 同一标的出现在多张表时取值必然一致。分派点在 `service/app/board/groups.py` 的 `build_row` /
 `_row_time` 与 `StrategyTableSpec.time_source`。
@@ -99,11 +104,13 @@
 | `groups[].metrics.open_pct` / `high_pct` / `low_pct` / `close_pct` | `sources.load_day_prices`（载体验体切换：当日内存 tick 快照的 `open`/`high`/`low`/`pre_close` → `stock_status` 回落）+ 行内「最新价」 | 组内**可见标的等权平均**的四价相对昨收涨跌幅（%）：开 = mean((open − pre_close)/pre_close)、高 = mean((high − pre_close)/pre_close)、低 = mean((low − pre_close)/pre_close)、收 = mean((price − pre_close)/pre_close)，保留 2 位小数。"收"与行内「涨幅」列同一个价。逐项独立取有效样本（`pre_close > 0` 且该项价格 `> 0`），某项无有效样本返回 `null`（前端 `-`），**不得**用其它列推算。读路径为看板 SSE，同一实现 `sources.group_metrics`；在 6 表 merge 后重算，避免漏掉同组另一张表的标的 |
 | `groups[].metrics.emotion`、`position` | **无口径（恒 null）** | 组级指标暂无业务定义；旧实现用组内平均涨幅冒充"高开低收"，已移除。待业务给定口径后补齐 |
 | `groups[].metrics.status` | 固定 `监控中` | 展示态 |
-| `tables[].seal_rate` | **前端按可见行自算**（`rows[].is_sealed` 计数 ÷ 可见行数，保留 1 位小数；可见行为 0 → 前端 `-`） | 后端字段恒 `null`，不再由 `groups.build_tables` 产出；分母与表头「N 只」同口径（含「隐藏跌破行」过滤） |
+| `tables[].seal_rate` | **前端按可见行自算**（`rows[].is_sealed` 计数 ÷ 可见行数，保留 1 位小数；可见行为 0 → 前端 `-`） | 后端字段恒 `null`，不再由 `groups.build_tables` 产出；分母与表头「N 只」同口径（含「隐藏跌破行」「隐藏涨停」过滤） |
 | `tables[].count` | 同上 | 可见标的数 |
 | `rows[].row_id` | 各来源 ts_code | 行主键（前端选中 / K线抽屉） |
 | `rows[].hidden` | **无产出方（恒 false）** | 前端"隐藏记录"开关据此过滤；当前没有来源产出该标记，开关筛不掉任何行 |
 | `rows[].is_sealed` | `immutable.db.stock_status.is_sealed`（首封/回封=1、炸板=0；无该票行 = `false`） | 行级「**当前仍封**」（炸板后为 `false`，不是"当日曾封"）；供前端算表头封板率，非 13 列之一 |
+| `rows[].upper_limit` | `sources.load_limit_states`：当日 `market_state.tick_cache.upper_limit` → `stock_status.upper_limit` 回落；历史日期只用 `stock_status` | 涨停价（元）；`<= 0` 按缺失返回 `null`。供水端「隐藏涨停」过滤，非 13 列之一 |
+| `rows[].seal_amount` | 同上：当日 `tick_cache.seal_amount`（每 tick 重算 `bid_p1 × bid_v1`）→ `stock_status.seal_amount` 回落；历史日期只用 `stock_status` | 封单金额（元）。**当日实时、历史为封板事件时点值**（`stock_status` 只在边沿写）；`0` = 当前无封单、`null` = 无记录。供水端「隐藏涨停」（`price >= upper_limit` 且 `seal_amount > 30,000,000` 元，阈值前端硬编码）过滤，非 13 列之一 |
 | `tables[].prev_pool` | `board/prev_pool.py`（D-1 六张 `*_snapshot` 全量 × D 最新价 / D-1 收盘） | 表级「**昨日池今日**」：`{avg_pct, updated_at, source}`；`avg_pct` = D 有效样本等权平均涨幅（%），无数据 `null`；`source ∈ live/stored/kline`；详见 §3.1 |
 | `rows[].news` | `events.db.title`（缺失回落 `topic_name`） | 资讯组"新闻事件"列（替代"异动原因"） |
 
@@ -131,9 +138,9 @@
 | 表 id | 表名 | 分组 | 池规则（替身口径） |
 |---|---|---|---|
 | `first_board_auction` | 首板竞价01 | 首板组 | 昨日未涨停（`stock_last_limit.is_limit_up = 0`）且 09:25 竞价价 ≥ 涨停价 |
-| `first_board_intraday` | 首板盘中03 | 首板组 | 昨日未涨停 且 今日曾触板（盘中启动） |
+| `first_board_intraday` | 首板盘中03 | 首板组 | 昨日未涨停 且 今日曾触板（盘中启动）且 **非「竞价涨停 + 开盘即涨停」** |
 | `consecutive_auction` | 连板竞价05 | 连板组 | 昨日涨停（`stock_last_limit.is_limit_up = 1`）且 09:25 竞价价 ≥ 涨停价 |
-| `consecutive_intraday` | 连板盘中06 | 连板组 | 昨日涨停 且 今日曾触板 |
+| `consecutive_intraday` | 连板盘中06 | 连板组 | 昨日涨停 且 今日曾触板 且 **非「竞价涨停 + 开盘即涨停」** |
 | `tipping_mode` | 翘板模式04 | 容量组 | **今日曾跌停（`low <= lower_limit`）∧ 已撬开（最新价 > 跌停价）**（2026-09 重新定义；旧口径”涨停触板未封板“作废） |
 | `capacity_mode` | 容量模式02 | 容量组 | **流通市值 ≥ 50亿 ∧ 昨日成交额 ≥ 5亿 ∧ 今日涨幅 ≥ 7%**（**不要求今日有板**）（2026-09 重新定义） |
 | `user_strategy` | 用户策略 | 用户策略组 | **无池规则（固定来源）**：monitor 拉取名单后写入 `user_strategy_snapshot`（待接口），看板只读该表；单表整行展示，表为空也常显 |
@@ -148,9 +155,30 @@
 `first_board_auction_snapshot` 与 `consecutive_auction_snapshot`。
 旧变量名 `BOARD_FIRST_AUCTION_EARLY_MIN_SEAL_PROB` / `BOARD_FIRST_AUCTION_LATE_MIN_SEAL_PROB` 仍兼容。
 
-**盘中表门槛**：`first_board_intraday_snapshot` / `consecutive_intraday_snapshot` 新进看板要求
-`seal_prob >= BOARD_INTRADAY_MIN_SEAL_PROB`（默认 `0.82`）；latch 仍只拦新进，
-已展示行跌破 `0.82` 由前端「隐藏跌破行」（默认勾选）过滤。
+**盘中表门槛（2026-12-01 统一为 0.86，2026-12-04 下调为 0.8）**：`first_board_intraday_snapshot` / `consecutive_intraday_snapshot`
+新进看板要求 `seal_prob >= BOARD_INTRADAY_MIN_SEAL_PROB`（默认 `0.8`）；latch 仍只拦新进，
+已展示行跌破 `0.8` 由前端「隐藏跌破行」（默认勾选）过滤。
+
+**盘中表「分数驱动」入池（2026-12-01）**：除触板通道外，距涨停价 `<= BOARD_INTRADAY_ADMIT_LIMIT_DISTANCE`
+（默认 `0.03`，以涨停价为基准，即 `price >= 涨停价 × 0.97`）**且**
+`seal_prob >= BOARD_INTRADAY_ADMIT_SEAL_PROB`（默认 `0.8`）的标的也入池；
+入池后只增不删。Runner 池外候选集（`runner/multi.py::admit_candidates`）与该判据同口径，
+否则距涨停 3% 的票永远拿不到 `seal_prob`。
+
+**盘中表排除「竞价涨停 + 开盘即涨停」（2026-12-02）**：一字板 / 开盘封板的涨停在集合竞价
+阶段就已形成，不是盘中形成的板（打板本无介入机会），**两张盘中表都不入池**。判据（严格版）
+取同一行 09:25 竞价快照（`immutable.db.auction_limit`）：
+
+- 竞价涨停：`bid_p >= upper_limit`（09:25 盘口有买单封在涨停价）；
+- 开盘涨停：`open_price >= upper_limit`（`open_price` = 09:25 撮合价 = 当日开盘价）。
+
+两条**同时**成立才排除。**竞价封住但开盘低于涨停、盘中才涨停的票照常入池**（那才是盘中机会）。
+判据只读 09:25 定稿快照，不受盘中炸板/回封影响；数据缺失（无行 / `open_price` NULL）时**不排除**
+（fail-open）。实现：`board/sources.py::load_auction_open_limit`，拦截点在
+`_snapshot_common.write_intraday_snapshot`（触板与分数驱动两条通道都拦，已入表的行不删），
+开关 `BOARD_INTRADAY_EXCLUDE_AUCTION_OPEN_LIMIT`（默认开）。因拦截在写侧，读侧展示、
+`runner` 打分池（`BOARD_POOL_TABLES`）、`prev_pool`（昨日池今日）、日终 `load_pool_for_date`
+自动同口径。
 
 **竞价表 09:30 冻结（2026-11-11）**：首板竞价01 / 连板竞价05 在 09:30 后**冻结展示成员**。
 快照表本身 `>=09:30` 已不再新增行；冻结进一步锁定“09:30 当时可见的 row_id 集合”，
@@ -170,11 +198,10 @@
 `{date}` 占位），进程重启后仍然生效。灰度开关 `BOARD_SEAL_PROB_LATCH=0` 可退回旧行为
 （跌破即隐藏）。
 
-**跌破标记 + 「隐藏跌破行」（2026-11-06，2026-11-11 调整）**：已展示的行若当前 `seal_prob < 0.82`
-（即 `0.70 <= seal_prob < 0.82` 以及 `< 0.70` 都隐藏）
+**跌破标记 + 「隐藏跌破行」（2026-11-06，2026-12-01 调整，2026-12-04 门槛改 0.8）**：已展示的行若当前 `seal_prob < 0.8`
 （`frontend/components/board/BoardTable.tsx::FALLEN_SEAL_PROB`），数据仍在库；
 前端工具栏「隐藏跌破行」默认勾选（`board/page.tsx::hideFallen=true`），**仅前端过滤**这些行（库不删），
-表头「N 只」按实际可见行数计（扣除被过滤行）。取消勾选可临时查看（跌破行底色 `#F5E6B8`）；回到 `>= 0.82` 即恢复无标记。
+表头「N 只」按实际可见行数计（扣除被过滤行）。取消勾选可临时查看（跌破行底色 `#F5E6B8`）；回到 `>= 0.8` 即恢复无标记。
 `seal_prob` 缺失不标记。适用于 6 张表（含豁免门槛的翘板/用户策略——有值才判定）。
 原「隐藏空表」（隐藏 0 候选表）逻辑已移除。
 
@@ -715,6 +742,42 @@ model_score_close: {
 - 回放：把看板 `trade_date` 透传给上游，按「当前方案配置套历史日数据」计算（与上游一致）。
 - 环境变量：`MARKET_TIMING_BASE_URL` / `MARKET_TIMING_TIMEOUT_S`（默认 20s）/
   `MARKET_TIMING_CACHE_S`（默认 60s）/ `MARKET_TIMING_USER_SCHEMES_LIMIT`（默认 10）。
+
+### 6.14 按交易日读库（历史视图，2026-12-02）
+
+看板页支持**按交易日切换**：选中历史日后从数据库读当日已落库的看板数据展示。
+**这不是回放**：不切换后端模式、不重放 tick、不写库、不轮询，也不影响正在看实时的其他用户。
+（回放开关仍在 `/monitor` 页的 `QuoteModeBar`，两者无关。）
+
+**端点**
+
+| 端点 | 作用 |
+|---|---|
+| `GET /board/dates?limit=30` | 可切换的交易日：库里 `BOARD_SNAPSHOT_TABLES`（6 张展示表）有数据的最近 N 个，**降序**，带每日行数；`today` 用于把“今天”标成实时项。与 `/quote/mode.available_dates`（扫 MDBX 目录）不同 |
+| `GET /board/panels?date=YYYYMMDD` | 一次性返回该日完整一帧（结构 = SSE 帧：`{date, groups, columns, model_score_close?}`），前端零适配；`date` 非法 → 400 |
+
+**口径**
+
+- 历史日（`date != 今天`）走 **口径 B**：**跳过封板概率门槛、已入板 latch、竞价表冻结成员**，表里有多少行就展示多少行
+  （上下文见 `_snapshot_common.show_all_rows()`，只作用于本线程，latch 关闭后 `admit()` 不会被调用）；
+- **封板概率兜底（口径 A，2026-12-02）**：当前准入模型 `limit_up_v3` 只从 20261201 起有分，
+  旧交易日是 `limit_up_v2` / `live_clf` / `limit_up_v1` / 旧链路 `strategy_score` 出的。
+  历史视图按 **「v3 → v2 → live_clf → v1 → strategy_score」** 取当日**实际有分**的第一列，
+  并把准入列的名字改成「封板概率(v2)」「封板概率(v1)」等（`sources.resolve_seal_prob_column` + 
+  `columns.panels_columns(seal_prob_label=…)`）；值是落在准入列上展示的，原模型列仍在 `model_values`。
+  实时/今天口径**不变**（只看准入列）。跨模型数值**不可比**（v2 与 v3 标定不同，当前门槛 0.8 只对 v3 有意义）；
+- 请求今天时仍按**实时口径**（门槛 + latch）返回，避免同一日期两套结果；
+- `prev_pool`（昨日池今日）/ 组级四价 / 竞价两列照常按该日计算；历史日的 `prev_pool` 走 `stored → daily` 回退（可接受首次较慢）；
+- 没有任何落库数据的日期：返回 200 + 6 张表全空（前端保留表头，行区显示空）。
+
+**前端**
+
+- `BoardToolbar` 的「交易日」下拉 = `实时（今天）` + 历史日期（库里真有数据的，剔除非当天，最多 30 个）；
+- 选中历史后显示「历史 · 只读」徽标，**不自动刷新**（一次性 `fetch`，切日期时 abort 旧请求并清旧帧）；
+- 历史视图下「隐藏跌破行 / 隐藏涨停」两个前端过滤开关**禁用**（后端已按表内行全量返回，口径 B）。
+
+**守护测试**：`tests/test_board_history.py`（日期列表/降序/limit、历史口径 B、今天仍走门槛、
+历史不写 latch、跳过竞价冻结、非法日期 400）。
 
 ## 7. 排除口径：北交所 / ST / 退市整理
 

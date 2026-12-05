@@ -20,6 +20,10 @@ export interface BoardRow {
   hidden?: boolean | null;
   /** 当前是否封板（`stock_status.is_sealed`；无封板事件为 false）。表头封板率按可见行自算。 */
   is_sealed?: boolean | null;
+  /** 涨停价（元）。供水端「隐藏涨停」过滤，非 13 列之一；缺失为 null。 */
+  upper_limit?: number | null;
+  /** 封单金额（元，bid_p1 × bid_v1）。当日为实时 tick 值，历史日期为封板事件时点值；缺失为 null。 */
+  seal_amount?: number | null;
   /** 上一交易日涨跌幅（%，`daily[limit_date].pct_chg`）；缺失为 null。表头「昨日收益」按可见行等权平均。 */
 }
 

@@ -71,6 +71,12 @@ CREATE TABLE IF NOT EXISTS first_board_intraday_snapshot (
 | 无 shm 槽的票 | **不主动删**（避免误删） |
 | 历史 | 只读表 → ≈收盘仍封板 |
 
+> **2026-12-02 追加（排除）**：竞价涨停 ∧ 开盘即涨停的标的（一字板 / 开盘封板）不入池，
+> 触板与分数驱动两条通道都拦；已入表的行仍不删。判据与实现见
+> `docs/design/board/board-contract.md` §6「盘中表排除」，代码在
+> `sources.load_auction_open_limit` + `_snapshot_common.write_intraday_snapshot`。
+> 另：该版本后写入语义已改为「只增不删」（上表 DELETE 行为作废），以 `board-contract.md` 为准。
+
 ### 3.3 共享脚手架
 两份 builder 共用的基础件（数值/时间/连接/读表组行/响应信封）抽到
 `service/app/board/_snapshot_common.py`；各表的池规则与写入窗口留在各自文件。

@@ -150,15 +150,15 @@ def load_pool(conn: sqlite3.Connection) -> tuple[str, set[str]]:
 
 
 def admit_candidates(segment: str | None = None) -> set[str]:
-    """相对涨幅 >= `BOARD_ADMIT_LIMIT_RATIO` × 涨停幅度 的票（池外候选）。
+    """距涨停价 <= `ADMIT_LIMIT_DISTANCE`（默认 3%）的票（池外候选）。
 
-    用途：盘中表有「分数驱动」入池通道（相对涨幅 ≥0.7 且 seal_prob ≥0.8），
+    用途：盘中表有「分数驱动」入池通道（距涨停价 ≤3% 且 seal_prob ≥0.8），
     而 Runner 原本只给「池 ∩ 因子段」打分 → 池外票永远没有 seal_prob。
     这里把「接近涨停」的全市场票加进喂模型的输入集，分数由下游入池逻辑消费。
 
     读 shm 快照（与 board 同一份）；段不可用 → 返回空集（不影响原有行为）。
     """
-    from ..board._snapshot_common import ADMIT_LIMIT_RATIO, relative_gain_ok
+    from ..board._snapshot_common import ADMIT_LIMIT_DISTANCE, within_limit_distance
     from ..persistence.snapshot_reader import MarketSnapshotReader
 
     path = (segment or os.getenv(
@@ -177,9 +177,8 @@ def admit_candidates(segment: str | None = None) -> set[str]:
     for code, snap in snapshots.items():
         if not code.endswith((".SH", ".SZ", ".BJ")):
             continue
-        if relative_gain_ok(
-            snap.get("price"), snap.get("pre_close"), snap.get("upper_limit"),
-            ADMIT_LIMIT_RATIO,
+        if within_limit_distance(
+            snap.get("price"), snap.get("upper_limit"), ADMIT_LIMIT_DISTANCE
         ):
             out.add(code)
     return out
@@ -418,6 +417,10 @@ class MultiRunner:
         self._rounds_without_output = 0
         self._empty_pool_rounds = 0
         self._last_round_at: Optional[float] = None
+        # 打分审计（默认关闭；回放排障用）：每轮把「涨停打分」「入池」写 JSONL。
+        self._audit = None
+        self._audit_disabled = False
+        self._audit_pending_round: Optional[tuple[dict, dict, dict]] = None
         self._lock = threading.Lock()
 
     # ── 状态 ─────────────────────────────────────────────────────────────
@@ -541,6 +544,7 @@ class MultiRunner:
         """执行一轮：池 → 快照 → 并行推理 → 写段。异常不外抛（轮内自愈）。"""
         self._rounds += 1
         report = RoundReport()
+        self._audit_pending_round = None
         now = self._clock()
         if now - self._last_registry_refresh >= self.registry_refresh_s:
             self.refresh_registry()
@@ -570,6 +574,11 @@ class MultiRunner:
                 conn.close()
         report.trade_date = trade_date
         report.pool_size = len(pool)
+
+        audit = self._ensure_audit(trade_date)
+        if audit is not None:
+            # 快照只读一次，涨停检测与入池判据共用（失败返回空 dict，不影响打分）。
+            self._audit_pending_round = (audit.read_snapshots(), {}, {})
 
         # 「分数驱动」入池的前置：池外「接近涨停」的票也要出分（否则查不到 seal_prob）。
         # 只扩大喂模型的输入集，池表本身仍由盘中表写入逻辑决定。
@@ -658,19 +667,51 @@ class MultiRunner:
             )
             futures.append((spec, future))
 
-        input_ts = int(self._now_s() * 1000)  # 快照取用时刻（因子段无帧级时间戳）
         produced_base = int(self._now_s() * 1000)
         for spec, future in futures:
             stat = self._stats[spec.model_id]
             started = self._clock()
             try:
                 outputs_by_code = future.result(timeout=spec.timeout_s)
+                model_rows = rows_by_model.get(spec.model_id) or []
+                # input_ts = 该股因子行的 ts_event（市场 epoch ns → epoch ms），
+                # 不是墙钟。看板用它判断“这个分数对应哪一刻行情”，快回放时
+                # 丢弃超前于 board 当前 tick 的分数（见 board.sources.score_is_ahead）。
+                ts_by_code: dict[str, int] = {}
+                for row in model_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    code = str(row.get("ts_code") or "")
+                    try:
+                        ts_ns = int(row.get("ts_event") or 0)
+                    except (TypeError, ValueError):
+                        ts_ns = 0
+                    if code and ts_ns > 0:
+                        ts_by_code[code] = ts_ns // 1_000_000
+                if audit is not None and spec.model_id == audit.model_id:
+                    rows_by_code = {
+                        str(row.get("ts_code") or ""): row
+                        for row in model_rows
+                        if isinstance(row, dict) and row.get("ts_code")
+                    }
+                    scores_by_code: dict[str, float] = {}
+                    for code, outputs in outputs_by_code.items():
+                        for name, value in outputs:
+                            if name == audit.output_name:
+                                try:
+                                    scores_by_code[str(code)] = float(value)
+                                except (TypeError, ValueError):
+                                    pass
+                                break
+                    if self._audit_pending_round is not None:
+                        snapshots = self._audit_pending_round[0]
+                        self._audit_pending_round = (snapshots, rows_by_code, scores_by_code)
                 frames = 0
                 for ts_code, outputs in outputs_by_code.items():
                     writer.append(
                         trade_date=trade_date_int, ts_code=ts_code,
                         model_id=spec.model_id, model_version=spec.model_version,
-                        outputs=outputs, input_ts=input_ts,
+                        outputs=outputs, input_ts=ts_by_code.get(str(ts_code), 0),
                         produced_at=produced_base,
                     )
                     frames += 1
@@ -704,6 +745,17 @@ class MultiRunner:
         return report
 
     def _finish_round(self, report: RoundReport) -> None:
+        if self._audit is not None and self._audit_pending_round is not None:
+            snapshots, rows_by_code, scores_by_code = self._audit_pending_round
+            self._audit_pending_round = None
+            try:
+                self._audit.observe_round(
+                    snapshots=snapshots,
+                    rows_by_code=rows_by_code,
+                    scores_by_code=scores_by_code,
+                )
+            except Exception:  # noqa: BLE001 - 审计失败不阻断主流程
+                logger.warning("multi: 打分审计本轮失败（跳过）", exc_info=True)
         with self._lock:
             self._last_round_at = self._now_s()
             # 告警口径（§7）：池非空但无任何输出才计数；空池/段缺失轮不计。
@@ -717,7 +769,25 @@ class MultiRunner:
                 self._rounds_without_output = 0
         self._write_status(report)
 
+    def _ensure_audit(self, trade_date: str):
+        """懒加载审计器；未开开关时只判一次环境变量。"""
+        if self._audit is not None:
+            self._audit.set_trade_date(trade_date)
+            return self._audit
+        if self._audit_disabled:
+            return None
+        from ..audit.score_audit import ScoreAudit, audit_enabled
+
+        if not audit_enabled():
+            self._audit_disabled = True
+            return None
+        self._audit = ScoreAudit(self.immutable_db, trade_date)
+        return self._audit
+
     def close(self) -> None:
+        if self._audit is not None:
+            self._audit.close()
+            self._audit = None
         if self._writer is not None:
             self._writer.close()
             self._writer = None

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 安装例行 crontab（每交易日）：
 #   1) 15:05  导出全量 tick（收盘后）
-#   2) 08:50  重启后端 qsg-main-backend——换日：重拉 quote-ingest / qsg-signal-live，
+#   2) 08:50  重启后端 qsg-main-backend——换日：重拉 qsg-signal-live（因子宿主），
 #             重建共享内存段与因子最新值表（顺带释放长驻内存）。
 #             背景见 qsg-aggregation docs/plan_realtime_factor_shm.md（服务常驻
 #             不换日会读旧日期库）。

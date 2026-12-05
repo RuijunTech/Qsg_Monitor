@@ -2,7 +2,7 @@
 
 **接入方式**：走 `runner/multi.py` 的"新式入口" ——
 ``import 模块 → load_model(dir) → predict(rows, trade_date)``，与
-`app.models.pkl_v2` 同一套契约，因此不需要改 `ModelRuntime` / `FeatureBuilder`。
+`app.models.seal_open` 同一套契约，因此不需要改 `ModelRuntime` / `FeatureBuilder`。
 
 **bundle 形态**（部署放置，不入 git）::
 

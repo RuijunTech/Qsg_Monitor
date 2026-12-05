@@ -1,5 +1,10 @@
 # limit_up_v2 双模型（clf + rank）— 待应用补丁
 
+> **已废弃（2026-12-04）**：84 列链路（`app/models/pkl_v2.py`、`app/score/pkl84/`、
+> `test_pkl84.py`、`test_pkl_v2.py`、`tools/pkl84_dump.py`、`score_so/mapping.txt`）
+> 已整体退役，主链切到 249 列（`app/models/pkl249.py`，模型 `limit_up_v3`）。
+> 本补丁的上下文文件已不存在，**不要再 apply**；保留仅为历史记录。
+
 **状态**：已写好并验证，**未应用**（2026-11-24 14:40 盘中，按要求不重启、不 reload）。
 
 ## 改了什么

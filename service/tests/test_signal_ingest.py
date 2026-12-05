@@ -13,21 +13,6 @@ import app.quote.signal_ingest as sig_mod
 from app.quote.signal_ingest import SignalIngestManager
 
 
-@pytest.fixture
-def cursor_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(sig_mod, "QUOTE_INGEST_CURSOR_DIR", str(tmp_path))
-    return tmp_path
-
-
-def test_resolve_start_replay_always_1(cursor_dir):
-    assert SignalIngestManager()._resolve_start("replay", "20260914") == 1
-
-
-def test_resolve_start_live_reads_cursor(cursor_dir):
-    (cursor_dir / "20260914.txt").write_text("21650235")
-    assert SignalIngestManager()._resolve_start("live", "20260914") == 21650235
-
-
 def _patch_factor_paths(monkeypatch):
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_BIN", "/x/qsg-signal-live")
     monkeypatch.setattr(sig_mod, "QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
@@ -68,7 +53,7 @@ def test_build_factor_cmd_replay_and_symbols(monkeypatch):
 
 
 def test_build_factor_cmd_replay_uses_speed_without_start_offsets(monkeypatch):
-    """回放：按请求倍速配速，且不能用 live 的续跑起点（否则跳过上午）。"""
+    """回放：配速归 Python（宿主不传 --speed），且不能用 live 的续跑起点。"""
     _patch_factor_paths(monkeypatch)
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_START_TICK", "23181612")
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_START_ORDER", "418319589")
@@ -79,8 +64,10 @@ def test_build_factor_cmd_replay_uses_speed_without_start_offsets(monkeypatch):
     manager._factor_signals = ["/x/a.so"]
     manager._speed = 1.0
 
+    # 见 docs/plan_merge_quote_live_into_host.md 决策 4：回放宿主不配速，
+    # 由 MdbxReplaySource._pace 控制（否则双重配速，10x 只跑到 5x）。
     replay = manager._build_factor_cmd("replay")
-    assert replay[replay.index("--speed") + 1] == "1.0"
+    assert "--speed" not in replay
     assert "--start-tick" not in replay
     assert "--start-order" not in replay
 
@@ -104,10 +91,6 @@ def test_replay_start_offsets_apply_to_both_chains(monkeypatch):
     assert factor[factor.index("--start-tick") + 1] == "98627"
     assert factor[factor.index("--start-order") + 1] == "1770000"
     assert "--start-tick" not in manager._build_factor_cmd("live")
-
-    quote = manager._build_cmd("replay", "20260909", speed=1.0)
-    assert quote[quote.index("--start") + 1] == "98627"
-    assert quote[quote.index("--speed") + 1] == "1.0"
 
 
 def test_factor_binary_ready(tmp_path, monkeypatch):
@@ -220,9 +203,6 @@ def test_score_ready_checks_local_model(monkeypatch, tmp_path):
 async def test_start_clears_factor_store_even_when_factor_host_missing(monkeypatch):
     manager = SignalIngestManager()
     monkeypatch.setattr(
-        sig_mod.SignalIngestManager, "_binary_ready", staticmethod(lambda: False)
-    )
-    monkeypatch.setattr(
         sig_mod.SignalIngestManager,
         "_factor_binary_ready",
         staticmethod(lambda: False),
@@ -245,9 +225,6 @@ async def test_start_clears_factor_store_even_when_factor_host_missing(monkeypat
 @pytest.mark.asyncio
 async def test_start_enables_engine_and_preloads(monkeypatch, tmp_path):
     manager = SignalIngestManager()
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager, "_binary_ready", staticmethod(lambda: False)
-    )
     monkeypatch.setattr(
         sig_mod.SignalIngestManager,
         "_factor_binary_ready",
@@ -294,7 +271,6 @@ async def test_start_enables_engine_and_preloads(monkeypatch, tmp_path):
 
     monkeypatch.setattr(manager, "_spawn_factor", fake_spawn_factor)
     monkeypatch.setattr(manager, "_poll_loop", fake_poll)
-    manager._reader = _FakeReader()
     manager._factor_reader = _FakeReader()
 
     # 当日 MDBX 门闩：把根目录指到已就绪的临时库 + 快速轮询，
@@ -535,9 +511,6 @@ async def test_poll_updates_board_before_score(monkeypatch):
     async def wait_open(reader, segment, tag):
         return None
 
-    async def quote():
-        order.append("quote")
-
     async def factors():
         order.append("factors")
 
@@ -552,16 +525,34 @@ async def test_poll_updates_board_before_score(monkeypatch):
         return None
 
     monkeypatch.setattr(manager, "_wait_open", wait_open)
-    monkeypatch.setattr(manager, "_poll_quote_ingest", quote)
     monkeypatch.setattr(manager, "_poll_factors", factors)
     monkeypatch.setattr(manager, "_update_board_snapshots", board)
     monkeypatch.setattr(manager, "_run_score", score)
-    monkeypatch.setattr(manager, "_drain_quote_ingest_once", drain)
     monkeypatch.setattr(manager, "_drain_factors_once", drain)
     manager._active = True
-    manager._reader = _FakeReader()
     manager._factor_reader = _FakeReader()
 
     await manager._poll_loop()
 
-    assert order == ["quote", "factors", "board", "score"]
+    assert order == ["factors", "board", "score"]
+
+
+def test_primary_factor_chain_can_be_disabled(monkeypatch):
+    """QSG_SIGNAL_LIVE_PRIMARY=0：主链不 spawn、不算降级（生产只跑第二链）。"""
+    _patch_factor_paths(monkeypatch)
+    monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_PRIMARY", False)
+    manager = SignalIngestManager()
+    assert manager._factor_binary_ready() is False
+
+    # 关闭时起链路：主链跳过，`_factor_degraded` 保持空（不误报降级）
+    manager._factor_signals = ["/x/a.so"]
+    manager._factor_live = False
+    monkeypatch.setattr(manager, "_spawn_factor", _boom)
+    monkeypatch.setattr(manager, "_spawn_factor_live", _boom)
+    monkeypatch.setattr(manager, "_enable_score_link", lambda: False)
+    asyncio.run(manager._launch("live", "20260909", 0.0))
+    assert manager._factor_degraded == ""
+
+
+async def _boom(*_a, **_k):
+    raise AssertionError("不应被调用")

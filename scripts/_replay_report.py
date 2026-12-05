@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""replay-to.sh 的第 7 步：校验回放落点 + 打印 84 个参数。
+"""replay-to.sh 的第 7 步：校验回放落点 + 打印 249 个参数。
 
 独立成文件（不再用 heredoc）：heredoc 套在 `( cd ... && ... <<'PY' )` 里时，
 bash 偶发把内容行当命令执行（实测报 `line 225: out:: command not found`），
@@ -24,6 +24,9 @@ from pathlib import Path
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
+#: 报告打印/复现用的模型（= 线上 registry 的主模型 `limit_up_v3`，249 列）。
+MODEL_ID = "limit_up_v3"
+
 
 def hm(sec: float | None) -> str:
     return str(datetime.timedelta(seconds=int(sec))) if sec is not None else "-"
@@ -32,6 +35,36 @@ def hm(sec: float | None) -> str:
 def tsec(text: str) -> float:
     h, m, s = text.split(":")[:3]
     return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def _resolve_source(source: str) -> Path:
+    """与 `runner/multi_main` 同口径：相对路径相对 `QSG_SHM_DIR`（默认 /dev/shm）。"""
+    path = Path(source)
+    if path.is_absolute():
+        return path
+    return Path(os.getenv("QSG_SHM_DIR", "").strip() or "/dev/shm") / path
+
+
+def factor_segment(model_id: str) -> Path:
+    """该模型实际吃的因子段（先看 `QSG_MODEL_FACTOR_SEGMENT`，再退回 `QSG_FACTOR_SEGMENT`）。"""
+    for item in os.getenv("QSG_MODEL_FACTOR_SEGMENT", "").split(","):
+        name, _, source = item.strip().partition("=")
+        if name.strip() == model_id and source.strip():
+            return _resolve_source(source.strip())
+    return _resolve_source(os.getenv("QSG_FACTOR_SEGMENT", "").strip() or "qsg_factors")
+
+
+def model_bundle(model_id: str) -> Path:
+    """`<models_root>/<model_id>/<version>/model`（本脚本在 service/ 下跑）。"""
+    explicit = os.getenv("QSG_REPLAY_MODEL_BUNDLE", "").strip()
+    if explicit:
+        return Path(explicit)
+    root = os.getenv("QSG_MODELS_ROOT", "").strip()
+    models_root = Path(root) if root else Path("models")
+    candidates = sorted(p for p in (models_root / model_id).glob("*/model") if p.is_dir())
+    if not candidates:
+        raise SystemExit(f"找不到模型 bundle：{models_root / model_id}/*/model")
+    return candidates[-1]
 
 
 def main(argv: list[str]) -> int:
@@ -92,76 +125,66 @@ def main(argv: list[str]) -> int:
             SELECT s.ts_code FROM {table} s
             JOIN model_score_latest v
               ON v.ts_code = s.ts_code AND v.trade_date = s.trade_date
-             AND v.model_id = 'limit_up_v2' AND v.output_name = 'seal_prob'
+             AND v.model_id = ? AND v.output_name = 'seal_prob'
             WHERE s.trade_date = ?
             ORDER BY v.value DESC LIMIT 1
         """
         for table in ("first_board_auction_snapshot", "first_board_intraday_snapshot",
                       "consecutive_auction_snapshot", "consecutive_intraday_snapshot"):
-            row = conn.execute(pick_sql.format(table=table), (date,)).fetchone()
+            row = conn.execute(pick_sql.format(table=table), (date, MODEL_ID)).fetchone()
             if row:
                 symbol = row[0]
                 print(f"   自动选票: {symbol}（来自 {table}，封板概率最高的行）")
                 break
     conn.close()
 
-    # ── 84 个参数 ──────────────────────────────────────────────────────
+    # ── 249 个参数 ─────────────────────────────────────────────────────
     if not symbol:
-        print("   ⚠ 看板里没有可用的票，跳过 84 参数")
+        print("   ⚠ 看板里没有可用的票，跳过 249 参数")
         return 0 if aligned else 1
 
-    import numpy as np
-
-    from app.models.pkl_booster import load_model, raw_predict
+    from app.models.pkl249 import OUT_SEAL_PROB, load_model
     from app.runner.factor_snapshot import FactorSnapshot
     from app.runner.pipeline import _group_by_symbol
-    from app.score.pkl84 import SPECS, feature_row
-    from app.score.pkl84.assemble import to_qlib_code
-    from app.score.pkl84.daily_block import build_block
+    from app.score.pkl249 import FEATURE_NAMES, SPECS, resolve
 
-    with FactorSnapshot("/dev/shm/qsg_factors_step1") as snap_reader:
+    segment = factor_segment(MODEL_ID)
+    with FactorSnapshot(str(segment)) as snap_reader:
         reading = snap_reader.read()
     row = _group_by_symbol(reading).get(symbol, {})
-    daily = build_block(date).get(to_qlib_code(symbol)) or {}
-    vec = feature_row(row, daily)
+    vec = [resolve(spec, row) for spec in SPECS]
     nan = sum(1 for v in vec if v != v)
 
-    print(f"\n   === {symbol} 84 个参数（因子段 {len(reading.values)} 槽，非空 {84 - nan}/84）===")
-    print(f"   {'#':>3} {'列名':46s} {'来源':5s} {'值':>15s}  备注")
-    for i, (spec, value) in enumerate(zip(SPECS, vec)):
-        if spec.source == "shm":
-            key = next((k for k in spec.row_keys if k in row), spec.row_keys[0])
-            note = f"段:{key.split('.', 1)[1]}" if key in row else "段内无此键"
-            if spec.divisor:
-                num = row.get(key)
-                den = daily.get(spec.divisor)
-                note = f"{num:.0f} ÷ {den:.0f}" if num is not None and den else "分母缺失"
-        else:
-            note = "日线块" if spec.name in daily else "日线块无此列"
+    print(f"\n   === {symbol} 249 个参数（因子段 {segment}，{len(reading.values)} 槽，"
+          f"非空 {len(SPECS) - nan}/{len(SPECS)}）===")
+    print(f"   {'#':>3} {'huaxin':<12} {'信号':<22} {'字段':<44} {'值':>14s}  备注")
+    for i, (spec, feature, value) in enumerate(zip(SPECS, FEATURE_NAMES, vec)):
+        note = f"段:{spec.signal}" if any(k in row for k in spec.row_keys) else "段内无此键"
         shown = "NaN" if value != value else f"{value:.6g}"
-        print(f"   {i:>3} {spec.name:46s} {spec.source:5s} {shown:>15s}  {note}")
+        print(f"   {i:>3} {feature:<12} {spec.signal:<22} {spec.name:<44} {shown:>14}  {note}")
 
-    clf = load_model("models/limit_up_v2/v1/model/limit_up_b0_clf.pkl", output_name="p")
-    reg = load_model("models/limit_up_v2/v1/model/limit_up_b0_reg.pkl",
-                     output_name="p", transform="raw")
-    matrix = np.array([vec], dtype="float64")
-    # 统一走 raw_predict：LightGBM 吃 numpy、XGBoost 3.x 只吃 DMatrix/inplace_predict。
-    seal = float(raw_predict(clf.booster, matrix)[0])
-    score = float(raw_predict(reg.booster, matrix)[0])
-    print(f"\n   复现: seal_prob={seal:.6f}  score={score:.6f}")
+    # 与看板对照：直接走线上模型入口（含覆盖率闸门），复现出的就是 Runner 喂进去的那一份
+    seal = None
+    try:
+        model = load_model(model_bundle(MODEL_ID))
+        for item in model.predict([row], trade_date=date):
+            if item.get("ts_code") == symbol:
+                seal = float(item[OUT_SEAL_PROB])
+    except Exception as exc:  # noqa: BLE001 - 报告脚本，模型不可用不该中断落点校验
+        print(f"   ⚠ 模型出分失败：{exc}")
+    print(f"\n   复现: seal_prob={seal:.6f}" if seal is not None else "\n   复现: 未出分（覆盖率不足或模型不可用）")
 
     # 与看板实际值对照（同一条 db 里的最新一轮）
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     board = dict(conn.execute(
         "SELECT output_name, value FROM model_score_latest "
-        "WHERE trade_date = ? AND ts_code = ? AND model_id = 'limit_up_v2'", (date, symbol)
+        "WHERE trade_date = ? AND ts_code = ? AND model_id = ?", (date, symbol, MODEL_ID)
     ))
     conn.close()
-    if board:
-        print(f"   看板: seal_prob={board.get('seal_prob'):.6f}  score={board.get('score'):.6f}"
-              if board.get("seal_prob") is not None else "")
-        if board.get("seal_prob") is not None:
-            aligned &= abs(board["seal_prob"] - seal) < 1e-6
+    if board.get(OUT_SEAL_PROB) is not None:
+        print(f"   看板: seal_prob={board[OUT_SEAL_PROB]:.6f}")
+        if seal is not None:
+            aligned &= abs(board[OUT_SEAL_PROB] - seal) < 1e-6
 
     print("\n   " + ("全部对齐 ✓" if aligned else "有偏差，见上面的 ⚠"))
     return 0 if aligned else 1

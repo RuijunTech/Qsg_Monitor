@@ -1,7 +1,9 @@
 """看板数据版本号：写入侧 bump，广播侧据此决定是否重建。
 
 快照表（``first_board_*_snapshot`` 等）由 ``signal_ingest._update_board_snapshots``
-写入；广播（``broadcast``）只在版本变化时才重建看板，避免无行情时空读 6 张表。
+按 ``BOARD_SNAPSHOT_WRITE_S``（默认 5s）写入；广播（``broadcast``）只在版本变化时才
+重建看板，避免无行情时空读 6 张表。帧内实时值（最新价/涨幅/成交额）由
+``board.value_cache`` 供给，与落库周期解耦。
 
 进程内单例（每个进程一个模块实例；写入/读取都在同一 uvicorn app 进程内）。
 """

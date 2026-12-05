@@ -291,62 +291,58 @@ async def test_quote_control_start_initial_non_trading_day(monkeypatch):
     await control.shutdown()
 
 
-# ── MdbxQuoteSource：门闩 + 退出归因 ────────────────────────────────────
+# ── MdbxQuoteSource：订阅宿主 tick 流 ───────────────────────────────────
+class _FakeFeed:
+    """替身：SignalIngestManager.subscribe_ticks()。
+
+    ``lines`` 为 None 表示「永不到 EOF」（live 跟随），用于断言不阻塞。
+    """
+
+    def __init__(self, lines):
+        self._lines = lines
+
+    async def subscribe_ticks(self):
+        if self._lines is None:
+            return
+        for line in self._lines:
+            yield line.encode("utf-8")
+
+
 @pytest.mark.asyncio
 async def test_mdbx_source_skips_non_trading_day(monkeypatch):
     monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: False)
-    source = MdbxQuoteSource(date=NON_TRADING, cursor_store=_FakeCursorStore())
+    source = MdbxQuoteSource(
+        date=NON_TRADING, feed=_FakeFeed([_tick_line(9)]), cursor_store=_FakeCursorStore()
+    )
     assert [tick async for tick in source.stream()] == []
 
 
 @pytest.mark.asyncio
-async def test_mdbx_source_waits_for_gate_then_consumes(tmp_path, monkeypatch):
-    """先无数据 → 不 spawn；数据出现 → 自动读取（9:00 启动、9:15 建库）。"""
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    monkeypatch.setattr(gate_mod, "GATE_POLL_MS", 20)
-    monkeypatch.setattr(mdbx_mod, "mdbx_gate", MdbxDataGate())
+async def test_mdbx_source_consumes_host_tick_feed(monkeypatch):
+    """宿主 stdout → 解析 → 节流落游标（进程生命周期已由 signal_ingest 负责）。"""
     monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: True)
-
-    # 假 reader：输出 2 条 tick 后正常退出
-    fake_bin = tmp_path / "fake_quote_live"
-    fake_bin.write_text(
-        "#!/usr/bin/env python3\n"
-        "import sys\n"
-        f"sys.stdout.write({_tick_line(9)!r} + '\\n')\n"
-        f"sys.stdout.write({_tick_line(10)!r} + '\\n')\n"
-        "sys.stdout.flush()\n",
-        encoding="utf-8",
-    )
-    fake_bin.chmod(0o755)
-    monkeypatch.setattr(mdbx_mod, "QUOTE_LIVE_BIN", str(fake_bin))
-
     store = _FakeCursorStore()
-    source = MdbxQuoteSource(date=DATE, cursor_store=store)
-
-    async def _publish_later():
-        await asyncio.sleep(0.1)
-        _day_dir(tmp_path, DATE, ready=True)
-
-    asyncio.create_task(_publish_later())
+    source = MdbxQuoteSource(
+        date=DATE,
+        feed=_FakeFeed([_tick_line(9), _tick_line(10)]),
+        cursor_store=store,
+    )
     ticks = await asyncio.wait_for(_collect(source), 5)
     assert [t.recv_idx for t in ticks] == [9, 10]
-    assert 10 in store.saved or store.saved[-1] == 11
+    # 结束时落最终游标（recv+1）
+    assert store.saved[-1] == 11
+
+
+@pytest.mark.asyncio
+async def test_mdbx_source_ends_when_feed_closes(monkeypatch):
+    """宿主正常退出（收盘/回放读尽）→ 订阅结束，不重启。"""
+    monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: True)
+    source = MdbxQuoteSource(date=DATE, feed=_FakeFeed([]), cursor_store=_FakeCursorStore())
+    assert await asyncio.wait_for(_collect(source), 5) == []
 
 
 async def _collect(source) -> list:
     return [tick async for tick in source.stream()]
-
-
-@pytest.mark.asyncio
-async def test_mdbx_source_gives_up_when_deadline_passed(tmp_path, monkeypatch):
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    monkeypatch.setattr(gate_mod, "GATE_POLL_MS", 20)
-    monkeypatch.setattr(gate_mod, "GATE_WAIT_UNTIL", "00:00")
-    monkeypatch.setattr(mdbx_mod, "mdbx_gate", MdbxDataGate())
-    monkeypatch.setattr(tcal_mod, "cached_verdict", lambda date: True)
-
-    source = MdbxQuoteSource(date=DATE, cursor_store=_FakeCursorStore())
-    assert await asyncio.wait_for(_collect(source), 5) == []
 
 
 # ── SignalIngestManager：门闩 + 链路一监督 ───────────────────────────────
@@ -387,90 +383,15 @@ async def test_signal_ingest_after_gate_open_launches(monkeypatch, tmp_path):
 
 def test_signal_ingest_marks_unavailable_links(monkeypatch):
     manager = SignalIngestManager()
-    monkeypatch.setattr(manager, "_binary_ready", staticmethod(lambda: False))
     monkeypatch.setattr(manager, "_factor_binary_ready", staticmethod(lambda: False))
     manager._mark_unavailable_links()
-    assert "quote-ingest 不可用" in manager.degraded
     assert "qsg-signal-live 不可用" in manager.factor_degraded
+    assert "qsg-signal-live 不可用" in manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_clean_exit_not_restarted(monkeypatch):
-    manager = SignalIngestManager()
-    manager._proc = _FakeProc(returncode=0)
-    spawned = []
-
-    async def _fake_spawn(mode, date, speed):
-        spawned.append(mode)
-
-    monkeypatch.setattr(manager, "_spawn_quote_ingest", _fake_spawn)
-    await manager._maybe_restart_quote_ingest()
-    assert spawned == []
-    assert manager._proc_closed
-    assert not manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_not_ready_waits_without_budget(tmp_path, monkeypatch):
-    """决定 5：当日行情未就绪 → 回门闩等待，不消耗崩溃预算、不降级。"""
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    manager = SignalIngestManager()
-    manager._date = DATE
-    manager._proc = _FakeProc(returncode=1)
-    manager._proc_tail.add("open db fail: dir not found: /srv/quote/data/20261013")
-    spawned = []
-
-    async def _fake_spawn(mode, date, speed):
-        spawned.append(mode)
-
-    monkeypatch.setattr(manager, "_spawn_quote_ingest", _fake_spawn)
-    await manager._maybe_restart_quote_ingest()
-
-    assert spawned == []
-    assert manager._proc_budget.failures == 0
-    assert not manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_not_ready_after_deadline_degrades(tmp_path, monkeypatch):
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    monkeypatch.setattr(gate_mod, "GATE_WAIT_UNTIL", "00:00")
-    manager = SignalIngestManager()
-    manager._date = DATE
-    manager._proc = _FakeProc(returncode=1)
-    manager._proc_tail.add("dir not found: /srv/quote/data/20261013")
-
-    await manager._maybe_restart_quote_ingest()
-    assert "未就绪" in manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_crash_restarts_with_backoff(tmp_path, monkeypatch):
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    manager = SignalIngestManager()
-    manager._date = DATE
-    manager._proc = _FakeProc(returncode=1)
-    manager._proc_tail.add("quote-ingest error: 磁盘 I/O 错误")
-    spawned = []
-
-    async def _fake_spawn(mode, date, speed):
-        spawned.append(mode)
-
-    async def _fake_wait_open(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(manager, "_spawn_quote_ingest", _fake_spawn)
-    monkeypatch.setattr(manager, "_wait_open", _fake_wait_open)
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager, "_reset_segment", staticmethod(lambda segment: None)
-    )
-
-    await manager._maybe_restart_quote_ingest()
-    assert spawned == ["live"]
-    assert manager._proc_budget.failures == 1
-    # 退避序列首个间隔为 10s（与因子宿主口径一致）
-    assert manager._proc_budget.next_retry > 0.0
-
-    manager._proc = _FakeProc(returncode=1)
-    await manager._maybe_restart_quote_ingest()
-    assert spawned == ["live"]  # 退避期内不重启

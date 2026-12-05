@@ -15,9 +15,9 @@ from dataclasses import dataclass
 
 # ── 产出方（owner）标识 ────────────────────────────────────────────────────────
 
-SEAL_SIGNAL = "聚合层 seal-signal 封板状态机"
-MARKET_SNAPSHOT = "聚合层 MarketSnapshotStore（tick 中转）"
-AGGREGATION_INTRADAY = "聚合层（shm 快照 MarketSnapshotStore 实时值 / seal-signal 事件时点值）"
+SEAL_SIGNAL = "因子链 tick 出口（首次入池 tick；不依赖封板状态机）"
+MARKET_SNAPSHOT = "因子链 tick 出口（tick_cache）"
+AGGREGATION_INTRADAY = "因子链 tick 出口（tick_cache 实时值）/ 历史 stock_status 事件时点值"
 TOPIC_ENGINE = "题材引擎 SectorEngine.topic_window"
 EVENT_DB = "外部事件库 events.db"
 LU_DESC = "Tushare limit_list_ths 涨停池 / kpl_list（盘前落库）"
@@ -30,7 +30,7 @@ DERIVED_FROM_SOURCE = "各来源主键派生（ts_code → 6 位）"
 
 # 按表差异标注（与 docs/design/board/board-contract.md §2「按表差异」列一致）
 SAME_FOR_ALL_TABLES = "6 表相同"
-PER_TABLE_TIME = "按表：time_source=auction 的竞价表取 auction_limit.time；time_source=seal 的其余 4 表取 first_seal_time → first_touch_time"
+PER_TABLE_TIME = "按表：time_source=auction 的竞价表取 auction_limit.time；time_source=seal 的其余 4 表取首次入池 tick 时间"
 PER_TABLE_PCT_CHG = "按表：仅 time_source=auction 的竞价表在盘中值缺失时降级用 auction_pct；盘中表保持 null"
 PER_TABLE_SCORE = "6 表共用：runner 模式读 release_id 非空行（取最新 activation_seq）；in_process 模式读 strategy_id=limit_up_v1"
 PER_TABLE_SEAL_PROB = "6 表共用：与 score 同一来源行"
@@ -58,16 +58,16 @@ class ColumnSpec:
 
 
 COLUMNS: tuple[ColumnSpec, ...] = (
-    ColumnSpec("time", "时间", SEAL_SIGNAL, "immutable.db.stock_status.first_seal_time/first_touch_time（竞价表用 auction_limit.time）；触板未封板标的不落库首触时间", per_table=PER_TABLE_TIME),
+    ColumnSpec("time", "时间", SEAL_SIGNAL, "immutable.db.<table>.time（首次入池 tick；竞价表为 09:25 竞价 tick）；不再取 first_seal_time/first_touch_time", per_table=PER_TABLE_TIME),
     ColumnSpec("topics", "概念", TOPIC_ENGINE, "topic_window 题材名（候选取前 5，按 hot_num 取前 3）", "手工补录 service/data/manual_topics.csv（一行一只，覆盖 events.db.layer）→ 降级 events.db.layer（占位符按 NULL）→ 降级同花顺概念（ths_member，泛标签过滤，按 events.reason 相关度重排，最多 3 个；无概念时用行业）→ 仍无 → []（前端显示 -）"),
     ColumnSpec("reason", "异动原因", LU_DESC, "immutable.db.stock_basic.lu_desc（Tushare limit_list_ths 涨停池 → kpl_list，盘前落库）", "降级 events.db.reason；仍无 → null（前端显示 -）"),
     ColumnSpec("code", "代码", DERIVED_FROM_SOURCE, "各来源 ts_code → 6 位代码", "无代码则整行丢弃"),
     ColumnSpec("name", "名称", STOCK_BASIC, "immutable.db.stock_basic.name", "降级 market_state.stock_names → daily_limit.name；仍无 → 6 位代码"),
-    ColumnSpec("pct_chg", "涨幅", AGGREGATION_INTRADAY, "shm 快照 pct_chg（仅当日、每 tick）；无快照或无可用价时回落 immutable.db.stock_status.pct_chg（封板事件时点值）", "竞价表降级同源的竞价涨幅；否则 null", PER_TABLE_PCT_CHG),
-    ColumnSpec("amount", "金额", MARKET_SNAPSHOT, "shm 快照槽 amount（tick acc_turover，元，仅当日）", "null（历史日期无快照 → null）"),
+    ColumnSpec("pct_chg", "涨幅", AGGREGATION_INTRADAY, "tick_cache pct_chg（因子链 stdout，仅当前会话、每 tick）；无实时值/无可用价时回落 immutable.db.stock_status.pct_chg（历史事件时点值）", "竞价表降级同源的竞价涨幅；否则 null", PER_TABLE_PCT_CHG),
+    ColumnSpec("amount", "金额", MARKET_SNAPSHOT, "tick_cache amount（因子链 stdout 的 tick acc_turover，元，仅当前会话）", "null（历史日期无实时值 → null）"),
     ColumnSpec("float_mv", "流值", DAILY_BASIC,
                "当日：daily_basic.float_share × 最新价 现算（circ_mv 盘中未发布）；无股本/无现价回落基准日 circ_mv；历史日期用当日 circ_mv（万元 → 元）"),
-    ColumnSpec("price", "最新价", AGGREGATION_INTRADAY, "shm 快照 price（仅当日、每 tick）；无快照或无可用价时回落 immutable.db.stock_status.price（封板事件时点值）", "null（非正价格按缺失处理 → null）"),
+    ColumnSpec("price", "最新价", AGGREGATION_INTRADAY, "tick_cache price（因子链 stdout，仅当前会话、每 tick）；无实时值/无可用价时回落 immutable.db.stock_status.price（历史事件时点值）", "null（非正价格按缺失处理 → null）"),
     ColumnSpec("auction_pct", "竞价涨幅", AUCTION_SNAPSHOT, "immutable.db.auction_limit.pct_chg（09:25 撮合价 vs 昨收）"),
     ColumnSpec("auction_amount", "竞价金额", AUCTION_SNAPSHOT, "immutable.db.auction_limit.amount（09:25 累计成交额，元）"),
 )
@@ -112,14 +112,22 @@ def _base_columns_payload() -> list[dict]:
     ]
 
 
-def panels_columns() -> list[dict]:
+def panels_columns(seal_prob_label: str | None = None) -> list[dict]:
     """全量列序（D18）：基础列（代码定义）+ 模型列（DB 驱动），按 display_order 排序。
 
     同值按 column_key 字典序稳定排序；模型列带 format/unit（词表见 §5.5）。
+
+    ``seal_prob_label``：历史视图中封板概率实际用了旧模型时，把准入列的名字
+    改成「封板概率(v2)」等（见 ``_snapshot_common.build_rows`` 的兜底链）。
     """
     from . import sources
 
     merged = _base_columns_payload() + sources.load_model_columns()
+    if seal_prob_label:
+        admission = sources.load_admission_output()
+        for col in merged:
+            if admission and col["key"] == admission:
+                col["label"] = seal_prob_label
     merged.sort(key=lambda col: (int(col["display_order"]), str(col["key"])))
     return merged
 NEWS_STORE = "events.db.title（缺失回落 topic_name），截断 28 字 + 事件距今标签"

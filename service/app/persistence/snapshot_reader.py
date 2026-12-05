@@ -1,6 +1,6 @@
 """MarketSnapshotStore 快照读取器（Python 侧 mmap 读全市场快照）。
 
-Rust quote-ingest 的 MarketSnapshotStore 用共享内存维护全市场快照：
+Rust 侧 MarketSnapshotStore 用共享内存维护全市场快照（写端不在本仓库）：
 - 元数据：市场时间 / tick 计数 / 最近 tick 时间（连接监控）
 - 快照槽：每只股票的最新状态（价格/涨跌幅/涨停价/昨收/盘口/封板状态）
 
@@ -68,11 +68,16 @@ OFF_ACC_VOLUME = 178  # i64 累计成交量（股）
 OFF_OPEN = 186  # f64
 OFF_HIGH = 194  # f64
 OFF_LOW = 202  # f64
+# 布局版本 3 起：封板判定内置（替代 libseal_signal.so）后新增
+OFF_FIRST_TOUCH_TIME_NS = 210  # i64 首触时间（当日纳秒）
+OFF_ZHABAN_COUNT = 218  # u32 炸板次数
 
 #: Meta 内的布局版本偏移（旧写端该区域为 0）。
 OFF_LAYOUT_VERSION = 32
 #: 带 open/high/low 的最低布局版本。
 LAYOUT_VERSION_WITH_OHLC = 2
+#: 带 first_touch_time / zhaban_count 的最低布局版本（封板判定内置）。
+LAYOUT_VERSION_WITH_SEAL_STATE = 3
 
 
 def _hms_from_secs(secs: int) -> str:
@@ -187,6 +192,10 @@ class MarketSnapshotReader:
         """当前段是否携带当日开/高/低。"""
         return self.layout_version() >= LAYOUT_VERSION_WITH_OHLC
 
+    def has_seal_state(self) -> bool:
+        """当前段是否携带首触时间 / 炸板次数（v3）。"""
+        return self.layout_version() >= LAYOUT_VERSION_WITH_SEAL_STATE
+
     @property
     def unique_id(self) -> str:
         """段唯一 id（段重建会变，可作缓存键）。"""
@@ -282,6 +291,9 @@ class MarketSnapshotReader:
         day_open = col(_np.float64, OFF_OPEN) if with_ohlc else None
         day_high = col(_np.float64, OFF_HIGH) if with_ohlc else None
         day_low = col(_np.float64, OFF_LOW) if with_ohlc else None
+        with_seal = self.has_seal_state()
+        first_touch_ns = col(_np.int64, OFF_FIRST_TOUCH_TIME_NS) if with_seal else None
+        zhaban = col(_np.uint32, OFF_ZHABAN_COUNT) if with_seal else None
 
         out: dict[str, dict] = {}
         for i, symbol in enumerate(self._symbols(n)):
@@ -314,12 +326,16 @@ class MarketSnapshotReader:
                 "open": day_open[i] if with_ohlc else None,
                 "high": day_high[i] if with_ohlc else None,
                 "low": day_low[i] if with_ohlc else None,
+                # 首触时间/炸板次数（布局版本 ≥3 才有效，否则缺失）
+                "first_touch_time": _ns_to_hms(int(first_touch_ns[i])) if with_seal else "",
+                "zhaban_count": int(zhaban[i]) if with_seal else 0,
             }
         return out
 
     def _read_py(self, stock_count: int) -> dict[str, dict]:
         out = {}
         with_ohlc = self.has_ohlc()
+        with_seal = self.has_seal_state()
         for i in range(stock_count):
             base = SLOTS_OFFSET + i * SLOT_SIZE
             sym_bytes = self._mm[base + OFF_SYMBOL: base + OFF_SYMBOL + 16]
@@ -357,5 +373,14 @@ class MarketSnapshotReader:
                          if with_ohlc else None),
                 "low": (struct.unpack_from("<d", self._mm, base + OFF_LOW)[0]
                         if with_ohlc else None),
+                # 首触时间/炸板次数（布局版本 ≥3 才有效）
+                "first_touch_time": (
+                    _ns_to_hms(struct.unpack_from("<q", self._mm, base + OFF_FIRST_TOUCH_TIME_NS)[0])
+                    if with_seal else ""
+                ),
+                "zhaban_count": (
+                    struct.unpack_from("<I", self._mm, base + OFF_ZHABAN_COUNT)[0]
+                    if with_seal else 0
+                ),
             }
         return out

@@ -1,4 +1,4 @@
-"""昨日池今日（`tables[].prev_pool`）：live 计算/落库、历史读取、kline 回退。"""
+"""昨日池今日（`tables[].prev_pool`）：live 计算/落库、历史读取、daily 回退。"""
 
 from __future__ import annotations
 
@@ -55,18 +55,6 @@ def _seed_pool(path: str, codes: list[str], *, close=None, price=None, updated=N
                 (updated or {}).get(code),
             ),
         )
-    conn.commit()
-    conn.close()
-
-
-def _seed_kline(path: str, trade_date: str, rows: list[tuple[str, str, float]]):
-    conn = sqlite3.connect(path)
-    conn.executemany(
-        "INSERT INTO kline_bar "
-        "(trade_date, ts_code, timeframe, bar_time, open, high, low, close, volume) "
-        "VALUES (?,?,'1min',?,0,0,0,?,0)",
-        [(trade_date, code, bar_time, close) for code, bar_time, close in rows],
-    )
     conn.commit()
     conn.close()
 
@@ -260,8 +248,8 @@ def test_historical_reads_stored_values(monkeypatch, tmp_path):
     }
 
 
-def test_partial_stored_rows_below_coverage_use_kline(monkeypatch, tmp_path):
-    """库存值覆盖率低于阈值（残缺样本，如 12/88）→ 不拿它算均值，整表交给 kline。"""
+def test_partial_stored_rows_below_coverage_use_daily(monkeypatch, tmp_path):
+    """库存值覆盖率低于阈值（残缺样本，如 12/88）→ 不拿它算均值，改用 Tushare daily。"""
     path = _db(monkeypatch, tmp_path)
     _seed_pool(
         path,
@@ -269,14 +257,14 @@ def test_partial_stored_rows_below_coverage_use_kline(monkeypatch, tmp_path):
         close={"600000.SH": 10.0, "600001.SH": 10.0},
         price={"600000.SH": 11.0},  # 只有一行有库存 → 覆盖率 0.5
     )
-    _seed_kline(path, D1, [("600000.SH", "14:59:00", 10.0), ("600001.SH", "14:59:00", 10.0)])
-    _seed_kline(path, D, [("600000.SH", "14:59:00", 12.0), ("600001.SH", "14:59:00", 12.0)])
+    monkeypatch.setattr(
+        prev_pool, "_daily_map", lambda date: {"600000.SH": (12.0, 10.0), "600001.SH": (12.0, 10.0)}
+    )
     monkeypatch.setattr(prev_pool, "_is_live", lambda date: False)
     monkeypatch.setattr(prev_pool, "prev_trade_date", lambda date: D1)
-    monkeypatch.setattr(prev_pool, "_fallback_enabled", lambda: True)
 
     result = prev_pool.metrics(D, TABLE)
-    assert result["source"] == "kline"
+    assert result["source"] == "daily"
     assert result["avg_pct"] == 20.0  # 两只都是 10 -> 12
 
 
@@ -336,31 +324,34 @@ def test_replay_before_0925_does_not_fall_back_to_stored(monkeypatch, tmp_path):
     assert prev_pool.metrics(D, TABLE) is None
 
 
-def test_kline_fallback_when_no_stored_values(monkeypatch, tmp_path):
+def test_daily_fallback_when_no_stored_values(monkeypatch, tmp_path):
+    """无库存 next_day_price → Tushare daily（kline 回退已停用）。"""
     path = _db(monkeypatch, tmp_path)
     _seed_pool(path, ["600000.SH", "600001.SH"])
-    _seed_kline(path, D1, [("600000.SH", "14:59:00", 10.0), ("600001.SH", "14:59:00", 10.0)])
-    _seed_kline(path, D, [("600000.SH", "14:59:00", 11.0), ("600001.SH", "15:00:00", 9.5)])
+    monkeypatch.setattr(
+        prev_pool, "_daily_map", lambda date: {"600000.SH": (11.0, 10.0), "600001.SH": (9.5, 10.0)}
+    )
     monkeypatch.setattr(prev_pool, "_is_live", lambda date: False)
     monkeypatch.setattr(prev_pool, "prev_trade_date", lambda date: D1)
-    monkeypatch.setattr(prev_pool, "_fallback_enabled", lambda: True)
 
     result = prev_pool.metrics(D, TABLE)
     assert result == {
         "avg_pct": 2.5,
         "updated_at": "2026-11-19 15:00:00",
-        "source": "kline",
+        "source": "daily",
     }
 
 
-def test_kline_fallback_can_be_disabled(monkeypatch, tmp_path):
+def test_daily_fallback_can_be_disabled(monkeypatch, tmp_path):
+    """daily 回退关闭 + 无库存值 → None（前端显示 -）。"""
     path = _db(monkeypatch, tmp_path)
     _seed_pool(path, ["600000.SH"])
-    _seed_kline(path, D1, [("600000.SH", "14:59:00", 10.0)])
-    _seed_kline(path, D, [("600000.SH", "14:59:00", 11.0)])
+    monkeypatch.setattr(
+        prev_pool, "_daily_map", lambda date: {"600000.SH": (11.0, 10.0)}
+    )
     monkeypatch.setattr(prev_pool, "_is_live", lambda date: False)
     monkeypatch.setattr(prev_pool, "prev_trade_date", lambda date: D1)
-    monkeypatch.setattr(prev_pool, "_fallback_enabled", lambda: False)
+    monkeypatch.setattr(prev_pool, "_daily_enabled", lambda: False)
 
     assert prev_pool.metrics(D, TABLE) is None
 

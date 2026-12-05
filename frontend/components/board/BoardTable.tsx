@@ -35,10 +35,21 @@ export type ContentField = 'reason' | 'news';
 type SortKey = string;
 
 /** 封板概率低于该值：默认由「隐藏跌破行」前端过滤（库不删）。
- *  与后端「盘中表准入门槛」无关，是独立的展示口径（2026-12-01 定为 0.85，与后端盘中展示门槛一致）。 */
-export const FALLEN_SEAL_PROB = 0.85;
+ *  与后端「盘中表准入门槛」同口径（2026-12-04 由 0.86 统一调整为 0.8）。 */
+export const FALLEN_SEAL_PROB = 0.8;
 export const isFallenRow = (row: BoardRow): boolean =>
   row.seal_prob != null && row.seal_prob < FALLEN_SEAL_PROB;
+
+/** 「隐藏涨停」硬编码阈值：封单金额（元）严格大于 3000 万元才隐藏。
+ *  判定 = 达到涨停价（`price >= upper_limit`）**且**封单金额超阈值，缺一不可。
+ *  封单金额当日是实时 tick（bid_p1 × bid_v1），历史日期是封板事件时点值。 */
+export const LIMIT_UP_SEAL_AMOUNT = 30_000_000;
+export const isLimitUpRow = (row: BoardRow): boolean =>
+  row.price != null &&
+  row.upper_limit != null &&
+  row.price >= row.upper_limit &&
+  row.seal_amount != null &&
+  row.seal_amount > LIMIT_UP_SEAL_AMOUNT;
 
 // ── 13 列定义：展示顺序/列宽都由此驱动（顺序、宽度可拖拽，见下方 shared store）──
 // 列宽按「内容刚好放得下 + 不横滚」定：单元格内边距只留 px-1(8px)，12 个固定列
@@ -155,13 +166,15 @@ function updatePrefs(next: Prefs) {
   listeners.forEach((l) => l());
 }
 
-// 动态列到达/变化时把新列键合入存档（增量插入，不动用户已有顺序/宽度）：
-// 按后端 payload 位置插到最近的已知列之后；被后端下线的列从存档里移除。
+// 动态列到达/变化时把新列键合入存档：基础列保留用户已有顺序/宽度；
+// **模型列顺序以后端 payload 为准**（列语义/优先级由后端 display_order 决定，
+// 如「炸板率」必须紧跟「封板概率」）。被后端下线的列从存档里移除。
 function ensureColumns(defaultOrder: string[]): void {
   const known = new Set(defaultOrder);
-  const order = prefs.order.filter((k) => known.has(k));
+  // 模型列 key 形如 `<model_id>.<output_name>`，含 '.'；基础列都不是这种形态。
+  const modelKeys = new Set(defaultOrder.filter((k) => k.includes('.')));
+  const order = prefs.order.filter((k) => known.has(k) && !modelKeys.has(k));
   const missing = defaultOrder.filter((k) => !order.includes(k));
-  if (!missing.length && order.length === prefs.order.length) return;
   for (const key of missing) {
     let insertAt = 0;
     for (let i = defaultOrder.indexOf(key) - 1; i >= 0; i--) {
@@ -171,9 +184,15 @@ function ensureColumns(defaultOrder: string[]): void {
     order.splice(insertAt, 0, key);
   }
   const widths = { ...prefs.widths };
+  let widthsChanged = false;
   for (const key of order) {
-    if (!(key in widths) && !FLEX_KEYS.has(key)) widths[key] = key in DEFAULT_WIDTHS ? DEFAULT_WIDTHS[key] : MODEL_WIDTH;
+    if (!(key in widths) && !FLEX_KEYS.has(key)) {
+      widths[key] = key in DEFAULT_WIDTHS ? DEFAULT_WIDTHS[key] : MODEL_WIDTH;
+      widthsChanged = true;
+    }
   }
+  const sameOrder = order.length === prefs.order.length && order.every((k, i) => k === prefs.order[i]);
+  if (sameOrder && !widthsChanged) return;
   updatePrefs({ order, widths });
 }
 
@@ -185,6 +204,9 @@ interface Props {
   hideHidden?: boolean;
   /** 隐藏「已跌破 FALLEN_SEAL_PROB」的行（前端过滤，不动库；与表头计数保持一致）。 */
   hideFallen?: boolean;
+  /** 隐藏「达到涨停价且封单 > LIMIT_UP_SEAL_AMOUNT」的行（前端过滤，不动库）。
+   *  页面层只对首板盘中/连板盘中传入（其它表不生效）。 */
+  hideLimitUp?: boolean;
 }
 
 // 可拖拽表头：整格拖动换位（>5px 才算拖动，否则算点击排序）；右缘 handle 拖列宽。
@@ -239,7 +261,7 @@ function SortableTh({
   );
 }
 
-export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true, hideFallen = false }: Props) {
+export default function BoardTable({ table, columns, contentField = 'reason', hideHidden = true, hideFallen = false, hideLimitUp = false }: Props) {
   const { order, widths } = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   // 动态列定义（D18）：基础列（内置渲染）+ 模型列（columns 驱动，format 渲染）。
   const colDefs = useMemo(() => {
@@ -276,7 +298,8 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
 
   const rows = useMemo(() => {
     const shown = (hideHidden ? table.rows.filter((row) => !row.hidden) : table.rows)
-      .filter((row) => !(hideFallen && isFallenRow(row)));
+      .filter((row) => !(hideFallen && isFallenRow(row)))
+      .filter((row) => !(hideLimitUp && isLimitUpRow(row)));
     const dir = asc ? 1 : -1;
     return [...shown].sort((a, b) => {
       const av = valueOf(a, sort);
@@ -290,7 +313,7 @@ export default function BoardTable({ table, columns, contentField = 'reason', hi
       }
       return COLLATOR.compare(String(av), String(bv)) * dir;
     });
-  }, [hideHidden, hideFallen, sort, asc, table.rows, valueOf]);
+  }, [hideHidden, hideFallen, hideLimitUp, sort, asc, table.rows, valueOf]);
 
   const contentHeader = contentField === 'news' ? '新闻事件' : '异动原因';
   // 表的最小宽度 = 固定列之和 + 弹性列下限（弹性列本身不写死宽度，吃掉剩余空间）

@@ -94,7 +94,7 @@ DDL = [
         first_touch_time TEXT,
         first_seal_time TEXT
     )""",
-    # K线（每根 bar 收盘后追加，不可变）
+    # K线（历史数据保留；写入已停用——见 docs/plan_remove_quote_ingest.md Step 1）
     """CREATE TABLE IF NOT EXISTS kline_bar (
         trade_date TEXT,
         ts_code TEXT,
@@ -281,6 +281,27 @@ DDL = [
         task_id TEXT,
         PRIMARY KEY(trade_date, ts_code, model_id, output_name)
     )""",
+    # 首次涨停日志（每票每天第一条）：249 参数整体存成一个大文本（JSON）。
+    """CREATE TABLE IF NOT EXISTS limit_up_first_log (
+        trade_date TEXT NOT NULL,
+        ts_code TEXT NOT NULL,
+        name TEXT,
+        tick_time TEXT,
+        tick_ns INTEGER,
+        price REAL,
+        upper_limit REAL,
+        pre_close REAL,
+        pct_chg REAL,
+        model_id TEXT,
+        model_version TEXT,
+        seal_prob REAL,
+        feature_ts_event_ns INTEGER,
+        feature_count INTEGER,
+        feature_missing INTEGER,
+        features_text TEXT,
+        created_at TEXT,
+        PRIMARY KEY(trade_date, ts_code)
+    )""",
     # 盘后日终打分终值表（issue #58）：与 model_score_latest 同列，但语义是
     # 「当日最终权威分」——由盘后重放链路按模型整块事务替换写入（同日重跑覆盖）。
     """CREATE TABLE IF NOT EXISTS model_score_close (
@@ -331,6 +352,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("auction_limit", "pre_close", "REAL"),
     ("auction_limit", "pct_chg", "REAL"),
     ("auction_limit", "amount", "REAL"),
+    # 09:25 竞价撮合价（= 当日开盘价）。与 bid_p（买一价）是两个事实，分开存：
+    # 盘中表的「竞价涨停 + 开盘即涨停」排除判据要用撮合价，不能用买一价冒充。
+    ("auction_limit", "open_price", "REAL"),
     # 09-22 原型的 first_board_auction_snapshot 是旧 schema（bid_p/pre_close/...），
     # 新接口只增补两张冻结列，旧列保留但不再读写。
     ("first_board_auction_snapshot", "auction_pct", "REAL"),

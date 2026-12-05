@@ -13,7 +13,7 @@
 `f3_yin` 两个**（`factor_count = 2`）。
 
 `f3_below_ma` **不由本包产出** —— 它属于独立包 `score_src/f3_below_ma/`，
-口径是**比值** `High_{T-1} / MA5_{T-1}`（与 `mapping.txt` 第 18 行一致）。
+口径是**比值** `High_{T-1} / MA5_{T-1}`。
 同目录 tick 后端 `f3_prev_bar.py` 里还残留一个同名的 0/1 实现，与注册无关，
 不要引用它，否则会得到语义完全不同的列。
 

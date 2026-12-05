@@ -22,7 +22,7 @@ import time
 
 from . import prev_pool, sources
 from . import state as board_state
-from ._snapshot_common import metrics_from_tables
+from ._snapshot_common import metrics_from_tables, show_all_rows, showing_all_rows
 from .capacity_mode import build_panels as build_capacity_mode_panels
 from .consecutive_auction import build_panels as build_consecutive_auction_panels
 from .consecutive_intraday import build_panels as build_consecutive_intraday_panels
@@ -40,13 +40,26 @@ PUSH_INTERVAL = float(os.getenv("BOARD_PUSH_INTERVAL", "0.5"))
 CLOSE_PROBE_INTERVAL = float(os.getenv("BOARD_CLOSE_PROBE_INTERVAL", "30"))
 
 
-def build_panels() -> dict:
+def build_panels(trade_date: str | None = None, *, show_all: bool = False) -> dict:
     """全量看板：首板/连板竞价·盘中 + 翘板 + 容量 + 用户策略，只读各快照表。
 
     各表共用一次取数（名称/昨涨停/得分等，见 ``sources.read_scope``）。
+
+    ``trade_date`` 为空 → 会话日（live 取今天 / replay 取回放日，SSE 用）；
+    显式传入 → 按该交易日读库（``GET /board/panels?date=``）。
+    ``show_all=True`` → 历史只读视图：跳过封板概率门槛 / latch / 竞价冻结，
+    表里有多少行就展示多少行（口径 B，见 ``_snapshot_common.show_all_rows``）。
     """
+    date = trade_date or sources.panels_trade_date()
+    if show_all:
+        with show_all_rows():
+            return _build_panels(date)
+    return _build_panels(date)
+
+
+def _build_panels(trade_date: str) -> dict:
+    """按指定交易日组装一帧（不做门槛/冻结的策略选择，由调用方的上下文决定）。"""
     with sources.read_scope():
-        trade_date = sources.panels_trade_date()
         payloads = [
             build_auction_panels(trade_date),
             build_intraday_panels(trade_date),
@@ -63,9 +76,13 @@ def build_panels() -> dict:
         if close_block:
             merged["model_score_close"] = close_block
         # 全量列序（D18）：基础 11 列 + 模型列；帧 hash 去重天然覆盖列变化。
+        # 历史视图封板概率若用了旧模型（当日无准入模型分），列名标实际模型。
         from .columns import panels_columns
 
-        merged["columns"] = panels_columns()
+        _, seal_label = sources.resolve_seal_prob_column(
+            trade_date, any_model=showing_all_rows()
+        )
+        merged["columns"] = panels_columns(seal_prob_label=seal_label)
         return merged
 
 

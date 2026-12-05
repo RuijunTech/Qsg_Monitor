@@ -161,17 +161,41 @@ def test_record_and_flush_auction_snapshot(monkeypatch, tmp_path):
     snapshot = market_state.auction_snapshot["000001.SZ"]
     assert snapshot["pct_chg"] == 10.0
     assert snapshot["amount"] == 8800000.0
+    # 09:25 撮合价（= 开盘价）：盘中池"开盘即涨停"排除判据用
+    assert snapshot["open_price"] == 11.0
 
     # 09:30 后触发落库，且只落一次
     auction.record_auction_snapshot(_tick(time="09:30:00.000"), "20260915")
     auction.record_auction_snapshot(_tick(time="09:31:00.000"), "20260915")
 
     conn = sqlite3.connect(path)
-    count = conn.execute(
-        "SELECT COUNT(*) FROM auction_limit WHERE trade_date='20260915'"
-    ).fetchone()[0]
+    count, open_price, bid_p = conn.execute(
+        "SELECT COUNT(*), MAX(open_price), MAX(bid_p) FROM auction_limit WHERE trade_date='20260915'"
+    ).fetchone()
     conn.close()
     assert count == 1
+    assert open_price == 11.0   # 撮合价
+    assert bid_p == 11.0        # 买一价（两个事实分开存）
+
+
+def test_auction_snapshot_open_price_null_without_match(monkeypatch, tmp_path):
+    """无撮合价时 `open_price` 记 NULL（不拿买一价冒充）；`pct_chg` 口径不变。"""
+    path = _db(monkeypatch, tmp_path)
+    monkeypatch.setattr(market_state, "auction_snapshot", {}, raising=False)
+    monkeypatch.setattr(auction, "_flushed_dates", set())
+
+    auction.record_auction_snapshot(_tick(price=0.0), "20260915")
+    snapshot = market_state.auction_snapshot["000001.SZ"]
+    assert snapshot["open_price"] is None
+    assert snapshot["pct_chg"] == 10.0  # 回落买一价的既有口径
+
+    auction.record_auction_snapshot(_tick(price=0.0, time="09:30:00.000"), "20260915")
+    conn = sqlite3.connect(path)
+    open_price = conn.execute(
+        "SELECT open_price FROM auction_limit WHERE trade_date='20260915'"
+    ).fetchone()[0]
+    conn.close()
+    assert open_price is None
 
 
 def test_auction_recording_ignores_ticks_outside_window(monkeypatch, tmp_path):
