@@ -20,7 +20,7 @@ import logging
 import os
 import time
 
-from . import prev_pool, sources
+from . import prev_pool, sources, value_cache
 from . import state as board_state
 from ._snapshot_common import metrics_from_tables, show_all_rows, showing_all_rows
 from .capacity_mode import build_panels as build_capacity_mode_panels
@@ -49,7 +49,12 @@ def build_panels(trade_date: str | None = None, *, show_all: bool = False) -> di
     显式传入 → 按该交易日读库（``GET /board/panels?date=``）。
     ``show_all=True`` → 历史只读视图：跳过封板概率门槛 / latch / 竞价冻结，
     表里有多少行就展示多少行（口径 B，见 ``_snapshot_common.show_all_rows``）。
+
+    每次调用先 ``value_cache.begin_frame()``：最新价/涨幅/成交额在一帧内只取一次
+    tick（6 张表同值），下一帧必然重取 —— 展示值跟推帧节奏（0.5s）走，与 5s 的
+    落库周期无关。
     """
+    value_cache.begin_frame()
     date = trade_date or sources.panels_trade_date()
     if show_all:
         with show_all_rows():

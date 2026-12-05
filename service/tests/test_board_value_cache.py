@@ -1,7 +1,7 @@
 """看板实时列缓存（board/value_cache）单元测试。
 
-覆盖：日期隔离、惰性回填自 tick_cache、命中后不再跟随 tick_cache、
-clear 后 miss、字段级回落规则（0 价 / 缺失成交额）。
+覆盖：日期隔离、帧内快照一致、下一帧跟随 tick_cache、惰性回填自 tick_cache、
+无帧上下文时直读、clear 后重取、字段级回落规则（0 价 / 缺失成交额）。
 """
 
 import pytest
@@ -42,16 +42,48 @@ def test_lazy_fill_from_tick_cache(monkeypatch):
     assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)
 
 
-def test_hit_does_not_follow_tick_cache(monkeypatch):
-    """回填后返回缓存值（生命周期由 clear()/换日控制），不随 tick_cache 抖动。"""
+def test_hit_stays_stable_within_frame(monkeypatch):
+    """同一帧内复用第一次取到的 tick：一张帧里 6 张表的价格必须一致。"""
     cache = _cache_with("600000.SH", 10.5, 5.0, 1e8)
     monkeypatch.setattr(market_state, "tick_cache", cache)
     value_cache.set_active_date("20261201")
+    value_cache.begin_frame()
+    assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)
+
+    # 帧构建途中来了新 tick：本帧不跟着变（否则同帧不同表会读到不同价）
+    snap = cache.get("600000.SH")
+    snap.price, snap.pct_chg, snap.amount = 11.0, 10.0, 2e8
+    assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)
+
+
+def test_next_frame_follows_tick_cache(monkeypatch):
+    """下一帧必须重取 tick_cache：展示值跟 0.5s 推帧节奏走，不被 5s 落库周期冻住。"""
+    cache = _cache_with("600000.SH", 10.5, 5.0, 1e8)
+    monkeypatch.setattr(market_state, "tick_cache", cache)
+    value_cache.set_active_date("20261201")
+
+    value_cache.begin_frame()
     assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)
 
     snap = cache.get("600000.SH")
     snap.price, snap.pct_chg, snap.amount = 11.0, 10.0, 2e8
+    assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)  # 仍在本帧
+
+    value_cache.begin_frame()  # 下一帧
+    assert value_cache.get("600000.SH", "20261201") == (11.0, 10.0, 2e8)
+
+
+def test_no_frame_context_reads_through(monkeypatch):
+    """没有帧上下文（build_rows 被单独调用）时直读 tick_cache，不缓存也不报错。"""
+    cache = _cache_with("600000.SH", 10.5, 5.0, 1e8)
+    monkeypatch.setattr(market_state, "tick_cache", cache)
+    value_cache.set_active_date("20261201")
+    value_cache.clear()  # 确保不在帧内
+
     assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)
+    snap = cache.get("600000.SH")
+    snap.price, snap.pct_chg, snap.amount = 11.0, 10.0, 2e8
+    assert value_cache.get("600000.SH", "20261201") == (11.0, 10.0, 2e8)
 
 
 def test_history_date_always_miss(monkeypatch):
@@ -61,19 +93,22 @@ def test_history_date_always_miss(monkeypatch):
     assert value_cache.get("600000.SH", "20261201") is None
 
 
-def test_clear_drops_entries(monkeypatch):
+def test_clear_drops_frame_entries(monkeypatch):
     monkeypatch.setattr(market_state, "tick_cache", _cache_with("600000.SH", 10.5, 5.0, 1e8))
     value_cache.set_active_date("20261201")
+    value_cache.begin_frame()
     assert value_cache.get("600000.SH", "20261201") is not None
-    value_cache.clear()
-    # 清空后从 tick_cache 重新回填（读侧不会因此变旧）
-    assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)
     assert value_cache.stats()["entries"] == 1
+    value_cache.clear()
+    assert value_cache.stats()["entries"] == 0
+    # 清空后直读（不再当帧缓存），读侧不会因此变空
+    assert value_cache.get("600000.SH", "20261201") == (10.5, 5.0, 1e8)
 
 
-def test_active_date_change_clears(monkeypatch):
+def test_active_date_change_drops_frame(monkeypatch):
     monkeypatch.setattr(market_state, "tick_cache", _cache_with("600000.SH", 10.5, 5.0, 1e8))
     value_cache.set_active_date("20261201")
+    value_cache.begin_frame()
     value_cache.get("600000.SH", "20261201")
     assert value_cache.stats()["entries"] == 1
     value_cache.set_active_date("20261202")
@@ -161,8 +196,8 @@ def test_build_rows_prefers_live_cache(monkeypatch, tmp_path):
     assert (row["price"], row["pct_chg"], row["amount"]) == (11.0, 10.0, 2.0e8)
 
 
-def test_build_rows_falls_back_to_db_after_clear(monkeypatch, tmp_path):
-    """落库后清空缓存：下一次读拿库值（不会因为清空而变空/报错）。"""
+def test_build_rows_falls_back_to_db_when_no_tick(monkeypatch, tmp_path):
+    """tick_cache 里没有这只票：回落库值（不会因为缓存层而变空/报错）。"""
     _prepare(monkeypatch, tmp_path)
     monkeypatch.setattr(market_state, "tick_cache", TickSnapshotCache())  # 无 tick → 回填失败
     value_cache.set_active_date("20260915")
@@ -184,3 +219,34 @@ def test_build_rows_history_date_ignores_live_cache(monkeypatch, tmp_path):
 
     row = first_board_intraday.build_rows("20260915")[0]
     assert (row["price"], row["pct_chg"], row["amount"]) == (10.9, 9.0, 1.0e8)
+
+
+# ── build_panels 集成：两帧之间必须刷新三列（回归：被 5s 落库周期冻住）──────
+
+def _table_row(frame: dict, table_id: str = "first_board_intraday") -> dict:
+    for group in frame["groups"]:
+        for table in group["tables"]:
+            if table["id"] == table_id:
+                assert table["rows"], f"{table_id} 应有行"
+                return table["rows"][0]
+    raise AssertionError(f"帧里没有 {table_id}")
+
+
+def test_build_panels_refreshes_live_columns_every_frame(monkeypatch, tmp_path):
+    """每帧重建时必须重取 tick：展示值只受推帧节奏（0.5s）限制，不受 5s 落库限制。"""
+    _prepare(monkeypatch, tmp_path)
+    cache = _cache_with("600001.SH", 11.0, 10.0, 2.0e8)
+    monkeypatch.setattr(market_state, "tick_cache", cache)
+    value_cache.set_active_date("20260915")
+
+    from app.board import broadcast
+
+    first = _table_row(broadcast.build_panels("20260915"))
+    assert (first["price"], first["pct_chg"], first["amount"]) == (11.0, 10.0, 2.0e8)
+
+    # 模拟下一拍来了新 tick（这里不写库：落库是 5s 一次，与展示解耦）
+    snap = cache.get("600001.SH")
+    snap.price, snap.pct_chg, snap.amount = 11.5, 15.0, 3.0e8
+
+    second = _table_row(broadcast.build_panels("20260915"))
+    assert (second["price"], second["pct_chg"], second["amount"]) == (11.5, 15.0, 3.0e8)

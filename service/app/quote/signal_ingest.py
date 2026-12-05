@@ -1265,10 +1265,10 @@ class SignalIngestManager:
 
         - 无新行情（tick_cache 累计 tick 不变）→ 直接返回：不读快照、不写表；
         - 未到落库周期 → 只推进看板代次（帧重建），不读快照/不写表；
-        - 落库成功 → 清空 ``board.value_cache``，读侧下一次 miss 回落刚写入的库值。
+        - 落库成功 → 清空 ``board.value_cache``（防御性；实时列本就每帧重取，不靠它失效）。
 
-        展示用的「最新价/涨幅/成交额」不走这些表（见 ``board/value_cache``），
-        所以 5s 的落库周期只影响持久化粒度，不影响看板实时值。
+        展示用的「最新价/涨幅/成交额」不走这些表（见 ``board/value_cache`` 的帧级快照），
+        所以 5s 的落库周期只影响持久化粒度，**不影响看板实时值**。
         """
         try:
             from ..board import (
@@ -1339,8 +1339,7 @@ class SignalIngestManager:
                         batch.close()
 
             written, after_auction = await asyncio.to_thread(_update_tables)
-            # 落库成功：整表清空实时值缓存 → 下一次读 miss，回落到刚写入的库值，
-            # 随后再被 tick_cache 回填（见 board/value_cache 的时序说明）。
+            # 落库成功：清空实时值缓存（防御性——读侧每帧都会重取 tick，不依赖这次清空）。
             value_cache.clear()
             if after_auction:
                 # 09:30 后首次更新：冻结两张竞价表的展示成员。
