@@ -4,16 +4,29 @@ import Link from 'next/link';
 
 import type { PositionAdvice, SchemePosition } from '@/lib/usePositionAdvice';
 
-import { FALLEN_SEAL_PROB } from './BoardTable';
+import { FALLEN_SEAL_PROB, LIMIT_UP_SEAL_AMOUNT } from './BoardTable';
 
 interface Props {
-  /** 后端返回的行情日期（YYYYMMDD）；只展示，不做切换。 */
+  /** 后端返回的行情日期（YYYYMMDD）；实时模式展示用。 */
   dataDate?: string | null;
+  /** 当前选中的交易日（'' = 实时/今天）。 */
+  selectedDate?: string;
+  /** 切换交易日（'' = 回到实时）。 */
+  onSelectDate?: (date: string) => void;
+  /** 可切换的历史交易日（库里真正有看板数据的日期，降序）。 */
+  dateOptions?: { trade_date: string; rows: number }[];
+  /** 后端“今天”（用于把今天从历史列表剔除）。 */
+  today?: string | null;
+  /** 历史只读视图：前端过滤开关失效（后端历史视图已不套门槛）。 */
+  historical?: boolean;
   enabledGroups: Record<string, boolean>;
   onToggleGroup: (id: string) => void;
   /** 隐藏「已跌破 FALLEN_SEAL_PROB」的行（仅前端过滤，不与空表相关）。 */
   hideFallen?: boolean;
   onToggleHideFallen?: () => void;
+  /** 隐藏「达到涨停价且封单 > LIMIT_UP_SEAL_AMOUNT」的行（仅首板盘中/连板盘中生效）。 */
+  hideLimitUp?: boolean;
+  onToggleHideLimitUp?: () => void;
   loading?: boolean;
   /** 日终终值表命中标的数；>0 时显示入口。 */
   closeCount?: number;
@@ -21,11 +34,11 @@ interface Props {
   positionAdvice?: PositionAdvice | null;
 }
 
-// 分组开关：id 与后端 groups[].id 对应，括号内副标题同 groups[].subtitle（panels.GROUP_LAYOUT）
+// 分组开关：id 与后端 groups[].id 对应，括号内副标题同 groups[].subtitle（panels.GROUP_LAYOUT）。
+// 容量组已在页面层隐藏（app/board/page.tsx 的 HIDDEN_GROUP_KEYS），这里不再列开关。
 const GROUPS: [string, string, string][] = [
   ['first', '首板组', '盘中'],
   ['consecutive', '连板组', '盘中'],
-  ['capacity', '容量组', '翘板+容量'],
 ];
 
 const fmtDate = (value?: string | null) =>
@@ -126,23 +139,34 @@ function MoreSchemes({ advice }: { advice: PositionAdvice }) {
 
 export default function BoardToolbar({
   dataDate,
+  selectedDate = '',
+  onSelectDate,
+  dateOptions = [],
+  today,
+  historical = false,
   enabledGroups,
   onToggleGroup,
   hideFallen = false,
   onToggleHideFallen,
+  hideLimitUp = false,
+  onToggleHideLimitUp,
   loading,
   closeCount,
   positionAdvice,
 }: Props) {
   const fallenPct = Math.round(FALLEN_SEAL_PROB * 100);
+  const limitUpWan = Math.round(LIMIT_UP_SEAL_AMOUNT / 1e4);
   const builtin = positionAdvice?.builtin ?? [];
   const userScheme = positionAdvice?.user_scheme ?? null;
   const showPositions = Boolean(positionAdvice && builtin.length > 0);
+  // 历史下拉：库里真有数据的日期（降序），剔除“今天”（今天的实时走 SSE），最多 30 个。
+  const historyDates = dateOptions.filter((item) => item.trade_date !== today).slice(0, 30);
 
   return <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-4 pt-1 pb-2 text-[12px]">
     <span className="font-semibold whitespace-nowrap text-slate-700">显示分组：</span>
     {GROUPS.map(([id, name, subtitle]) => <label key={id} className="flex items-center gap-1 whitespace-nowrap"><input type="checkbox" checked={enabledGroups[id] !== false} onChange={() => onToggleGroup(id)} />{name}（{subtitle}）</label>)}
-    <label className="ml-2 flex items-center gap-1 whitespace-nowrap border-l border-slate-200 pl-3" title={`封板概率低于 ${fallenPct}% 的已入板行不展示（仅前端过滤，库不删）`}><input type="checkbox" checked={hideFallen === true} onChange={() => onToggleHideFallen?.()} />隐藏跌破行</label>
+    <label className="ml-2 flex items-center gap-1 whitespace-nowrap border-l border-slate-200 pl-3" title={historical ? '历史只读视图：表内行全量展示，不套实时门槛' : `封板概率低于 ${fallenPct}% 的已入板行不展示（仅前端过滤，库不删）`}><input type="checkbox" disabled={historical} checked={!historical && hideFallen === true} onChange={() => onToggleHideFallen?.()} />隐藏跌破行</label>
+    <label className="flex items-center gap-1 whitespace-nowrap" title={historical ? '历史只读视图：表内行全量展示，不套实时过滤' : `达到涨停价且封单金额 > ${limitUpWan} 万元的行不展示（只作用于首板盘中/连板盘中；仅前端过滤，库不删）`}><input type="checkbox" disabled={historical} checked={!historical && hideLimitUp === true} onChange={() => onToggleHideLimitUp?.()} />隐藏涨停</label>
     {showPositions && positionAdvice ? (
       <span className="ml-1 flex flex-wrap items-center gap-2 whitespace-nowrap border-l border-slate-200 pl-3">
         {builtin.map((scheme) => <SchemeBadge key={scheme.scheme_id} scheme={scheme} advice={positionAdvice} />)}
@@ -160,7 +184,27 @@ export default function BoardToolbar({
           日终终值（{closeCount} 只）
         </Link>
       ) : null}
-      <span className="text-slate-500">行情日期：<b className="font-mono font-normal text-slate-700">{fmtDate(dataDate)}</b></span>
+      <span className="text-slate-500 whitespace-nowrap">交易日：</span>
+      <select
+        className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[12px] text-slate-700"
+        value={selectedDate}
+        onChange={(e) => onSelectDate?.(e.target.value)}
+        title="按交易日切换：历史日期为只读展示（从数据库读取，不启动回放、不刷新）"
+      >
+        <option value="">实时（今天）</option>
+        {historyDates.map((item) => (
+          <option key={item.trade_date} value={item.trade_date}>
+            {fmtDate(item.trade_date)}
+          </option>
+        ))}
+      </select>
+      {historical ? (
+        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] leading-4 font-semibold text-amber-800" title="历史只读：数据来自数据库，不是回放；不自动刷新">
+          历史 · 只读
+        </span>
+      ) : (
+        <span className="text-slate-500">实时：<b className="font-mono font-normal text-slate-700">{fmtDate(dataDate)}</b></span>
+      )}
       <span className="mx-1 text-slate-400">{loading ? '加载中…' : ''}</span>
     </div>
   </div>;

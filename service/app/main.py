@@ -147,6 +147,14 @@ def _consume_tick(tick) -> None:
     - ``update_auction_limit`` / ``record_auction_snapshot``：看板竞价 3 列来自
       ``auction_limit``（列契约见 board/columns.py）。
     """
+    # 事件触发审计：在「触板 tick 当刻」入队（worker 内部按 start_time 过滤）。
+    # 默认 no-op；只有 QSG_SCORE_AUDIT=1 且 lifespan 启动了 worker 才生效。
+    try:
+        from .audit import live_audit as _live_audit
+
+        _live_audit.emit_touch(tick, _current_trade_date())
+    except Exception:  # noqa: BLE001 - 审计失败不阻断行情消费
+        pass
     if not _LIGHT_CONSUME:
         try:
             for alert in state.quote_engine.evaluate(tick):
@@ -187,6 +195,32 @@ async def lifespan(app: FastAPI):
     # 0. 不可变状态库（盘前静态数据 + 盘中事件/K线）先就绪，供排查与后续 Rust 迁移对账
     #    （init 内含多模型打分的建表 + 表空 seed，D15/D28）
     init_immutable_db(immutable_db_path())
+    # 事件触发审计（触板 tick / 首次入池）：默认关闭，回放/联调时 QSG_SCORE_AUDIT=1。
+    try:
+        from .audit import live_audit
+
+        if live_audit.audit_enabled():
+            models_root = os.getenv("QSG_MODELS_ROOT", "service/models")
+            factor_segment = (
+                os.getenv("QSG_SCORE_AUDIT_FACTOR_SEGMENT", "").strip()
+                or os.getenv("QSG_FACTOR_SEGMENT_LIVE", "").strip()
+                or os.getenv("QSG_FACTOR_SEGMENT", "").strip()
+                or "qsg_factors_live_step1"
+            )
+            model_dir = os.getenv("QSG_SCORE_AUDIT_MODEL_DIR", "").strip() or os.path.join(
+                models_root, "limit_up_v3", "v1", "model"
+            )
+            output_path = os.getenv("QSG_SCORE_AUDIT_PATH", "").strip() or None
+            live_audit.start(
+                factor_segment=factor_segment,
+                model_dir=model_dir,
+                immutable_db=immutable_db_path(),
+                output_path=output_path,
+                start_time=os.getenv("QSG_SCORE_AUDIT_START_TIME", "09:30:00").strip(),
+            )
+            logger.info("live audit: 已启动（factor=%s model=%s）", factor_segment, model_dir)
+    except Exception:  # noqa: BLE001 - 审计启动失败不影响主服务
+        logger.warning("live audit: 启动失败（继续主服务）", exc_info=True)
     if _LIGHT_CONSUME:
         logger.warning(
             "tick: TICK_CONSUME_LIGHT=1 —— 跳过报警/题材引擎/分钟K聚合（仅回放场景使用）"
@@ -412,7 +446,7 @@ async def lifespan(app: FastAPI):
     # 3. tick 流由 QuoteControl 管理（支持运行时 live/replay 热切换，issue #31）
     state.quote_control = QuoteControl(consume=_consume_tick)
 
-    # 4. 信号摄入管理器（quote-ingest 子进程：MDBX → .so 信号 → 共享内存）
+    # 4. 信号摄入管理器（因子宿主子进程：MDBX → .so 因子 → 共享内存）
     #    封板/K线已迁 Rust（SealSignal/KlineSignal），Python 侧读共享内存更新快照。
     from .quote.signal_ingest import SignalIngestManager
     state.signal_ingest = SignalIngestManager()
@@ -429,7 +463,7 @@ async def lifespan(app: FastAPI):
 
     prev_pool_task = asyncio.create_task(prev_pool.watch_forever(), name="board-prev-pool")
     # 启动信号摄入（live 模式实时跟随）
-    # 信号链路是可选的：quote-ingest 缺失/启动失败不应拖垮整个后端（看板、
+    # 信号链路是可选的：宿主缺失/启动失败不应拖垮整个后端（看板、
     # tick 消费、回放控制仍需可用），失败时降级并记 WARNING。
     # 因子宿主同时是 tick 出口（原 quote_live）：模式/日期/倍速跟随 QuoteControl，
     # 避免「QuoteControl 在回放、因子链在 live」的错配。CSV 回放不需要 tick 流。
@@ -455,6 +489,12 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(exclusion_task, return_exceptions=True)
     prev_pool_task.cancel()
     await asyncio.gather(prev_pool_task, return_exceptions=True)
+    try:
+        from .audit import live_audit
+
+        live_audit.stop()
+    except Exception:  # noqa: BLE001
+        pass
     shutdown_multi()
     shutdown_scoring()
     await state.quote_control.shutdown()

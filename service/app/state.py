@@ -17,7 +17,7 @@ quote_engine = QuoteConditionEngine()
 # 行情运行控制器（issue #31：运行时 live/replay 热切换）；由 lifespan 启动时注入。
 quote_control = None  # type: ignore[assignment]
 
-# 信号摄入管理器（quote-ingest 子进程 + 共享内存信号轮询）；由 lifespan 启动时注入。
+# 信号摄入管理器（因子宿主子进程 + 共享内存因子段轮询）；由 lifespan 启动时注入。
 signal_ingest = None  # type: ignore[assignment]
 
 # M7 AI 生成

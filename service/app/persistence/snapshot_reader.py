@@ -1,6 +1,6 @@
 """MarketSnapshotStore 快照读取器（Python 侧 mmap 读全市场快照）。
 
-Rust quote-ingest 的 MarketSnapshotStore 用共享内存维护全市场快照：
+Rust 侧 MarketSnapshotStore 用共享内存维护全市场快照（写端不在本仓库）：
 - 元数据：市场时间 / tick 计数 / 最近 tick 时间（连接监控）
 - 快照槽：每只股票的最新状态（价格/涨跌幅/涨停价/昨收/盘口/封板状态）
 

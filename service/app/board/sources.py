@@ -159,6 +159,40 @@ def panels_trade_date() -> str:
     return today()
 
 
+def board_dates(limit: int = 30) -> list[dict[str, Any]]:
+    """库里有看板数据的最近 ``limit`` 个交易日（降序，带当日落库行数）。
+
+    只统计 ``BOARD_SNAPSHOT_TABLES``（6 张展示表），与 `/quote/mode` 的
+    ``available_dates``（扫 MDBX 目录）是两回事：后者只说明“那天有行情数据”，
+    这里只列出**真的能在看板展示**的日期（前端的「交易日」下拉用）。
+
+    纯读：库/表不存在或读失败均返回空列表（不阻断页面）。
+    """
+    path = immutable_db_path()
+    if not Path(path).exists():
+        return []
+    union = " UNION ALL ".join(
+        f"SELECT trade_date, COUNT(*) AS n FROM {table} GROUP BY trade_date"
+        for table in BOARD_SNAPSHOT_TABLES
+    )
+    sql = (
+        f"SELECT trade_date, SUM(n) AS rows FROM ({union}) "
+        "GROUP BY trade_date ORDER BY trade_date DESC LIMIT ?"
+    )
+    try:
+        conn = sqlite3.connect(path, timeout=30)
+        try:
+            return [
+                {"trade_date": str(row[0]), "rows": int(row[1] or 0)}
+                for row in conn.execute(sql, (max(1, int(limit)),))
+            ]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        logger.warning("board: 读取可用交易日失败: %s", exc)
+        return []
+
+
 # ── 结果类型 ──────────────────────────────────────────────────────────────────
 
 
@@ -734,7 +768,7 @@ def load_prev_amount() -> dict[str, float]:
 def _auction_from_db(trade_date: str) -> dict[str, dict[str, Any]]:
     rows = _select(
         "auction_limit",
-        "ts_code, bid_p, upper_limit, time, pre_close, pct_chg, amount",
+        "ts_code, bid_p, upper_limit, open_price, time, pre_close, pct_chg, amount",
         "trade_date = ?",
         (trade_date,),
     )
@@ -754,41 +788,71 @@ def load_auction(trade_date: str) -> dict[str, dict[str, Any]]:
     return dict(getattr(market_state, "auction_snapshot", {}) or {})
 
 
+def load_auction_open_limit(trade_date: str) -> frozenset[str]:
+    """竞价涨停 ∧ 开盘即涨停的标的（盘中池排除集）。
+
+    判据（严格版，见 ``docs/design/board/board-contract.md`` §6）：
+
+    1. **竞价涨停**：09:25 买一价 ``bid_p >= upper_limit``（盘口有买单封在涨停）；
+    2. **开盘涨停**：09:25 撮合价 ``open_price >= upper_limit``（撮合价即当日开盘价）。
+
+    两条同时成立才排除：**竞价封住但开盘低于涨停、盘中再涨停的不算**——那是真正的
+    盘中机会。:func:`load_auction` 自带「库空 → 内存竞价快照」降级，所以 09:30 落库
+    前也能用；数据缺失（无行 / ``open_price`` NULL）一律**不排除**（fail-open，宁可多看）。
+
+    只读 09:25 定稿快照，不受盘中炸板/回封影响（炸板、回封都不改这一行）。
+    """
+    excluded: set[str] = set()
+    for ts_code, row in load_auction(trade_date).items():
+        upper_limit = _number(row.get("upper_limit"))
+        if upper_limit is None or upper_limit <= 0:
+            continue
+        bid_p = _number(row.get("bid_p"))
+        open_price = _number(row.get("open_price"))
+        if bid_p is not None and bid_p >= upper_limit and open_price is not None and open_price >= upper_limit:
+            excluded.add(str(ts_code))
+    return frozenset(excluded)
+
+
 # ── 盘中来源（聚合层） ────────────────────────────────────────────────────────
 
 
 @_scope_cached
 def load_seal_status(trade_date: str) -> dict[str, dict[str, Any]]:
-    """聚合层封板事件状态。权威源：immutable.db.stock_status；降级：内存 tick 快照。
+    """封板/触板状态。**当前会话（live/回放）以 tick 快照为准**；历史日期读 stock_status。
 
-    注意：本表只覆盖**当日产生过封板/炸板/回封事件**的标的（聚合层 SealSignal 只在
-    状态边沿 emit）。「曾触板但从未封板」的标的没有本表行，它们的 is_touched 由
-    ``_build_facts`` 用快照价格 ≥ 涨停价推出，但**首触时间不会落库**（见契约 §8）。
+    当前会话不再依赖外部快照进程的封板状态机：``is_sealed / is_touched / seal_amount /
+    upper_limit`` 由 ``TickSnapshotCache.update`` 每 tick 现算。``first_touch_time /
+    first_seal_time / zhaban_count / seal_state`` 仍可能为空（状态机废弃后 board 不使用）。
+
+    只返回“有触板/封板迹象”的标的，避免把全市场 5000 只塞进 ``collect()`` 的关注集。
     """
-    rows = _select("stock_status", "*", "trade_date = ?", (trade_date,))
-    if rows:
-        return {str(row["ts_code"]): dict(row) for row in rows}
-    if trade_date != today():
-        return {}
-    from ..market import state as market_state
+    current = trade_date == panels_trade_date()
+    result: dict[str, dict[str, Any]] = {}
+    if current:
+        from ..market import state as market_state
 
-    return {
-        ts: {
-            "price": snap.price,
-            "pct_chg": snap.pct_chg,
-            "upper_limit": snap.upper_limit,
-            "pre_close": snap.pre_close,
-            "bid_p1": snap.bid_p1,
-            "bid_v1": snap.bid_v1,
-            "seal_amount": snap.seal_amount,
-            "seal_state": snap.seal_state,
-            "is_sealed": snap.is_sealed,
-            "first_touch_time": snap.first_touch_time,
-            "first_seal_time": snap.first_seal_time,
-            "zhaban_count": snap.zhaban_count,
-        }
-        for ts, snap in market_state.tick_cache.get_all().items()
-    }
+        for ts, snap in market_state.tick_cache.get_all().items():
+            if not (snap.is_touched or snap.is_sealed or snap.seal_state):
+                continue
+            result[ts] = {
+                "price": snap.price,
+                "pct_chg": snap.pct_chg,
+                "upper_limit": snap.upper_limit,
+                "pre_close": snap.pre_close,
+                "bid_p1": snap.bid_p1,
+                "bid_v1": snap.bid_v1,
+                "seal_amount": snap.seal_amount,
+                "seal_state": snap.seal_state,
+                "is_sealed": snap.is_sealed,
+                "first_touch_time": snap.first_touch_time,
+                "first_seal_time": snap.first_seal_time,
+                "zhaban_count": snap.zhaban_count,
+            }
+    # 历史日期：stock_status 是唯一来源；当前会话用它补齐 tick 尚未覆盖的标的。
+    for row in _select("stock_status", "*", "trade_date = ?", (trade_date,)):
+        result.setdefault(str(row["ts_code"]), dict(row))
+    return result
 
 
 def load_market_snapshot() -> dict[str, dict[str, Any]]:
@@ -835,6 +899,44 @@ def mean_pct(samples: Iterable[tuple[Any, Any]]) -> float | None:
 
 
 @_scope_cached
+def load_limit_states(trade_date: str) -> dict[str, dict[str, float | None]]:
+    """涨停价 / 封单金额（仅前端「隐藏涨停」过滤用，不是展示列）。
+
+    口径（已确认）：``price >= upper_limit`` **且** ``seal_amount > 3000 万元``。
+
+    载体切换：
+    1. **当日**：内存 tick 快照 ``market_state.tick_cache``——``seal_amount`` 每 tick 重算
+       （``bid_p1 × bid_v1``），是唯一「实时封单」来源；``stock_status`` 只在封板事件
+       边沿写一次，封住后封单继续增长不会体现到库里。tick 值缺失时才回落库值。
+    2. ``stock_status``：封板事件时点值，**历史日期的唯一来源**（当日内存无该票时也回落）。
+
+    字段有效性：``upper_limit <= 0`` 按缺失处理（同价格口径）；``seal_amount`` **保留 0**
+    （0 = 当前无封单），只有没有记录才是 ``None``。
+    """
+    # 复用 stock_status 的读取（``load_seal_status`` 已选整行，含这两列），不再二次查库。
+    states: dict[str, dict[str, float | None]] = {
+        ts_code: {
+            "upper_limit": _positive(row.get("upper_limit")),
+            "seal_amount": _number(row.get("seal_amount")),
+        }
+        for ts_code, row in load_seal_status(trade_date).items()
+    }
+    if trade_date != panels_trade_date():
+        return states
+    from ..market import state as market_state
+
+    for ts_code, snap in market_state.tick_cache.get_all().items():
+        current = states.get(ts_code) or {}
+        upper_limit = _positive(snap.upper_limit)
+        seal_amount = _number(snap.seal_amount)
+        states[ts_code] = {
+            "upper_limit": upper_limit if upper_limit is not None else current.get("upper_limit"),
+            "seal_amount": seal_amount if seal_amount is not None else current.get("seal_amount"),
+        }
+    return states
+
+
+@_scope_cached
 def load_day_prices(trade_date: str) -> dict[str, dict[str, float | None]]:
     """当日 开/高/低/昨收（组级四价用）。载体按「同一语义、不同载体」整体切换：
 
@@ -855,7 +957,7 @@ def load_day_prices(trade_date: str) -> dict[str, dict[str, float | None]]:
             "low": _positive(row["low"]),
             "pre_close": _positive(row["pre_close"]),
         }
-    if trade_date == today():
+    if trade_date == panels_trade_date():
         from ..market import state as market_state
 
         for ts_code, snap in market_state.tick_cache.get_all().items():
@@ -1179,9 +1281,18 @@ def load_admission_output() -> str | None:
 
 
 @_scope_cached
-def load_model_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
-    """``{ts_code: {column_key: value}}`：只含 enabled 列（D26）；缺失列不出键。"""
-    enabled = {column["key"] for column in load_model_columns()}
+def load_model_scores(
+    trade_date: str, include_disabled: bool = False
+) -> dict[str, dict[str, float | None]]:
+    """``{ts_code: {column_key: value}}`；默认只含 enabled 列（D26），缺失列不出键。
+
+    ``include_disabled=True``：不限 enabled（历史视图用）——旧交易日只有已下线的
+    模型（v1/v2/live_clf）出过分，只认 enabled 列会把整列取成空（见
+    ``resolve_seal_prob_column`` 的兜底链）。
+    """
+    enabled = (
+        None if include_disabled else {column["key"] for column in load_model_columns()}
+    )
     rows = _select(
         "model_score_latest",
         "ts_code, model_id, output_name, value",
@@ -1191,13 +1302,135 @@ def load_model_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
     out: dict[str, dict[str, float | None]] = {}
     for row in rows:
         key = f"{row['model_id']}.{row['output_name']}"
-        if key not in enabled:
+        if enabled is not None and key not in enabled:
             continue
         code = str(row["ts_code"])
         values = out.setdefault(code, {})
         if key not in values:  # 同键多行时首行最新（无排序保证时保守取首）
             values[key] = _number(row["value"])
     return out
+
+
+#: score 的 ``input_ts`` 与 board 当前 tick 允许的最大超前（毫秒市场时间）。
+#: 快回放时 Runner 读到的因子行可能领先 Python tick 消费端；超过该值视为“未来分数”，
+#: board 不显示、也不用于分数驱动入池。
+SCORE_TS_TOLERANCE_MS = int(os.getenv("BOARD_SCORE_TS_TOLERANCE_MS", "5000"))
+
+
+@_scope_cached
+def load_model_score_ts(trade_date: str) -> dict[str, dict[str, float | None]]:
+    """``{ts_code: {column_key: input_ts}}``：模型分数的行情时刻（epoch 秒）。
+
+    Runner 侧已把 ``input_ts`` 改为因子行的 ``ts_event``（市场时间）；老数据/无因子时间
+    的行可能为 0 或墙钟，调用方用 :func:`score_ts_sod_ns` 判定“无法对齐”后跳过过滤。
+    """
+    rows = _select(
+        "model_score_latest",
+        "ts_code, model_id, output_name, input_ts",
+        "trade_date = ?",
+        (trade_date,),
+    )
+    out: dict[str, dict[str, float | None]] = {}
+    for row in rows:
+        key = f"{row['model_id']}.{row['output_name']}"
+        code = str(row["ts_code"])
+        values = out.setdefault(code, {})
+        if key not in values:  # 同键多行时首行最新（与 load_model_scores 一致）
+            values[key] = _number(row["input_ts"])
+    return out
+
+
+def score_ts_sod_ns(input_ts: float | None, trade_date: str) -> int | None:
+    """分数 ``input_ts``（epoch 秒）→ 当日纳秒；无法对齐返回 None。
+
+    无法对齐的三种情况（调用方应跳过过滤，保持旧行为）：
+    - ``input_ts`` 为空/0/非数；
+    - 时间戳落在 **别的日期**（老数据的墙钟时间、跨日回放）；
+    - 不在交易时段附近（防止把墙钟 13:31 当成市场时间）。
+    """
+    try:
+        ts = float(input_ts)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if ts <= 0:
+        return None
+    if ts > 1e12:  # 兼容误存成毫秒的调用方
+        ts /= 1000.0
+    try:
+        dt = datetime.fromtimestamp(ts, ZoneInfo("Asia/Shanghai"))
+    except (OverflowError, OSError, ValueError):
+        return None
+    if dt.strftime("%Y%m%d") != str(trade_date):
+        return None
+    secs = dt.hour * 3600 + dt.minute * 60 + dt.second
+    if secs < 9 * 3600 or secs > 15 * 3600 + 30 * 60:
+        return None
+    return (secs * 1000 + dt.microsecond // 1000) * 1_000_000
+
+
+def score_is_ahead(
+    input_ts: float | None,
+    board_tick_ns: int | None,
+    trade_date: str,
+    tolerance_ms: int | None = None,
+) -> bool:
+    """分数是否**超前** board 当前 tick（快回放时 Runner 跑在行情消费端前面）。
+
+    ``board_tick_ns <= 0`` / 分数时间无法对齐 → False（不做过滤）。
+    """
+    if not board_tick_ns or board_tick_ns <= 0:
+        return False
+    score_ns = score_ts_sod_ns(input_ts, trade_date)
+    if score_ns is None:
+        return False
+    tolerance = SCORE_TS_TOLERANCE_MS if tolerance_ms is None else tolerance_ms
+    return score_ns > board_tick_ns + tolerance * 1_000_000
+
+
+# 封板概率兜底链（历史视图专用，2026-12-02）：当前准入模型（limit_up_v3）只从
+# 20261201 起才有分；旧交易日是 v2 / live_clf / v1 出的。按“新→旧”取当日**实际有分**
+# 的第一列，并把列名标注成实际模型，避免把 v2 的分当成 v3 看。
+SEAL_PROB_FALLBACKS: tuple[tuple[str, str], ...] = (
+    ("limit_up_v2.seal_prob", "封板概率(v2)"),
+    ("live_clf.seal_prob", "封板概率(live_clf)"),
+    ("limit_up_v1.seal_prob", "封板概率(v1)"),
+)
+# 旧进程内链路（strategy_score）：与 v1 同源。
+STRATEGY_SEAL_PROB = "strategy_score.seal_prob"
+
+
+@_read_cached
+def load_model_keys(trade_date: str) -> frozenset[str]:
+    """当日 ``model_score_latest`` 实际有的列键（不看 enabled），用于兜底选列。"""
+    rows = _select(
+        "model_score_latest", "model_id, output_name", "trade_date = ?", (trade_date,)
+    )
+    return frozenset(f"{row['model_id']}.{row['output_name']}" for row in rows)
+
+
+@_scope_cached
+def resolve_seal_prob_column(
+    trade_date: str, any_model: bool = False
+) -> tuple[str | None, str | None]:
+    """封板概率取值列：``(column_key, 列名覆盖)``，列名覆盖 None = 用默认列名。
+
+    - ``any_model=False``（实时/今天）：只看准入列，行为与以前完全一致；
+    - ``any_model=True``（历史视图）：准入列当日无分时，按 ``SEAL_PROB_FALLBACKS``
+      取当日实际有分的新→旧模型，最后回落旧链路 ``strategy_score``。
+      用了非准入列 → 同时返回带模型后缀的列名。
+    """
+    admission = load_admission_output()
+    if not any_model:
+        return admission, None
+    keys = load_model_keys(trade_date)
+    if admission and admission in keys:
+        return admission, None
+    for key, label in SEAL_PROB_FALLBACKS:
+        if key in keys:
+            return key, label
+    if load_strategy_scores(trade_date):
+        return STRATEGY_SEAL_PROB, "封板概率(v1)"
+    return admission, None
 
 
 def close_block_signature(trade_date: str) -> tuple[str, str]:
@@ -1317,7 +1550,7 @@ def rank_topics_by_reason(topics: list[str], reason: str | None) -> list[str]:
 
 def collect(trade_date: str) -> list[BoardFacts]:
     """汇总当日全部看板事实（关注集合内，逐列取数）。"""
-    live = trade_date == today()
+    live = trade_date == panels_trade_date()
     prev_limit = load_prev_limit(trade_date)
     limit_state = load_limit_state(trade_date)
     names = load_names(trade_date)

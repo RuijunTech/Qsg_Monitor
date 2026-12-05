@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────
-# build-aggregation.sh  ·  本地构建聚合层（quote-ingest + 因子宿主）
-#   注：K 线/封板信号 .so 均已停用（封板判定内置进 quote-ingest），不再产出信号 .so
+# build-aggregation.sh  ·  本地构建聚合层（因子宿主 qsg-signal-live）
+#   注：quote-ingest 已从 Qsg_Monitor 退役（不再由本服务拉起/消费）；
+#       本脚本仍构建整个 qsg-aggregation workspace，但只取因子宿主产物。
 #
 # 为什么需要这个脚本：qsg-aggregation 的 Cargo.toml 里是相对路径依赖，
 # 要求三棵树并排存在：
-#   <build>/qsg-aggregation/crates/quote-ingest
+#   <build>/qsg-aggregation/crates/factor-live
 #     ../../../hlib_rs/{src/signal,src/market_data_types}   ← hlib_rs 源码
 #     ../../../../live-quote/rust-src                        ← quotedb（MDBX 只读）
 #   外加 ../Qsg_Monitor/signal-code-spec/rust（本仓库）
 # 本机没有 rust 工具链、也没有 /home/hlib_rs、/home/live-quote，所以脚本
 # 在 $HOME/qbuild 下搭一套等价布局，构建产物写回本仓库 target/release，
-# 与 service/.env.dev 的 QUOTE_INGEST_BIN 保持一致。
+# 与 service/.env.dev 的 QSG_SIGNAL_LIVE_BIN 保持一致。
 #
 # 用法：bash scripts/build-aggregation.sh
 # ─────────────────────────────────────────────────────────────────
@@ -80,10 +81,9 @@ cd "$BUILD_DIR/qsg-aggregation"
 CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release
 
 echo ""
-echo "✓ 产物（与 service/.env.dev 的 QUOTE_INGEST_BIN/QSG_SIGNAL_LIVE_BIN/SIGNALS 对应）："
-ls -lh "$TARGET_DIR/release/quote-ingest" \
-       "$TARGET_DIR/release/market-ingest" \
-       "$TARGET_DIR/release/qsg-signal-live"
+echo "✓ 产物（与 service/.env.dev 的 QSG_SIGNAL_LIVE_BIN/SIGNALS 对应）："
+ls -lh "$TARGET_DIR/release/qsg-signal-live" \
+       "$TARGET_DIR/release/market-ingest"
 
 # ── 5. 因子宿主 ──────────────────────────────
 # 单进程合并后 qsg-signal-live 由本 workspace 的 factor-live crate 构建
@@ -91,6 +91,6 @@ ls -lh "$TARGET_DIR/release/quote-ingest" \
 # 已随上面 `cargo build --release` 产出。
 # 因子 .so（lib{n}_signal.so）仍由 hlib_rs 构建，见 .env.dev 的 QSG_SIGNAL_LIVE_SIGNALS。
 
-echo "重启后端即可自动拉起两条链路："
-echo "  链路一 quote-ingest（封板/K线信号已停用，只剩 seal）· 链路二 qsg-signal-live（单进程因子）"
+echo "重启后端即可自动拉起因子宿主："
+echo "  qsg-signal-live（单进程因子链；tick 走 stdout 供 QuoteControl/看板消费）"
 echo "  kill \$(cat $REPO_ROOT/logs/backend.pid)  # 再按 scripts/start-dev.sh 方式启动"

@@ -8,6 +8,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG_DIR="${QSG_LOG_DIR:-$REPO_ROOT/logs}"
 mkdir -p "$LOG_DIR"
 
+# 清 /dev/shm 里上次退出残留的段（tmpfs = 内存，且 512MB/次重启地累积）。
+# 只删「无进程持有且 PID 已死」的，运行中/别家的段一律跳过。退出码恒 0。
+bash "$REPO_ROOT/scripts/cleanup-shm-segments.sh" --quiet >> "$LOG_DIR/shm-clean.log" 2>&1 || true
+
 # ── 后端 ──────────────────────────────────────────────────────────
 echo "▶ 启动后端 dev (port 7001) ..."
 cd "$REPO_ROOT/service"

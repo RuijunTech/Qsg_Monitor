@@ -12,7 +12,7 @@
 # 时序（工作日）：
 #   08:52  本脚本：停 7000/7001/Runner → 起 → 后端 arm 当日 mdbx 门闩等待
 #   09:00  quote-start.timer 起 quote.service，写入 /srv/quote/data/<today>/mdbx.dat
-#   09:00+ 门闩打开，quote_live / quote-ingest / qsg-signal-live 以今天日期启动
+#   09:00+ 门闩打开，qsg-signal-live（因子宿主）以今天日期启动
 #   09:02  start-dev-cron.sh 兜底（此时端口在监听 → 跳过）
 #
 # 用法：
@@ -63,7 +63,7 @@ PATTERNS=(
     '^[^ ]*/python[0-9.]* -m app\.runner\.multi_main$'   # 多模型打分 Runner
     '^[^ ]*/node [^ ]*next dev --port 7000'              # 前端 dev server
     '^npm run dev --port 7000'                           # 前端 npm 外壳
-    '^(/[^ ]*/)?(quote_live|quote-ingest|qsg-signal-live)( |$)'  # 行情链路（孤儿兜底）
+    '^(/[^ ]*/)?(qsg-signal-live)( |$)'  # 因子宿主（孤儿兜底）
 )
 
 # 端口占用者：精确到「谁在监听 7000/7001」，用于模式匹配漏网时兜底
@@ -174,8 +174,12 @@ if any_port_open || alive_any; then
     exit 1
 fi
 
-# 共享内存段残留会让新 Runner 认为「已有实例」或读到昨天的槽位，这里仅提示不清扫
+# 共享内存段残留会让新 Runner 认为「已有实例」或读到昨天的槽位。
+# 因此停完进程后先清一遍 /dev/shm（tmpfs = 内存，每轮重启会留下 512MB 因子段）：
+# 只删「无进程持有且 PID 已死」的，运行中/别家的段一律跳过。
 for p in "${PORTS[@]}"; do log "  :$p 已停止"; done
+CLEAN_OUT="$(bash "$REPO_ROOT/scripts/cleanup-shm-segments.sh" 2>&1)"
+[ -n "$CLEAN_OUT" ] && log "$CLEAN_OUT"
 
 if (( DO_START == 0 )); then
     log "--no-start 指定，停在这里"
@@ -207,4 +211,4 @@ if [[ "$STATUS_7000" != up || "$STATUS_7001" != up ]]; then
 fi
 
 log "✅ 完成。后端将在 09:00 门闩打开后以**当天**日期拉起行情三条链路"
-log "   （门闩日志关键字：'mdbx gate: 门闩打开' / '启动 quote-ingest mode=live date=<today>'）"
+log "   （门闩日志关键字：'mdbx gate: 门闩打开' / '启动 qsg-signal-live mode=live'）"

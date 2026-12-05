@@ -7,6 +7,7 @@ TickSnapshotCache：服务端常驻，每条 tick 更新，O(1) 读写。
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -16,13 +17,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _time_to_ns(text: str) -> int:
+    """``HH:MM:SS[.mmm]`` → 当日纳秒；非法/空返回 0。"""
+    try:
+        hms, _, frac = str(text or "").partition(".")
+        h, m, s = (int(part) for part in hms.split(":"))
+        ms = int((frac + "000")[:3]) if frac else 0
+        return ((h * 3600 + m * 60 + s) * 1000 + ms) * 1_000_000
+    except (TypeError, ValueError):
+        return 0
+
+
 @dataclass
 class StockSnapshot:
     """单只股票的最新 tick 快照，随 tick 到达实时更新。"""
     ts_code:       str
     code:          str          # 6 位纯代码
     time:          str   = ""   # 最新 tick 时间 HH:MM:SS.mmm
-    price:         float = 0.0  # 最新成交价（连续竞价）
+    tick_ns:       int   = 0    # 最新 tick 的当日纳秒（board 表落库用，与 shm 快照同口径）
+    raw_price:     float = 0.0  # 原始 tick.price（未做竞价对齐；board 入池/竞价金额用）
+    price:         float = 0.0  # 最新成交价（连续竞价；竞价窗口对齐到 bid_p1）
     pre_close:     float = 0.0  # 昨收
     open:          float = 0.0  # 今日开盘价
     high:          float = 0.0  # 今日最高成交价（不受集合竞价污染）
@@ -73,8 +87,16 @@ class TickSnapshotCache:
         # 最新 tick 的交易所时间（HH:MM:SS.mmm），取所有 tick 中最大值。
         # 回放时代表“回放当前时间”，与浏览器本地时间区分。
         self._latest_tick_time: str = ""
+        # board 落库线程（asyncio.to_thread）与行情消费任务并发读写，加锁保护。
+        self._lock = threading.RLock()
+        # 累计 tick 数（替代外部快照段 Meta 的 tick_count）。
+        self._total_ticks: int = 0
 
     def update(self, tick: "QuoteTick") -> StockSnapshot:
+        with self._lock:
+            return self._update_locked(tick)
+
+    def _update_locked(self, tick: "QuoteTick") -> StockSnapshot:
         from ..quote.codes import to_ts_code
         ts    = to_ts_code(tick.code)
         code  = tick.code
@@ -137,6 +159,8 @@ class TickSnapshotCache:
 
         snap = self._cache[ts]
         snap.time         = tick.time
+        snap.tick_ns      = _time_to_ns(tick.time)
+        snap.raw_price    = float(tick.price or 0.0)
         snap.price        = price
         snap.pre_close    = tick.pre_close
         snap.open         = open_px
@@ -161,6 +185,7 @@ class TickSnapshotCache:
         snap.pending_vol_spread = pending_vol_spread
         snap.pending_amt_spread = pending_amt_spread
         snap.tick_count  += 1
+        self._total_ticks += 1
 
         # 记录全局最新 tick 时间（取最大，避免乱序 tick 回跳）
         if tick.time and tick.time > self._latest_tick_time:
@@ -169,30 +194,63 @@ class TickSnapshotCache:
         return snap
 
     def get(self, ts_code: str) -> StockSnapshot | None:
-        return self._cache.get(ts_code)
+        with self._lock:
+            return self._cache.get(ts_code)
 
     def get_or_create(self, ts_code: str) -> StockSnapshot:
         """获取或创建占位快照（信号驱动更新时用，可能先于 tick 到达）。"""
-        if ts_code not in self._cache:
-            code = ts_code.split('.')[0]
-            self._cache[ts_code] = StockSnapshot(ts_code=ts_code, code=code)
-        return self._cache[ts_code]
+        with self._lock:
+            if ts_code not in self._cache:
+                code = ts_code.split('.')[0]
+                self._cache[ts_code] = StockSnapshot(ts_code=ts_code, code=code)
+            return self._cache[ts_code]
 
     def get_all(self) -> dict[str, StockSnapshot]:
         """返回当前所有快照（只读视图）。"""
-        return dict(self._cache)
+        with self._lock:
+            return dict(self._cache)
+
+    def board_snapshots(self) -> list[tuple]:
+        """board 6 张表落库用的最小字段快照（锁内拷贝，避免跨线程读到半更新对象）。
+
+        返回 ``(ts_code, tick_ns, raw_price, pre_close, amount, bid_p1, bid_v1, upper_limit)``。
+        这是唯一给 board 的字段集：原始 last_price + 竞价 bid_p1/bid_v1，口径与
+        原 shm 快照段逐字段一致。
+        """
+        with self._lock:
+            return [
+                (
+                    ts_code,
+                    snap.tick_ns,
+                    snap.raw_price,
+                    snap.pre_close,
+                    snap.amount,
+                    snap.bid_p1,
+                    snap.bid_v1,
+                    snap.upper_limit,
+                )
+                for ts_code, snap in self._cache.items()
+                if snap.tick_ns > 0
+            ]
 
     @property
     def latest_tick_time(self) -> str:
         """最新 tick 的交易所时间；尚无 tick 时为空串。"""
         return self._latest_tick_time
 
+    @property
+    def total_ticks(self) -> int:
+        """累计 tick 数（单调递增；board 用来判断“有没有新行情”）。"""
+        return self._total_ticks
+
     def reset(self) -> None:
         """日初清空（每日 09:00 前调用）。"""
-        self._cache.clear()
-        self._ul_cache.clear()
-        self._open_cache.clear()
-        self._latest_tick_time = ""
+        with self._lock:
+            self._cache.clear()
+            self._ul_cache.clear()
+            self._open_cache.clear()
+            self._latest_tick_time = ""
+            self._total_ticks = 0
 
     @property
     def count(self) -> int:

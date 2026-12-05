@@ -39,12 +39,16 @@ class SeekRequest(BaseModel):
 def _state_dict() -> dict:
     ctrl = app_state.quote_control
     sig = app_state.signal_ingest
-    # mode/date 优先取 SignalIngestManager（quote-ingest 子进程，封板/K线信号）
+    # mode/date 优先取 SignalIngestManager（因子宿主子进程：tick/tick 时间）
     mode = sig.mode if sig is not None else (ctrl.state.mode if ctrl is not None else "unknown")
     date = sig.date if sig is not None else (ctrl.state.date if ctrl is not None else "")
     # speed/paused 优先取 sig（信号链路，前端回放时间从快照读 = sig 进度）
     speed = sig.speed if sig is not None else 0.0
+    # paused 取「信号链 SIGSTOP」与「回放源自动暂停（seek 到点）」的并集：
+    # 合并后 tick 与因子同进程，只取 sig 会漏掉 seek 的自动暂停。
     paused = sig.paused if sig is not None else False
+    if ctrl is not None and ctrl.state.paused:
+        paused = True
     csv_path = ""
     running = False
     seeking = False
@@ -60,7 +64,7 @@ def _state_dict() -> dict:
         "mode": mode, "date": date, "speed": speed,
         "csv_path": csv_path, "running": running,
         "paused": paused, "seeking": seeking,
-        # 非空 = 信号链路降级（如 quote-ingest 二进制缺失），封板/K线信号不可用
+        # 非空 = 因子链路降级（宿主二进制/信号 .so 缺失），因子与打分不可用
         "signal_ingest_degraded": sig.degraded if sig is not None else "",
         # 市场时间（从 MarketSnapshotStore 快照读最新 tick 交易所时间）
         "latest_tick_time": _market_time(),
@@ -89,7 +93,7 @@ async def switch_mode(req: ModeSwitchRequest) -> dict:
     """运行时切换 live/replay，无需重启进程。
 
     两条链路：
-    1. SignalIngestManager（quote-ingest 子进程：封板/K线信号）——同步切换
+    1. SignalIngestManager（因子宿主子进程：MDBX → 因子 .so）——同步切换
     2. QuoteControl（旧 tick 消费：题材/报警/价格）——后台切换（避免
        MdbxReplaySource 全速回放阻塞事件循环，见 issue #53）
     """
@@ -100,7 +104,7 @@ async def switch_mode(req: ModeSwitchRequest) -> dict:
     # 后台切换 QuoteControl（不阻塞 switch_mode 返回）
     asyncio.create_task(_ctrl_switch(ctrl, req))
 
-    # 同步切换 SignalIngestManager（quote-ingest 子进程）
+    # 同步切换 SignalIngestManager（因子宿主子进程）
     sig_ingest = app_state.signal_ingest
     if sig_ingest is not None:
         try:
@@ -130,7 +134,7 @@ async def pause() -> dict:
     ctrl = app_state.quote_control
     if ctrl is None:
         raise HTTPException(status_code=503, detail="quote control 未就绪")
-    # 同步暂停信号链路（quote-ingest 子进程：SIGSTOP）
+    # 同步暂停信号链路（因子宿主：SIGSTOP）
     sig_ingest = app_state.signal_ingest
     if sig_ingest is not None:
         sig_ingest.pause()
@@ -144,7 +148,7 @@ async def resume() -> dict:
     ctrl = app_state.quote_control
     if ctrl is None:
         raise HTTPException(status_code=503, detail="quote control 未就绪")
-    # 同步继续信号链路（quote-ingest 子进程：SIGCONT）
+    # 同步继续信号链路（因子宿主：SIGCONT）
     sig_ingest = app_state.signal_ingest
     if sig_ingest is not None:
         sig_ingest.resume()

@@ -3,8 +3,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ensureFreshToken, redirectToLogin } from '@/lib/authClient';
 import { useBoardPanels } from '@/lib/useBoardPanels';
+import { useBoardDates } from '@/lib/useBoardDates';
 import { usePositionAdvice } from '@/lib/usePositionAdvice';
-import BoardTable, { isFallenRow, type ContentField } from '@/components/board/BoardTable';
+import BoardTable, { isFallenRow, isLimitUpRow, type ContentField } from '@/components/board/BoardTable';
 import BoardToolbar from '@/components/board/BoardToolbar';
 import GroupHeaderBar from '@/components/board/GroupHeaderBar';
 import { pctColor } from '@/components/board/theme';
@@ -12,8 +13,9 @@ import { pctColor } from '@/components/board/theme';
 // ── 高度/宽度分派：纯 flex 布局 ──────────────────────────────────────
 // 高度：main 锁定 h-dvh → 标题/工具栏 shrink-0、组区 flex-1（唯一竖向滚动容器）。
 //   每表表体**固定 7 行 = 202px**（见 BoardTable）；组区内容高因此是常量：
-//   两列阈值 906px = 63 chrome + 3×(34 组头 + 4 间距 + 33 标题 + 202 表体) + 3×8 组距；
-//   一列阈值 1659px = 63 + 3×(34 + 4 + (16 + 33 + 202) + (33 + 202)) + 3×8。
+//   两列阈值 625px = 63 chrome + 2×(34 组头 + 4 间距 + 33 标题 + 202 表体) + 2×8 组距；
+//   一列阈值 1127px = 63 + 2×(34 + 4 + (16 + 33 + 202) + (33 + 202)) + 2×8。
+//   （容量组已在 HIDDEN_GROUP_KEYS 隐藏，可见组只剩首板/连板；恢复容量组 → 两值变回 906/1659）
 //   （组头与表之间 gap-1 = 4px，两表之间 gap-4 = 16px，组间 mb-2 = 8px）
 //   视口高 < 阈值 → 组区滚；> 阈值 → 底部留白（不把表拉高，所以组区滚动条长度恒定）。
 //   口径：行高 25px(11px 字号 + leading-4 16 + py-1 8 + 边框 1)、表头 25、
@@ -40,6 +42,13 @@ const groupKey = (id: string, name: string) => {
 // 只在前端过滤，数据仍随 SSE 下发；盘中表与其它分区不受影响。
 const HIDDEN_TABLE_IDS = new Set(['first_board_auction', 'consecutive_auction']);
 
+// 「隐藏涨停」只作用于这两张盘中表（表 id 同后端 STRATEGY_TABLES）。
+const INTRADAY_TABLE_IDS = new Set(['first_board_intraday', 'consecutive_intraday']);
+
+// 前端隐藏的分区（groupKey 口径）：资讯组、用户策略组、容量组。
+// 同样只在前端过滤，数据照常随 SSE 下发；工具栏也不再加对应开关。
+const HIDDEN_GROUP_KEYS = new Set(['news', 'user_strategy', 'capacity']);
+
 // 固定分区：单表整行展示（空表也常显，不再按空表隐藏）。
 /** `YYYY-MM-DD HH:MM:SS` → `HH:MM`；无法解析时原样返回。 */
 function fmtUpdatedAt(value?: string | null): string {
@@ -50,12 +59,22 @@ function fmtUpdatedAt(value?: string | null): string {
 
 export default function BoardPage() {
   const [ready, setReady] = useState(false);
-  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true, capacity: true });
-  /** 隐藏「封板概率已跌破 FALLEN_SEAL_PROB（0.86）」的已入板行（仅前端过滤，库不删）；默认勾选。 */
-  // 与后端盘中表入池/展示门槛同为 0.86（2026-12-01 统一口径）。
+  const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true });
+  /** 隐藏「封板概率已跌破 FALLEN_SEAL_PROB（0.8）」的已入板行（仅前端过滤，库不删）；默认勾选。 */
+  // 与后端盘中表入池/展示门槛同为 0.8（2026-12-04 由 0.86 统一下调）。
   const [hideFallen, setHideFallen] = useState(true);
-  // 只读：不再传 ?date=，日期完全从后端响应取（data.date = 行情日期）
-  const { data, loading, error } = useBoardPanels(ready);
+  /** 隐藏「达到涨停价且封单金额 > LIMIT_UP_SEAL_AMOUNT（3000 万）」的行；默认隐藏（勾选）。
+   *  只作用于首板盘中/连板盘中（INTRADAY_TABLE_IDS）；仅前端过滤，库不删。 */
+  const [hideLimitUp, setHideLimitUp] = useState(true);
+  /** 交易日切换：'' = 实时（今天，走 SSE）；YYYYMMDD = 历史只读（一次读库，不是回放）。 */
+  const [selectedDate, setSelectedDate] = useState('');
+  const historical = Boolean(selectedDate);
+  // 历史视图：后端已按「表内行全量」返回（不套门槛），前端过滤开关也不再生效。
+  const effHideFallen = historical ? false : hideFallen;
+  const effHideLimitUp = historical ? false : hideLimitUp;
+  const { dates: dateOptions, today } = useBoardDates(ready);
+  // 实时走 SSE；选中历史日期 → 一次性 GET /board/panels?date=（不轮询、不切后端模式）。
+  const { data, loading, error } = useBoardPanels(ready, selectedDate || null);
   const positionAdvice = usePositionAdvice(data?.date);
 
   // 看板数据本身不鉴权（SSE 开放）；这里只静默续期登录态，续期失败才带 next 跳登录。
@@ -74,9 +93,9 @@ export default function BoardPage() {
   const groups = useMemo(() => data?.groups || [], [data]);
   const closeBlock = data?.model_score_close;
   const toggle = (id: string) => setEnabledGroups((old) => ({ ...old, [id]: old[id] === false }));
-  // 组内表全部渲染（不再按空表隐藏）；仅按分组开关与「资讯组」「用户策略组」过滤。
+  // 组内表全部渲染（不再按空表隐藏）；按 HIDDEN_GROUP_KEYS 与分组开关过滤。
   const visibleGroups = useMemo(() => groups
-    .filter((group) => { const key = groupKey(group.id, group.name); return key !== 'news' && key !== 'user_strategy' && enabledGroups[key] !== false; })
+    .filter((group) => { const key = groupKey(group.id, group.name); return !HIDDEN_GROUP_KEYS.has(key) && enabledGroups[key] !== false; })
     .map((group) => ({ ...group, tables: group.tables.filter((table) => !HIDDEN_TABLE_IDS.has(table.id)) }))
     .filter((group) => group.tables.length > 0), [groups, enabledGroups]);
 
@@ -86,7 +105,7 @@ export default function BoardPage() {
         <header className="flex flex-wrap items-center justify-between gap-3 bg-white px-4 pt-2 pb-0">
           <h1 className="m-0 text-[16px] leading-6 font-semibold">策略分组监控看板</h1>
         </header>
-        <BoardToolbar dataDate={data?.date} enabledGroups={enabledGroups} onToggleGroup={toggle} hideFallen={hideFallen} onToggleHideFallen={() => setHideFallen((v) => !v)} loading={loading} closeCount={closeBlock?.data.length} positionAdvice={positionAdvice} />
+        <BoardToolbar dataDate={data?.date} selectedDate={selectedDate} onSelectDate={setSelectedDate} dateOptions={dateOptions} today={today} historical={historical} enabledGroups={enabledGroups} onToggleGroup={toggle} hideFallen={hideFallen} onToggleHideFallen={() => setHideFallen((v) => !v)} hideLimitUp={hideLimitUp} onToggleHideLimitUp={() => setHideLimitUp((v) => !v)} loading={loading} closeCount={closeBlock?.data.length} positionAdvice={positionAdvice} />
         {error && <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">{error}</div>}
       </div>
       {/* 组区：flex-1 吃掉剩余高度，也是唯一的竖向滚动容器（组内容高恒定，超高只在这层滚） */}
@@ -97,8 +116,10 @@ export default function BoardPage() {
           <div className={`flex flex-1 flex-col gap-4${group.tables.length > 1 ? ' min-[1650px]:flex-row' : ''}`}>
             {group.tables.map((table) => {
               const field: ContentField = group.id === 'news' ? 'news' : 'reason';
-              // 表头计数 = 实际可见行数（勾选隐藏跌破行时扣除）
-              const visibleRows = table.rows.filter((row) => !row.hidden && !(hideFallen && isFallenRow(row)));
+              // 「隐藏涨停」只对盘中表生效（竞价/翘板/容量/用户策略不看这个开关）。
+              const limitUpHidden = effHideLimitUp && INTRADAY_TABLE_IDS.has(table.id);
+              // 表头计数 = 实际可见行数（扣除隐藏标记与各前端过滤）
+              const visibleRows = table.rows.filter((row) => !row.hidden && !(effHideFallen && isFallenRow(row)) && !(limitUpHidden && isLimitUpRow(row)));
               const visibleCount = visibleRows.length;
               // 封板率 = 当前仍封的行 / 可见行（空表 → 前端 '-'）；与旁边「N 只」同口径
               const sealRate = visibleCount
@@ -124,7 +145,7 @@ export default function BoardPage() {
                     昨日池今日 <b className="font-normal" style={{ color: pctColor(pp?.avg_pct ?? null) }}>{ppText}</b>
                   </span>
                 </div>
-                <BoardTable table={table} columns={data?.columns} contentField={field} hideFallen={hideFallen} />
+                <BoardTable table={table} columns={data?.columns} contentField={field} hideFallen={effHideFallen} hideLimitUp={limitUpHidden} />
               </div>;
             })}
           </div>

@@ -1,6 +1,6 @@
 """盘中表「分数驱动」入池（`write_intraday_snapshot` 的第二条通道）。
 
-规则：未触板、但 **距涨停价 <= 3%**（`price >= 涨停价 × 0.97`）且 **seal_prob >= 0.86** → 入表；
+规则：未触板、但 **距涨停价 <= 3%**（`price >= 涨停价 × 0.97`）且 **seal_prob >= 0.8** → 入表；
 入表后只增不删（分数/涨幅回落都不移出）；与触板通道取并集。
 """
 from __future__ import annotations
@@ -65,8 +65,8 @@ def _prices(db_path, table="first_board_intraday_snapshot") -> dict[str, float]:
 
 
 def test_admits_when_within_limit_distance_and_prob_ok(db):
-    # 距涨停价 (11-10.75)/11≈2.3% <= 3%，seal_prob=0.86（门槛含等号）→ 入池（未触板）
-    _write(db, {"600001.SH": _snap(_ns(9, 40), 10.75)}, {"600001.SH": 0.86})
+    # 距涨停价 (11-10.75)/11≈2.3% <= 3%，seal_prob=0.8（门槛含等号）→ 入池（未触板）
+    _write(db, {"600001.SH": _snap(_ns(9, 40), 10.75)}, {"600001.SH": 0.8})
     assert _prices(db) == {"600001.SH": 10.75}
 
 
@@ -77,7 +77,7 @@ def test_admits_at_exact_distance_boundary(db):
 
 
 def test_rejects_when_prob_below_threshold(db):
-    _write(db, {"600002.SH": _snap(_ns(9, 40), 10.75)}, {"600002.SH": 0.859})
+    _write(db, {"600002.SH": _snap(_ns(9, 40), 10.75)}, {"600002.SH": 0.799})
     assert _prices(db) == {}
 
 

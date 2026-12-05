@@ -236,3 +236,36 @@ seal 事件 `SignalData` 字段与旧 `.so` 完全一致，Python `persist_signa
 - 二进制**不改名**；
 - seal 事件仍写 `qsg_agg_step1` → `persist_signals` → `stock_status` **保持不变**
   （即 2.2 的「读者切到快照段」本次**不做**）。
+
+### Step 3（2026-12-04 完成）：Python 侧彻底移除 quote-ingest
+
+`service/app/quote/signal_ingest.py`（-368 行）：
+
+- 删除环境变量 `QUOTE_INGEST_BIN / SEGMENT / AUTOSTART / CURSOR_DIR / POLL`
+- 删除方法 `_binary_ready` / `_build_cmd` / `_resolve_start` / `_spawn_quote_ingest` /
+  `_poll_quote_ingest` / `_drain_quote_ingest_once` / `_maybe_restart_quote_ingest`
+- 删除 `ShmSignalReader`（`qsg_agg_step1`）读端、`apply_signals` / `persist_signals` 调用、
+  `_proc*` 监督状态（stderr 尾/退避预算/正常退出标记）
+- `running` → 任一因子宿主在跑；`degraded` → 主链/第二链降级原因汇总（`/quote/mode` 字段名不变）
+- 门闩等待条件改为「有因子链静态可用」；`_launch` / `_poll_loop` / `stop` / `pause` / `resume`
+  只处理因子宿主
+
+配套：
+
+- `service/.env.dev` / `.env.example`：删 `QUOTE_INGEST_*`；轮询间隔改 `QSG_SIGNAL_POLL`
+- `scripts/replay-audit-20261203.sh`：不再手动拉起 quote-ingest（宿主由后端 supervisor
+  拉起并从第一条读 MDBX）；监控改用后端日志的 `进度 tick_hwm=`，宿主退出即收尾；
+  `SPEED` 只作为 `/quote/mode` 的 tick 还原倍率
+- `scripts/build-aggregation.sh` / `restart-dev-cron.sh` / `cleanup-shm-segments.sh` /
+  `tools/install_cron.sh`：去掉 quote-ingest 产物与进程匹配
+- 测试：删 4 个 `test_link1_*`（`test_mdbx_data_gate`）与 `_resolve_start`/`_build_cmd`
+  用例（`test_signal_ingest`），`_mark_unavailable_links` 断言改因子链口径
+
+验收：`pytest service/tests` → 1183 passed / 25 failed（基线 1188/26，少掉的 6 条正是被删用例）；
+新起后端（`QSG_SIGNAL_LIVE_PRIMARY=0` 冒烟）`/health` 200、`/quote/mode` 正常、无 quote-ingest 进程。
+
+**Step 3b（2026-12-04 同日）**：连「读 quote-ingest 输出段」的代码一并删除 ——
+`app/persistence/shm_reader.py`、`app/persistence/persist_signals.py`、
+`app/market/signal_update.py` 及其单测（`test_persist_signals.py`、`test_signal_update.py`）。
+影响：`stock_status` / `seal_event` 表彻底停写（此前已因 `QUOTE_INGEST_AUTOSTART=0` 为 0 行）；
+表结构保留，历史行仍可读。验收：`pytest service/tests` → 1176 passed / 24 failed（无新增失败）。

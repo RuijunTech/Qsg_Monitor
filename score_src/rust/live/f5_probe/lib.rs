@@ -5,9 +5,9 @@
 //! - f5_max_price_ratio      = Max(参考价, 9:15–9:20) / Close_{T-1}
 //! - f5_recovery             = 参考价(9:20 后首笔) / Min(参考价, 9:15–9:20) - 1
 //! - f5_unmatched_sell_ratio = max(TotalAskVolume(9:20) - TotalBidVolume(9:20), 0)（**原始股数**）
-//!   分母 `Volume_{T-1}` **不在这里除**：由 Python 侧 `pkl84.feature_map.DIVISORS` 用
-//!   日线块的 `prev_day_volume`（Tushare daily Volume，股）统一除一次（2026-11-25 修订，
-//!   避免 .so 与 Python 各维护一份 T-1 成交量）。
+//!   分母 `Volume_{T-1}` **不在这里除**：由消费侧统一除一次（2026-11-25 修订，避免
+//!   .so 与 Python 各维护一份 T-1 成交量）。原消费方 `pkl84.feature_map.DIVISORS`
+//!   已随 84 列链路退役；当前主链（`pkl249`/`limit_up_v3`）不含本信号，本包暂无消费者。
 //!
 //! 竞价参考价 ref：快照 last_price>0 取 last_price，否则最优买价>0 取买一，再退卖一；
 //! 9:15:00（含）至 9:25:00（含）内 ref>0 的快照才参与统计；9:20 前取区间最值，

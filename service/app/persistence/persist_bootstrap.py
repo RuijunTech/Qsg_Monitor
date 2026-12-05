@@ -161,7 +161,11 @@ def persist_auction_snapshot(
     trade_date: str,
     db_path: str | None = None,
 ) -> int:
-    """落库 09:25 竞价快照（竞价涨幅/竞价金额列的唯一来源）。返回写入行数。"""
+    """落库 09:25 竞价快照（竞价涨幅/竞价金额列的唯一来源）。返回写入行数。
+
+    ``open_price`` = 09:25 撮合价（= 当日开盘价），盘中池排除判据用；旧内存快照没有
+    该键时写 NULL（不拿买一价冒充）。
+    """
     conn = _connect(_resolve_db_path(db_path))
     count = 0
     try:
@@ -170,14 +174,15 @@ def persist_auction_snapshot(
                 continue
             conn.execute(
                 "INSERT OR REPLACE INTO auction_limit "
-                "(trade_date, ts_code, bid_p, bid_v, upper_limit, time, pre_close, pct_chg, amount) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(trade_date, ts_code, bid_p, bid_v, upper_limit, open_price, time, pre_close, pct_chg, amount) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     trade_date,
                     ts_code,
                     snap.get("bid_p") or 0.0,
                     int(snap.get("bid_v") or 0),
                     snap.get("upper_limit") or 0.0,
+                    snap.get("open_price"),
                     snap.get("time") or "",
                     snap.get("pre_close") or 0.0,
                     snap.get("pct_chg"),

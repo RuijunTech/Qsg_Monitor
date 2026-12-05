@@ -383,90 +383,15 @@ async def test_signal_ingest_after_gate_open_launches(monkeypatch, tmp_path):
 
 def test_signal_ingest_marks_unavailable_links(monkeypatch):
     manager = SignalIngestManager()
-    monkeypatch.setattr(manager, "_binary_ready", staticmethod(lambda: False))
     monkeypatch.setattr(manager, "_factor_binary_ready", staticmethod(lambda: False))
     manager._mark_unavailable_links()
-    assert "quote-ingest 不可用" in manager.degraded
     assert "qsg-signal-live 不可用" in manager.factor_degraded
+    assert "qsg-signal-live 不可用" in manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_clean_exit_not_restarted(monkeypatch):
-    manager = SignalIngestManager()
-    manager._proc = _FakeProc(returncode=0)
-    spawned = []
-
-    async def _fake_spawn(mode, date, speed):
-        spawned.append(mode)
-
-    monkeypatch.setattr(manager, "_spawn_quote_ingest", _fake_spawn)
-    await manager._maybe_restart_quote_ingest()
-    assert spawned == []
-    assert manager._proc_closed
-    assert not manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_not_ready_waits_without_budget(tmp_path, monkeypatch):
-    """决定 5：当日行情未就绪 → 回门闩等待，不消耗崩溃预算、不降级。"""
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    manager = SignalIngestManager()
-    manager._date = DATE
-    manager._proc = _FakeProc(returncode=1)
-    manager._proc_tail.add("open db fail: dir not found: /srv/quote/data/20261013")
-    spawned = []
-
-    async def _fake_spawn(mode, date, speed):
-        spawned.append(mode)
-
-    monkeypatch.setattr(manager, "_spawn_quote_ingest", _fake_spawn)
-    await manager._maybe_restart_quote_ingest()
-
-    assert spawned == []
-    assert manager._proc_budget.failures == 0
-    assert not manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_not_ready_after_deadline_degrades(tmp_path, monkeypatch):
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    monkeypatch.setattr(gate_mod, "GATE_WAIT_UNTIL", "00:00")
-    manager = SignalIngestManager()
-    manager._date = DATE
-    manager._proc = _FakeProc(returncode=1)
-    manager._proc_tail.add("dir not found: /srv/quote/data/20261013")
-
-    await manager._maybe_restart_quote_ingest()
-    assert "未就绪" in manager.degraded
 
 
-@pytest.mark.asyncio
-async def test_link1_crash_restarts_with_backoff(tmp_path, monkeypatch):
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    manager = SignalIngestManager()
-    manager._date = DATE
-    manager._proc = _FakeProc(returncode=1)
-    manager._proc_tail.add("quote-ingest error: 磁盘 I/O 错误")
-    spawned = []
-
-    async def _fake_spawn(mode, date, speed):
-        spawned.append(mode)
-
-    async def _fake_wait_open(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(manager, "_spawn_quote_ingest", _fake_spawn)
-    monkeypatch.setattr(manager, "_wait_open", _fake_wait_open)
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager, "_reset_segment", staticmethod(lambda segment: None)
-    )
-
-    await manager._maybe_restart_quote_ingest()
-    assert spawned == ["live"]
-    assert manager._proc_budget.failures == 1
-    # 退避序列首个间隔为 10s（与因子宿主口径一致）
-    assert manager._proc_budget.next_retry > 0.0
-
-    manager._proc = _FakeProc(returncode=1)
-    await manager._maybe_restart_quote_ingest()
-    assert spawned == ["live"]  # 退避期内不重启

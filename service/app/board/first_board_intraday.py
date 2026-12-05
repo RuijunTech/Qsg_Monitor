@@ -4,9 +4,12 @@
 ``first_board_intraday_snapshot`` 表 ──▶ ``build_panels`` 只读表。
 
 规则（见 docs/design/board/board-contract.md §6）：**实时视图**——`tick_time >= 09:30` 且
-（`price >= 涨停价`（触板通道）或「距涨停价 ≤3% 且 `seal_prob >= 0.86`」（分数驱动通道）），
+（`price >= 涨停价`（触板通道）或「距涨停价 ≤3% 且 `seal_prob >= 0.8`」（分数驱动通道）），
 且昨日未涨停；炸板不删（只增不删）；无冻结列。写入逻辑见 `_snapshot_common`。
 池判据：`stock_last_limit.is_limit_up == 0`（昨日未涨停）。
+
+**排除**：竞价涨停 ∧ 开盘即涨停的标的（一字板 / 开盘封板）不入池——它的涨停在集合竞价
+阶段就形成了，不是盘中形成的板（判据 `sources.load_auction_open_limit`，见 §6）。
 """
 from __future__ import annotations
 

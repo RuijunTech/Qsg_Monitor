@@ -6,7 +6,8 @@
 
 依赖（缺失则跳过）：
 - `service/models/limit_up_v3/v1/model/`（bundle：clf + feature_map.csv）
-- `score_so/1130/model_param_factor_map.csv`（列序的唯一依据）
+- `service/app/score/pkl249/factor_order_249.csv`（列序的唯一依据）
+- `score_so/1130/model_param_factor_map.csv`（信号归属的依据，按名称对齐）
 - 可选：真因子段（端到端用例；`QSG_TEST_FACTOR_SEGMENT` 或 /dev/shm 下的 249 段）
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ import pytest
 
 from app.models.pkl249 import OUT_SEAL_PROB, Pkl249Error, load_model
 from app.score.pkl249 import (
+    FACTOR_ORDER_PATH,
     FEATURE_NAMES,
     FEATURE_ORDER,
     MAP_FILENAME,
@@ -29,13 +31,15 @@ from app.score.pkl249 import (
     SPECS,
     SIGNAL_FIELDS,
     feature_matrix,
+    load_factor_order,
     missing_columns,
     missing_signals,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUNDLE = REPO_ROOT / "service" / "models" / "limit_up_v3" / "v1" / "model"
-SOURCE_MAP = REPO_ROOT / "score_so" / "1130" / "model_param_factor_map.csv"
+#: 信号归属依据（哪支 `.so` emit 哪个字段）；列序**不**看它。
+SIGNAL_MAP = REPO_ROOT / "score_so" / "1130" / "model_param_factor_map.csv"
 SEGMENT_CANDIDATES = (
     os.getenv("QSG_TEST_FACTOR_SEGMENT", ""),
     "/dev/shm/qsg_factors_249",
@@ -46,8 +50,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _source_rows() -> list[dict]:
-    with SOURCE_MAP.open(encoding="utf-8-sig", newline="") as handle:
+def _signal_rows() -> list[dict]:
+    with SIGNAL_MAP.open(encoding="utf-8-sig", newline="") as handle:
         return list(csv.DictReader(handle))
 
 
@@ -66,21 +70,44 @@ def model():
 # ── 列序（唯一依据：CSV 行序）────────────────────────────────────────────────
 
 
-@pytest.mark.skipif(not SOURCE_MAP.is_file(), reason="缺少 score_so/1130 映射表")
+@pytest.mark.skipif(not FACTOR_ORDER_PATH.is_file(), reason="缺少 factor_order_249.csv")
 def test_feature_order_matches_source_csv():
-    """249 列顺序 == `model_param_factor_map.csv` 行序，逐行比对（防再次错位）。"""
-    rows = _source_rows()
-    assert len(rows) == N_FEATURES
-    assert [r["对应因子名称"] for r in rows] == list(FEATURE_ORDER)
+    """249 列顺序 == `factor_order_249.csv` 行序，逐行比对（防再次错位）。"""
+    names = load_factor_order()
+    assert len(names) == N_FEATURES
+    assert list(names) == list(FEATURE_ORDER)
 
 
-@pytest.mark.skipif(not SOURCE_MAP.is_file(), reason="缺少 score_so/1130 映射表")
+@pytest.mark.skipif(not FACTOR_ORDER_PATH.is_file(), reason="缺少 factor_order_249.csv")
+def test_source_csv_names_are_unique_and_complete():
+    """列序表的 249 个名称无重复、集合与 `SIGNAL_FIELDS` 完全一致（按名称对齐）。"""
+    names = load_factor_order()
+    assert len(set(names)) == N_FEATURES
+    declared = {field for fields in SIGNAL_FIELDS.values() for field in fields}
+    assert set(names) == declared
+
+
+@pytest.mark.skipif(not SIGNAL_MAP.is_file(), reason="缺少 score_so/1130 映射表")
 def test_signal_fields_match_source_csv():
-    """每个信号名 → 字段集合与 CSV 分组一致（CSV 里同信号字段连续出现）。"""
+    """名称 → 信号（哪支 `.so`）一一对应，与 `SIGNAL_FIELDS` 的分组一致。
+
+    新版列序表**没有** `信号名` 列，所以信号归属只能按名称回查旧映射表；
+    对齐一律按名称，不看因子 ID。
+    """
     expected: dict[str, list[str]] = {}
-    for row in _source_rows():
+    for row in _signal_rows():
         expected.setdefault(row["信号名"], []).append(row["对应因子名称"])
-    assert {k: list(v) for k, v in SIGNAL_FIELDS.items()} == expected
+    assert {k: sorted(v) for k, v in SIGNAL_FIELDS.items()} == {
+        k: sorted(v) for k, v in expected.items()
+    }
+
+    by_name: dict[str, set[str]] = {}
+    for row in _signal_rows():
+        by_name.setdefault(row["对应因子名称"], set()).add(row["信号名"])
+    ambiguous = {name: sig for name, sig in by_name.items() if len(sig) > 1}
+    assert not ambiguous, f"名称对应多个信号，无法按名称定信号：{ambiguous}"
+    unresolved = [spec.name for spec in SPECS if spec.name not in by_name]
+    assert not unresolved, f"这些列在信号映射表里找不到来源：{unresolved}"
 
 
 def test_feature_specs_are_full_and_unique():

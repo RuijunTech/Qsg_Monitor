@@ -20,6 +20,7 @@ import asyncio
 import logging
 import os
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -43,6 +44,18 @@ CURSOR_DB = os.getenv(
 
 # 每消费多少条持久化一次游标（避免每条都写 SQLite）
 PERSIST_EVERY = 1000
+
+# 回放配速（虚拟时钟）的睡眠阈值（秒）：目标时刻没到就攒着，超过该阈值才睡。
+# 逐 tick `asyncio.sleep(gap)` 会被事件循环 ~1ms 的定时精度放大——10x 回放单 tick
+# 只该睡 ~0.4ms，实际睡 1ms（实测只有 5.5x）。改为「锚点 + 绝对目标时刻」后，
+# 单次 sleep 的过冲会被下一次目标自动吸收（见合并文档 §6 配速）。
+PACE_BATCH_S = 0.005
+
+# 配速诊断（QSG_REPLAY_DEBUG=1）：每 5000 条打印「行情时间 vs 墙钟」，
+# 用来确认实际倍速是否达到请求值。
+PACE_DEBUG = os.getenv("QSG_REPLAY_DEBUG", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
 
 
 class MdbxCursorStore:
@@ -180,31 +193,71 @@ class MdbxReplaySource(_HostTickBase):
         self._delay = delay
         self._speed = speed
         self._control = control
+        # 配速锚点：(锚定墙钟, 锚点交易所毫秒)。None = 下一次调用时重新锚定。
+        self._pace_anchor: tuple[float, int] | None = None
+        self._pace_calls = 0
+        self._pace_slept = 0.0
 
     async def stream(self) -> AsyncIterator[QuoteTick]:  # type: ignore[override]
         logger.info(
             "mdbx replay: 订阅宿主 tick 流 db=%s speed=%s delay=%s",
             self._db_dir, self._speed, self._delay,
         )
-        prev_ms: int | None = None
         async for tick in self._lines():
             cur_ms = parse_tick_time_ms(tick.time)
             if self._control is not None:
+                was_paused = self._control.paused
                 await self._control.wait_if_paused()
-            await self._pace(prev_ms, cur_ms)
-            if cur_ms is not None:
-                prev_ms = cur_ms
+                if was_paused:
+                    # 暂停期间墙钟在走：恢复后重新锚定，避免「追赶式狂刷」。
+                    self._pace_anchor = None
+            await self._pace(cur_ms)
             yield tick
             if self._control is not None:
                 self._control.reached_seek(cur_ms)
 
-    async def _pace(self, prev_ms: int | None, cur_ms: int | None) -> None:
-        """按配置节奏 sleep；快进（seeking）时不 sleep（极速）。与 CSV 回放一致。"""
+    async def _pace(self, cur_ms: int | None) -> None:
+        """按虚拟时钟配速：让「已消费的交易所时长」追上 `speed × 已用墙钟`。
+
+        与旧逐 tick `sleep(gap/speed)` 语义一致，但用锚点 + 绝对目标时刻：
+        - 单次 `asyncio.sleep` 的 ~1ms 过冲会被下一次目标吸收（10x 精度回到 ~9.9x）；
+        - 负向跳变/乱序直接忽略（目标已过 → 不睡）；
+        - 大间隔（午休、竞价前）单次最多等 `MAX_GAP_SECONDS` 后重锚（与旧实现
+          `min(gap, MAX_GAP_SECONDS)` 等价，不会把午休真等成 9 分钟）；
+        - 快进（seeking）不配速。
+        """
         if self._control is not None and self._control.is_seeking():
+            self._pace_anchor = None
             return
-        if self._speed > 0:
-            if prev_ms is not None and cur_ms is not None and cur_ms > prev_ms:
-                gap = (cur_ms - prev_ms) / 1000.0 / self._speed
-                await asyncio.sleep(min(gap, MAX_GAP_SECONDS))
-        elif self._delay > 0:
-            await asyncio.sleep(self._delay)
+        if self._speed <= 0:
+            if self._delay > 0:
+                await asyncio.sleep(self._delay)
+            return
+        if cur_ms is None:
+            return
+        now = time.monotonic()
+        if self._pace_anchor is None:
+            self._pace_anchor = (now, cur_ms)
+            return
+        anchor_wall, anchor_ms = self._pace_anchor
+        target = anchor_wall + (cur_ms - anchor_ms) / 1000.0 / self._speed
+        delay = target - now
+        if delay <= 0:
+            return
+        if delay > MAX_GAP_SECONDS:
+            # 交易所时钟大跳：等一个上限后重锚（吃掉午休/隔夜）。
+            await asyncio.sleep(MAX_GAP_SECONDS)
+            self._pace_anchor = (time.monotonic(), cur_ms)
+            return
+        if delay >= PACE_BATCH_S:
+            await asyncio.sleep(delay)
+            self._pace_slept += delay
+        self._pace_calls += 1
+        if PACE_DEBUG and self._pace_calls % 5000 == 0:
+            wall = now - anchor_wall
+            market = (cur_ms - anchor_ms) / 1000.0
+            logger.info(
+                "replay pace: ticks=%d market=%.0fs wall=%.0fs speed=%.2fx slept=%.0fs",
+                self._pace_calls, market, wall,
+                (market / wall) if wall > 0 else 0.0, self._pace_slept,
+            )

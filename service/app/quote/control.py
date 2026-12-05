@@ -175,6 +175,9 @@ class QuoteControl:
         rc = self._replay_ctl
         return QuoteModeState(
             mode=s.mode, date=s.date, speed=s.speed, csv_path=s.csv_path,
+            # data_type 必须透传：main.py 用它在启动 signal_ingest 时判断
+            # 「本模式是否需要 tick 流」（live/mdbx = 需要，CSV 回放 = 不需要）。
+            data_type=s.data_type,
             running=self._task is not None and not self._task.done(),
             paused=rc.paused if rc is not None else False,
             seeking=rc.is_seeking() if rc is not None else False,

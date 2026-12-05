@@ -155,6 +155,9 @@ def test_intraday_rows_take_auction_columns_from_auction_limit(monkeypatch, tmp_
     )
     conn.commit()
     conn.close()
+    # 写 `auction_limit` 后必须清跨轮次缓存（生产侧由 persist_auction_snapshot 负责，
+    # 见 sources.invalidate_board_reads 的约定）；否则盘中表写入路径刚缓存的空结果会遮蔽这一行。
+    sources.invalidate_board_reads()
     _seed_seal_prob(path, "20260915", ["600001.SH"])
 
     result = first_board_intraday.build_panels("20260915")
@@ -163,11 +166,11 @@ def test_intraday_rows_take_auction_columns_from_auction_limit(monkeypatch, tmp_
     assert rows[0]["auction_amount"] == 2.5e7
 
 
-def test_first_board_intraday_uses_086_entry_threshold(monkeypatch, tmp_path):
-    """首板盘中：新进列表要求 seal_prob >= 0.86。"""
+def test_first_board_intraday_uses_080_entry_threshold(monkeypatch, tmp_path):
+    """首板盘中：新进列表要求 seal_prob >= 0.8。"""
     path = _db(monkeypatch, tmp_path)
     monkeypatch.setattr(_snapshot_common, "ADMITTED_LATCH_ENABLED", False)
-    monkeypatch.setattr(_snapshot_common, "INTRADAY_MIN_SEAL_PROB", 0.86)
+    monkeypatch.setattr(_snapshot_common, "INTRADAY_MIN_SEAL_PROB", 0.8)
 
     first_board_intraday.update_snapshot(
         "20260915",
@@ -176,8 +179,8 @@ def test_first_board_intraday_uses_086_entry_threshold(monkeypatch, tmp_path):
             "600002.SH": _snap(_ns(10, 1), price=11.0, pre_close=10.0, amount=1.0e8, upper_limit=11.0),
         },
     )
-    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.85)
-    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.87)
+    _seed_seal_prob(path, "20260915", ["600001.SH"], 0.79)
+    _seed_seal_prob(path, "20260915", ["600002.SH"], 0.81)
 
     rows = first_board_intraday.build_rows("20260915")
     assert {row["row_id"] for row in rows} == {"600002.SH"}
