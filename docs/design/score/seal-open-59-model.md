@@ -18,7 +18,7 @@
 ## 数据流
 
 ```
-seal_open_v2.so ──(第二因子链宿主)──▶ /dev/shm/qsg_factors_live_*   （hx_limit_up_watch_v2.*）
+seal_open_v2.so ──(因子宿主 qsg-signal-live)──▶ $QSG_FACTOR_SEGMENT   （hx_limit_up_watch_v2.*）
                                    │
              MultiRunner（5s/轮）──┤ 池 ∩ 因子覆盖 → 59 维 → XGBoost
                                    ▼
@@ -28,7 +28,7 @@ seal_open_v2.so ──(第二因子链宿主)──▶ /dev/shm/qsg_factors_live
 ```
 
 `.so` 放在 `QSG_SIGNAL_LIVE_SIGNALS_LIVE` 指向的目录（当前 `score_so/1130`）即被
-目录扫描自动加载，无需逐个登记。Runner 必须把 `seal_open` 映射到同一个第二因子链段：
+目录扫描自动加载，无需逐个登记。Runner 必须把 `seal_open` 映射到同一个因子段：
 
 ```dotenv
 QSG_MODEL_FACTOR_SEGMENT=limit_up_v3=qsg_factors_live_step1,seal_open=qsg_factors_live_step1

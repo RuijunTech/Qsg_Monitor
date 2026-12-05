@@ -1,12 +1,14 @@
 """SignalIngestManager：管理因子宿主子进程 + 共享内存轮询。
 
-**因子链（主链）**：`qsg-signal-live`（qsg-aggregation，包名 factor-live）
+**因子宿主**：`qsg-signal-live`（qsg-aggregation，包名 factor-live）
 ——单进程内 MDBX tick+order 直读 → 归并/timer → 驱动因子 `.so` → 每
-`QSG_FACTOR_FLUSH_MS` 写 `/dev/shm/qsg_factors`。本管理器只负责**拉起/监督**这条链，
-不再读回因子段：因子由 Runner（`app.runner.multi_main`）直接按段读取并打分。
+`QSG_FACTOR_FLUSH_MS` 写 `QSG_FACTOR_SEGMENT`（默认 `/dev/shm/qsg_factors`）。
+本管理器只负责**拉起/监督**这一个进程，不读回因子段：因子由 Runner
+（`app.runner.multi_main`）直接按段读取并打分。
 见 qsg-aggregation `docs/plan_factor_chain_single_process.md`。
 
-**第二条因子链（可选，live 因子集）**：同一二进制、独立段，供另一套模型取因子。
+（历史上的「主链 + 第二链」双链形态已于 2026-12-05 合并为单链：`*_LIVE` 环境变量
+仍优先读取，只配普通名的旧部署同样生效。）
 
 **打分**：不在本进程内做。`limit_up_v3` / `seal_open` 等模型由独立进程
 `app.runner.multi_main` 读因子段后打分，写 `model_score_latest`。
@@ -143,13 +145,14 @@ def resolve_signal_paths(
     return items
 
 
-QSG_SIGNAL_LIVE_SIGNALS = os.getenv("QSG_SIGNAL_LIVE_SIGNALS", str(SIGNALS_DIR))
-# 主因子链（QSG_SIGNAL_LIVE_SIGNALS / QSG_FACTOR_SEGMENT）总开关。
-# 关掉后：不 spawn、不轮询默认段、不算降级（生产只跑第二链/11 支时用）。
-QSG_SIGNAL_LIVE_PRIMARY = os.getenv(
-    "QSG_SIGNAL_LIVE_PRIMARY", "1"
-).strip().lower() not in ("0", "false", "no", "off")
-QSG_FACTOR_SEGMENT = os.getenv("QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
+# 因子宿主配置。历史上跑过两条链（主链 / 第二链），2026-12-05 起只有一条；
+# `*_LIVE` 是现行部署用的名字，仍优先；只配普通名（旧的「主链」写法）同样生效。
+def _chain_env(name: str, default: str = "") -> str:
+    return (os.getenv(f"{name}_LIVE") or os.getenv(name) or default).strip()
+
+
+QSG_SIGNAL_LIVE_SIGNALS = _chain_env("QSG_SIGNAL_LIVE_SIGNALS", str(SIGNALS_DIR))
+QSG_FACTOR_SEGMENT = _chain_env("QSG_FACTOR_SEGMENT", "/dev/shm/qsg_factors")
 QSG_FACTOR_FLUSH_MS = int(os.getenv("QSG_FACTOR_FLUSH_MS", "2000"))
 # 因子快照表槽位（透传宿主 `--slots` / `--slot-size`；0 = 不传，用宿主默认 65536×1600）。
 # **换信号集就要重算**：单槽可写 payload = slot_size - 80（key 区）。84 特征那 8 支的
@@ -157,18 +160,11 @@ QSG_FACTOR_FLUSH_MS = int(os.getenv("QSG_FACTOR_FLUSH_MS", "2000"))
 # snap_depth_book 43 字段 ≈2.7KB、snap_volatility 65 字段 ≈2.9KB、
 # snap_ma_momentum 67 字段 ≈3.1KB —— 不调大到 >=4096，宿主会逐条报
 # `payload 超槽`，这几个信号整段写不进去（其它信号照写，表现是「部分列永远 NaN」）。
-QSG_FACTOR_SLOTS = int(os.getenv("QSG_FACTOR_SLOTS", "0"))
-QSG_FACTOR_SLOT_SIZE = int(os.getenv("QSG_FACTOR_SLOT_SIZE", "0"))
-# 第二条因子链的槽位（两套信号集的 payload 体量差很远，不共用一个值）。
-QSG_FACTOR_SLOTS_LIVE = int(os.getenv("QSG_FACTOR_SLOTS_LIVE", "0"))
-QSG_FACTOR_SLOT_SIZE_LIVE = int(os.getenv("QSG_FACTOR_SLOT_SIZE_LIVE", "0"))
+QSG_FACTOR_SLOTS = int(_chain_env("QSG_FACTOR_SLOTS", "0") or 0)
+QSG_FACTOR_SLOT_SIZE = int(_chain_env("QSG_FACTOR_SLOT_SIZE", "0") or 0)
 
 # ── tick 出口（原 quote_live 进程，现由因子宿主 stdout 提供）───────────────
-# 见 docs/plan_merge_quote_live_into_host.md。哪个因子链负责输出：
-#   auto     = 有第二因子链（live 11 支）就用它，否则用主链
-#   primary  = 主链（QSG_SIGNAL_LIVE_SIGNALS / QSG_FACTOR_SEGMENT）
-#   live     = 第二因子链（QSG_SIGNAL_LIVE_SIGNALS_LIVE / QSG_FACTOR_SEGMENT_LIVE）
-QSG_TICK_CHAIN = (os.getenv("QSG_TICK_CHAIN", "auto").strip().lower() or "auto")
+# 见 docs/plan_merge_quote_live_into_host.md：单链宿主读线程写 tick JSONL。
 # tick 行队列容量（行）。满 = 反压到宿主读线程（不丢 tick）。
 QSG_TICK_QUEUE_MAX = int(os.getenv("QSG_TICK_QUEUE_MAX", "20000"))
 # 是否续读 tick 游标（默认关 = 决策 2 的全天快进；打开后盘中重启跳过历史）。
@@ -211,8 +207,8 @@ QSG_SIGNAL_LIVE_ROUND_SPAN_MS = os.getenv(
 # 起始读位置（透传宿主 `--start-tick` / `--start-order`）：空 = 从当日第一条读。
 # 用途：盘中重启跳过历史。宿主没有断点续传（读位置不落盘），所以想「不重放」
 # 时由外部把当前读到的 ticks/orders 填进来；信号状态会从该点冷启动。
-QSG_SIGNAL_LIVE_START_TICK = os.getenv("QSG_SIGNAL_LIVE_START_TICK", "").strip()
-QSG_SIGNAL_LIVE_START_ORDER = os.getenv("QSG_SIGNAL_LIVE_START_ORDER", "").strip()
+QSG_SIGNAL_LIVE_START_TICK = _chain_env("QSG_SIGNAL_LIVE_START_TICK")
+QSG_SIGNAL_LIVE_START_ORDER = _chain_env("QSG_SIGNAL_LIVE_START_ORDER")
 # 回放起始 RecvIdx（空 = 从 1）：用于「直接从 09:15 开始」这类跳段回放。
 # 作用于因子宿主（qsg-signal-live）的 tick 回放；
 # 只影响 replay，live 仍走上面的续跑起点/游标。
@@ -229,13 +225,6 @@ QSG_SIGNAL_LIVE_SPEED = os.getenv("QSG_SIGNAL_LIVE_SPEED", "").strip()
 QSG_CLOSE_TICK_TIME = os.getenv("QSG_CLOSE_TICK_TIME", "").strip()
 QSG_CLOSE_GRACE_MS = os.getenv("QSG_CLOSE_GRACE_MS", "").strip()
 
-# 第二条因子链（可选）：同一宿主二进制、另一套 `.so`、另一个因子段。
-# 用途：新旧两套因子并行出分（如 live 10s 网格版 vs 旧版），Runner 按模型映射段。
-# 空 `QSG_FACTOR_SEGMENT_LIVE` = 不启用。
-QSG_FACTOR_SEGMENT_LIVE = os.getenv("QSG_FACTOR_SEGMENT_LIVE", "").strip()
-QSG_SIGNAL_LIVE_SIGNALS_LIVE = os.getenv("QSG_SIGNAL_LIVE_SIGNALS_LIVE", "").strip()
-QSG_SIGNAL_LIVE_START_TICK_LIVE = os.getenv("QSG_SIGNAL_LIVE_START_TICK_LIVE", "").strip()
-QSG_SIGNAL_LIVE_START_ORDER_LIVE = os.getenv("QSG_SIGNAL_LIVE_START_ORDER_LIVE", "").strip()
 # 当前交易日提示文件：signal_ingest 启动（live/replay）时写入，供独立进程
 # （MultiRunner）判断该给哪个 trade_date 出分，不依赖看板池表的 MAX(date)。
 # 原因：竞价入池改为「分数驱动」后，池表可能暂时没有当日行，Runner 若取
@@ -269,7 +258,7 @@ class SignalIngestManager:
         self._last_board_write = 0.0  # 上次看板落库时刻（monotonic，按 QSG_BOARD_WRITE_S 节流）
         self._speed = 0.0    # 回放倍速（由 QuoteControl 的 tick 源配速）
         self._paused = False  # 暂停状态（SIGSTOP/SIGCONT）
-        self._factor_degraded = ""  # 非空 = 链路二降级原因
+        self._factor_degraded = ""  # 非空 = 因子宿主降级原因
         self._active = False  # 是否已启动（轮询循环存活条件）
         self._factor_closed = False  # 宿主已正常收盘退出（非降级，不再重启）
         self._factor_restarts: list[float] = []  # 宿主重启时间戳（monotonic）
@@ -281,27 +270,9 @@ class SignalIngestManager:
         self._startup_task: asyncio.Task | None = None
         self._gate_gen = 0
         self._factor_tail = StderrTail()
-        # ── 第二条因子链（可选）──
-        self._factor_live = bool(QSG_FACTOR_SEGMENT_LIVE and QSG_SIGNAL_LIVE_SIGNALS_LIVE)
-        self._factor_live_signals: list[str] = []
-        if self._factor_live:
-            try:
-                self._factor_live_signals = resolve_signal_paths(
-                    QSG_SIGNAL_LIVE_SIGNALS_LIVE
-                )
-            except FileNotFoundError as exc:
-                self._factor_live_signals = []
-                logger.error("signal ingest: 第二因子链 %s", exc)
-        self._factor_live_proc: asyncio.subprocess.Process | None = None
-        self._factor_live_degraded = ""
-        self._factor_live_closed = False
-        self._factor_live_restarts: list[float] = []
-        self._factor_live_next_retry = 0.0
-        self._factor_live_tail = StderrTail()
         # ── tick 出口（quote_live 协议；见 docs/plan_merge_quote_live_into_host.md）──
         self._tick_queue: asyncio.Queue | None = None
         self._tick_drain: asyncio.Task | None = None
-        self._tick_owner = ""          # "primary" | "live" | ""（本期由哪条链输出）
         self._tick_out_enabled = True  # CSV 回放等场景不需要 stdout tick 流
 
     # ── 对外状态 ────────────────────────────────────────────────
@@ -315,12 +286,12 @@ class SignalIngestManager:
 
     @property
     def running(self) -> bool:
-        """是否有一条因子宿主在跑（主链或 live 因子链）。"""
-        return self.factor_running or self.factor_live_running
+        """因子宿主（qsg-signal-live）是否在跑。"""
+        return self.factor_running
 
     @property
     def factor_running(self) -> bool:
-        """链路二（qsg-signal-live）是否在跑。"""
+        """因子宿主（qsg-signal-live）是否在跑。"""
         return self._factor_proc is not None and self._factor_proc.returncode is None
 
     @property
@@ -333,29 +304,16 @@ class SignalIngestManager:
 
     @property
     def degraded(self) -> str:
-        """降级原因汇总（主链 / live 因子链）；空串表示未降级。
+        """因子宿主降级原因；空串表示未降级。
 
         名字沿用旧口径：`/quote/mode` 的 `signal_ingest_degraded` 字段仍用它。
         """
-        return self._factor_degraded or self._factor_live_degraded
-
-    @property
-    def factor_degraded(self) -> str:
-        """链路二降级原因；空串表示未降级。"""
         return self._factor_degraded
 
     @property
-    def factor_live_running(self) -> bool:
-        """第二条因子链（live 因子集）是否在跑。"""
-        return (
-            self._factor_live_proc is not None
-            and self._factor_live_proc.returncode is None
-        )
-
-    @property
-    def factor_live_degraded(self) -> str:
-        """第二条因子链降级原因；空串表示未降级/未启用。"""
-        return self._factor_live_degraded
+    def factor_degraded(self) -> str:
+        """因子宿主降级原因；空串表示未降级。"""
+        return self._factor_degraded
 
     @property
     def factor_closed(self) -> bool:
@@ -433,15 +391,9 @@ class SignalIngestManager:
             self._tick_drain.cancel()
         self._tick_drain = asyncio.create_task(self._drain_tick_stdout(proc, tag))
 
-    def _resolve_tick_owner(self) -> str:
-        """本期由哪条因子链输出 tick：explicit > 有第二链用第二链 > 主链。"""
-        if QSG_TICK_CHAIN in ("primary", "live"):
-            return QSG_TICK_CHAIN
-        return "live" if (self._factor_live and self._factor_live_ready()) else "primary"
-
-    def _tick_out_args(self, chain: str) -> list[str]:
-        """给指定链拼 `--tick-out` 参数（仅当它被选为 tick 出口）。"""
-        if not self._tick_out_enabled or self._tick_owner != chain:
+    def _tick_out_args(self) -> list[str]:
+        """拼 `--tick-out` 参数（只在需要 tick 流的模式下发）。"""
+        if not self._tick_out_enabled:
             return []
         args = ["--tick-out"]
         if QSG_TICK_RESUME:
@@ -458,13 +410,6 @@ class SignalIngestManager:
     # ── 就绪检查 ────────────────────────────────────────────────
     def _log_factor_signals(self) -> None:
         """启动时打印实际加载的因子信号清单（含目录来源、缺失契因子、跳过项）。"""
-        if not QSG_SIGNAL_LIVE_PRIMARY:
-            logger.info(
-                "signal ingest: 主因子链未启用（QSG_SIGNAL_LIVE_PRIMARY=0）；"
-                "默认段 %s 无人写入，依赖它的模型将缺因子",
-                QSG_FACTOR_SEGMENT,
-            )
-            return
         paths = self._factor_signals
         logger.info(
             "signal ingest: 因子信号 %d 支（来源=%s）：%s",
@@ -483,42 +428,21 @@ class SignalIngestManager:
             self._factor_degraded = f"因子信号目录为空：{QSG_SIGNAL_LIVE_SIGNALS}"
             logger.error("signal ingest: %s", self._factor_degraded)
 
-    def _log_factor_live_signals(self) -> None:
-        """打印第二条因子链实际加载的 .so 清单。"""
-        if not self._factor_live:
-            return
-        paths = self._factor_live_signals
-        logger.info(
-            "signal ingest: 第二因子链 %d 支（来源=%s）：%s",
-            len(paths),
-            QSG_SIGNAL_LIVE_SIGNALS_LIVE,
-            ", ".join(_signal_name_of(Path(p)) for p in paths) or "（空）",
-        )
-        if not paths:
-            self._factor_live_degraded = (
-                f"第二因子链信号目录为空：{QSG_SIGNAL_LIVE_SIGNALS_LIVE}"
-            )
-            logger.error("signal ingest: %s", self._factor_live_degraded)
-
-
     @staticmethod
     def _factor_binary_ready() -> bool:
-        """链路二所需二进制/信号是否齐备（主链关闭时恒 False）。"""
+        """二进制 + 信号集是否齐备。"""
         return (
-            QSG_SIGNAL_LIVE_PRIMARY
-            and os.path.isfile(QSG_SIGNAL_LIVE_BIN)
+            os.path.isfile(QSG_SIGNAL_LIVE_BIN)
             and os.access(QSG_SIGNAL_LIVE_BIN, os.X_OK)
             and bool(QSG_SIGNAL_LIVE_SIGNALS.strip())
         )
 
-    def _factor_live_ready(self) -> bool:
-        """第二条因子链是否具备静态启动条件（未配置时恒 False）。"""
+    def _factor_ready(self) -> bool:
+        """因子宿主是否具备静态启动条件（二进制可执行 + 有信号 + 有段名）。"""
         return (
-            self._factor_live
-            and os.path.isfile(QSG_SIGNAL_LIVE_BIN)
-            and os.access(QSG_SIGNAL_LIVE_BIN, os.X_OK)
-            and bool(self._factor_live_signals)
-            and bool(QSG_FACTOR_SEGMENT_LIVE)
+            self._factor_binary_ready()
+            and bool(self._factor_signals)
+            and bool(QSG_FACTOR_SEGMENT)
         )
 
     @staticmethod
@@ -541,7 +465,7 @@ class SignalIngestManager:
 
 
     def _build_factor_cmd(self, mode: str) -> list[str]:
-        """构建 qsg-signal-live（单进程因子链路）启动命令。"""
+        """构建 qsg-signal-live（单进程因子宿主）启动命令。"""
         cmd = [
             QSG_SIGNAL_LIVE_BIN,
             "--db-root", MDBX_ROOT,
@@ -588,58 +512,8 @@ class SignalIngestManager:
             cmd.append("--no-close-check")
         if QSG_SIGNAL_LIVE_SYMBOLS:
             cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
-        cmd += self._tick_out_args("primary")
+        cmd += self._tick_out_args()
         return cmd
-
-    def _build_factor_cmd_live(self, mode: str) -> list[str]:
-        """构建第二条因子链（live 因子集）启动命令。"""
-        cmd = [
-            QSG_SIGNAL_LIVE_BIN,
-            "--db-root", MDBX_ROOT,
-            "--date", self._date,
-            "--segment", QSG_FACTOR_SEGMENT_LIVE,
-            "--flush-interval-ms", str(QSG_FACTOR_FLUSH_MS),
-            "--watchdog-anon-mb", str(QSG_SIGNAL_LIVE_WATCHDOG_MB),
-        ]
-        cmd += _slot_args(QSG_FACTOR_SLOTS_LIVE, QSG_FACTOR_SLOT_SIZE_LIVE)
-        for so in self._factor_live_signals:
-            cmd += ["--signal", so]
-        if mode == "replay":
-            cmd.append("--catchup")
-        if QSG_SIGNAL_LIVE_MERGE_MODE:
-            cmd += ["--merge-mode", QSG_SIGNAL_LIVE_MERGE_MODE]
-        if QSG_SIGNAL_LIVE_ROUND_BATCHES:
-            cmd += ["--round-batches", QSG_SIGNAL_LIVE_ROUND_BATCHES]
-        if QSG_SIGNAL_LIVE_ROUND_SPAN_MS:
-            cmd += ["--round-span-ms", QSG_SIGNAL_LIVE_ROUND_SPAN_MS]
-        # 配速归属（见 docs/plan_merge_quote_live_into_host.md 决策 4）：
-        # replay 的倍速由 Python（MdbxReplaySource._pace）控制，宿主保持全速、
-        # 由 tick stdout 管道背压节流；否则「宿主 --speed N + Python sleep
-        # gap/N」双重配速，实际只有 N/2 倍。
-        # live 不配速（QSG_SIGNAL_LIVE_SPEED 给 1 = 按实时跟随，压 CPU 用）。
-        if mode != "replay" and QSG_SIGNAL_LIVE_SPEED:
-            cmd += ["--speed", QSG_SIGNAL_LIVE_SPEED]
-        if mode == "replay":
-            if QSG_REPLAY_START_RECV_IDX:
-                cmd += ["--start-tick", QSG_REPLAY_START_RECV_IDX]
-            if QSG_REPLAY_START_ORDER_RECV_IDX:
-                cmd += ["--start-order", QSG_REPLAY_START_ORDER_RECV_IDX]
-        else:
-            if QSG_SIGNAL_LIVE_START_TICK_LIVE:
-                cmd += ["--start-tick", QSG_SIGNAL_LIVE_START_TICK_LIVE]
-            if QSG_SIGNAL_LIVE_START_ORDER_LIVE:
-                cmd += ["--start-order", QSG_SIGNAL_LIVE_START_ORDER_LIVE]
-        if QSG_CLOSE_TICK_TIME:
-            cmd += ["--close-tick-time", QSG_CLOSE_TICK_TIME]
-            if QSG_CLOSE_GRACE_MS:
-                cmd += ["--close-grace-ms", QSG_CLOSE_GRACE_MS]
-        if QSG_SIGNAL_LIVE_NO_CLOSE_CHECK:
-            cmd.append("--no-close-check")
-        if QSG_SIGNAL_LIVE_SYMBOLS:
-            cmd += ["--symbols", QSG_SIGNAL_LIVE_SYMBOLS]
-        cmd += self._tick_out_args("live")
-        return cmd
-
 
     @staticmethod
     def _reset_segment(segment: str) -> None:
@@ -669,7 +543,7 @@ class SignalIngestManager:
         speed: float = 0.0,
         tick_out: bool = True,
     ) -> None:
-        """启动两条链路（各自独立降级）+ 共享内存轮询。
+        """启动因子宿主 + 看板快照轮询（打分由独立进程 Runner 负责）。
 
         ``tick_out``：是否让因子宿主输出 tick JSONL（CSV 回放等不需要 tick 流的
         场景置 False，避免 stdout 无人读取把宿主读线程堵住）。
@@ -690,23 +564,6 @@ class SignalIngestManager:
         self._gate_gen = 0
         self._startup_task = None
         self._factor_tail = StderrTail()
-        # ── 第二条因子链（可选）──
-        self._factor_live = bool(QSG_FACTOR_SEGMENT_LIVE and QSG_SIGNAL_LIVE_SIGNALS_LIVE)
-        self._factor_live_signals: list[str] = []
-        if self._factor_live:
-            try:
-                self._factor_live_signals = resolve_signal_paths(
-                    QSG_SIGNAL_LIVE_SIGNALS_LIVE
-                )
-            except FileNotFoundError as exc:
-                self._factor_live_signals = []
-                logger.error("signal ingest: 第二因子链 %s", exc)
-        self._factor_live_proc: asyncio.subprocess.Process | None = None
-        self._factor_live_degraded = ""
-        self._factor_live_closed = False
-        self._factor_live_restarts: list[float] = []
-        self._factor_live_next_retry = 0.0
-        self._factor_live_tail = StderrTail()
 
         # 每次启链路都重扫目录：新丢进来的 .so 在本次启动即生效（依然算「启动时加载」）。
         try:
@@ -717,7 +574,6 @@ class SignalIngestManager:
             self._factor_signals = []
             logger.error("signal ingest: %s", exc)
         self._log_factor_signals()
-        self._log_factor_live_signals()
 
         # 回放切换：清空当日 6 张看板快照表——后端初始 live 阶段（续传游标、全速）会先写入
         # 一批盘中行，不清理会让回放页面残留 live 时点的旧数据。
@@ -735,14 +591,14 @@ class SignalIngestManager:
         #   - 决定 1：非交易日不进入等待（日历判定见 trade_calendar）
         #   - 决定 2/3：交易日先挂门闩，打开后再统一启动三条链路
         # 注意：只在「确实有链路要跑」时才等门闩；全部静态不可用则立即降级返回。
-        if mode == "live" and (self._factor_binary_ready() or self._factor_live_ready()):
+        if mode == "live" and self._factor_ready():
             # strict=False：日历不可用时保守按交易日处理（等待门闩）。
             # Q1 甲的「报错退出」由 QuoteControl 的 live 路径（strict=True）负责，
             # 两条路径共享同一份判定缓存，谁先跑都不会漏掉退出语义。
             trade_date = trade_calendar.resolve_trade_date(strict=False)
             if trade_date is None:
                 self._active = False
-                logger.info("signal ingest: %s 非交易日，两条 Rust 链路不启动", self._date)
+                logger.info("signal ingest: %s 非交易日，因子宿主不启动", self._date)
                 return
             self._date = trade_date
             self._mark_unavailable_links()
@@ -752,7 +608,7 @@ class SignalIngestManager:
                 name="signal-ingest-gate",
             )
             logger.info(
-                "signal ingest: 等待当日 MDBX 门闩（date=%s db=%s），打开后启动两条 Rust 链路",
+                "signal ingest: 等待当日 MDBX 门闩（date=%s db=%s），打开后启动因子宿主",
                 self._date, db_dir(self._date),
             )
             return
@@ -760,44 +616,34 @@ class SignalIngestManager:
         await self._launch(mode, date, speed)
 
     def _mark_unavailable_links(self) -> None:
-        """门闩等待期间先把「静态不可用」的链路标出来（与 _launch 口径一致）。"""
-        if not QSG_SIGNAL_LIVE_PRIMARY:
-            logger.info("signal ingest: 主因子链未启用，跳过降级检查")
-        elif not self._factor_binary_ready():
+        """门闩等待期间先把「静态不可用」标出来（与 _launch 口径一致）。"""
+        if not self._factor_binary_ready():
             self._factor_degraded = (
                 f"qsg-signal-live 不可用: {QSG_SIGNAL_LIVE_BIN} / "
                 f"信号: {QSG_SIGNAL_LIVE_SIGNALS}"
             )
             logger.warning("signal ingest: %s，因子链路降级", self._factor_degraded)
-        if self._factor_live and not self._factor_live_ready():
-            self._factor_live_degraded = (
-                f"第二因子链不可用: {QSG_SIGNAL_LIVE_BIN} / "
-                f"信号: {QSG_SIGNAL_LIVE_SIGNALS_LIVE}"
-            )
-            logger.warning("signal ingest: %s", self._factor_live_degraded)
 
     async def _after_gate(self, gen: int, mode: str, date: str, speed: float) -> None:
-        """门闩打开后统一启动三条链路（决定 3）。"""
+        """门闩打开后启动因子宿主（决定 3）。"""
         outcome = await mdbx_gate.wait(gen)
         if outcome != OPEN:
             logger.warning(
-                "signal ingest: 门闩未打开（%s），两条 Rust 链路不启动 date=%s",
+                "signal ingest: 门闩未打开（%s），因子宿主不启动 date=%s",
                 outcome, self._date,
             )
             return
-        logger.info("signal ingest: 门闩已打开，启动两条 Rust 链路 date=%s", self._date)
+        logger.info("signal ingest: 门闩已打开，启动因子宿主 date=%s", self._date)
         await self._launch(mode, date, speed)
 
     async def _launch(self, mode: str, date: str, speed: float) -> None:
-        """真正启动三条链路（各自独立降级）+ 共享内存轮询。"""
+        """真正启动因子宿主 + 共享内存轮询。"""
         started = False
         # 传进来的 date 可能是空（live 由日历解析）——统一落到已解析的 self._date，
         # 避免 cmd 里的 db 目录与 self._date 不一致（曾踩过：库里日期差一天）。
         date = date or self._date or self._today()
-        # tick 出口归属（原 quote_live 的职责）：每次启动/切换重新解析。
-        self._tick_owner = self._resolve_tick_owner() if self._tick_out_enabled else ""
-        if self._tick_owner:
-            logger.info("signal ingest: tick 出口由 %s 链提供（--tick-out）", self._tick_owner)
+        if self._tick_out_enabled:
+            logger.info("signal ingest: tick 出口由因子宿主提供（--tick-out）")
         else:
             logger.info("signal ingest: tick 出口关闭（本模式不需要 tick 流）")
         # Always clear process-local factor state. If the factor host is
@@ -805,50 +651,33 @@ class SignalIngestManager:
         # leak into the next session.
         await asyncio.to_thread(clear_factors)
 
-        # 主因子链：qsg-signal-live（可整体关闭：QSG_SIGNAL_LIVE_PRIMARY=0）
-        if not QSG_SIGNAL_LIVE_PRIMARY:
-            logger.info("signal ingest: 主因子链未启用（QSG_SIGNAL_LIVE_PRIMARY=0），跳过")
-        elif self._factor_binary_ready():
+        # 因子宿主：qsg-signal-live（段 = QSG_FACTOR_SEGMENT，Runner 从这里取因子）
+        if self._factor_ready():
             self._reset_segment(QSG_FACTOR_SEGMENT)
             await self._spawn_factor(mode)
             started = True
         else:
             self._factor_degraded = (
                 f"qsg-signal-live 不可用: {QSG_SIGNAL_LIVE_BIN} / "
-                f"信号: {QSG_SIGNAL_LIVE_SIGNALS}"
+                f"信号: {QSG_SIGNAL_LIVE_SIGNALS} / 段: {QSG_FACTOR_SEGMENT}"
             )
-            logger.warning(
-                "signal ingest: %s，因子链路降级", self._factor_degraded
-            )
+            logger.warning("signal ingest: %s，因子链路降级", self._factor_degraded)
 
-        # 链路二（第二条，可选）：live 因子集 → 独立段
-        if self._factor_live_ready():
-            self._reset_segment(QSG_FACTOR_SEGMENT_LIVE)
-            await self._spawn_factor_live(mode)
-            started = True
-        elif self._factor_live:
-            self._factor_live_degraded = (
-                f"第二因子链不可用: {QSG_SIGNAL_LIVE_BIN} / "
-                f"信号: {QSG_SIGNAL_LIVE_SIGNALS_LIVE}"
-            )
-            logger.warning("signal ingest: %s", self._factor_live_degraded)
-
-        # 链路三：进程内打分已下线（打分由独立进程 app.runner.multi_main 负责）
         self._active = started
         if started:
             self._poll_task = asyncio.create_task(self._poll_loop())
 
 
     async def _spawn_factor(self, mode: str) -> None:
-        """拉起 qsg-signal-live（单进程因子链路；独立会话，便于整组回收）。
+        """拉起 qsg-signal-live（单进程因子宿主；独立会话，便于整组回收）。
 
         内存围栏由宿主进程内 RSS 看门狗承担（--watchdog-anon-mb），
         不再用 preexec 压 RLIMIT_AS（与 MDBX mmap 冲突，见设计文档 §6）。
         """
         cmd = self._build_factor_cmd(mode)
         logger.info(
-            "signal ingest: 启动 qsg-signal-live mode=%s watchdog_mb=%s cmd=%s",
-            mode, QSG_SIGNAL_LIVE_WATCHDOG_MB, cmd,
+            "signal ingest: 启动 qsg-signal-live mode=%s segment=%s watchdog_mb=%s cmd=%s",
+            mode, QSG_FACTOR_SEGMENT, QSG_SIGNAL_LIVE_WATCHDOG_MB, cmd,
         )
         self._factor_proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -856,30 +685,11 @@ class SignalIngestManager:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,  # 独立会话，退出时整组回收
         )
-        asyncio.create_task(self._drain_stderr(self._factor_proc, "qsg-signal-live", self._factor_tail))
-        if self._tick_out_enabled and self._tick_owner == "primary":
-            self._start_tick_drain(self._factor_proc, "qsg-signal-live")
-
-    async def _spawn_factor_live(self, mode: str) -> None:
-        """拉起第二条因子链（live 因子集，独立会话）。"""
-        cmd = self._build_factor_cmd_live(mode)
-        logger.info(
-            "signal ingest: 启动 qsg-signal-live(live) mode=%s segment=%s cmd=%s",
-            mode, QSG_FACTOR_SEGMENT_LIVE, cmd,
-        )
-        self._factor_live_proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
         asyncio.create_task(
-            self._drain_stderr(
-                self._factor_live_proc, "qsg-signal-live(live)", self._factor_live_tail
-            )
+            self._drain_stderr(self._factor_proc, "qsg-signal-live", self._factor_tail)
         )
-        if self._tick_out_enabled and self._tick_owner == "live":
-            self._start_tick_drain(self._factor_live_proc, "qsg-signal-live(live)")
+        if self._tick_out_enabled:
+            self._start_tick_drain(self._factor_proc, "qsg-signal-live")
 
     async def _drain_stderr(
         self, proc: asyncio.subprocess.Process, tag: str, tail: StderrTail | None = None
@@ -902,15 +712,14 @@ class SignalIngestManager:
 
     # ── 轮询循环 ────────────────────────────────────────────────
     async def _poll_loop(self) -> None:
-        """定期检查两条因子链存活 + 推进看板快照写入。
+        """定期检查因子宿主存活 + 推进看板快照写入。
 
-        Python 侧不再读因子段（打分在 Runner 进程里做），本循环只做两件事：
+        Python 侧不读因子段（打分在 Runner 进程里做），本循环只做两件事：
         - 因子宿主崩溃自动重启（收盘正常退出不重启）；
         - ``tick_cache`` → 6 张看板快照表（``QSG_BOARD_WRITE_S`` 节流）+ 推进看板代次。
         """
         while self._active:
             await self._maybe_restart_factor()
-            await self._maybe_restart_factor_live()
             await self._update_board_snapshots()
             await asyncio.sleep(POLL_INTERVAL)
 
@@ -1105,48 +914,9 @@ class SignalIngestManager:
         await asyncio.to_thread(clear_factors)
         await self._spawn_factor(self._mode)
 
-    async def _maybe_restart_factor_live(self) -> None:
-        """第二条因子链崩溃自动重启（不碰主链状态）。"""
-        if not self._factor_live:
-            return
-        proc = self._factor_live_proc
-        if proc is None or proc.returncode is None:
-            return
-        if self._factor_live_degraded:
-            return
-        if proc.returncode == 0:
-            if not self._factor_live_closed:
-                self._factor_live_closed = True
-                logger.info(
-                    "signal ingest: qsg-signal-live(live) 正常退出（收盘/无数据），不再自动重启"
-                )
-            return
-        now = time.monotonic()
-        self._factor_live_restarts = [
-            t for t in self._factor_live_restarts if now - t < _FACTOR_RESTART_WINDOW
-        ]
-        if len(self._factor_live_restarts) >= _FACTOR_RESTART_MAX:
-            self._factor_live_degraded = (
-                f"第二因子链重启超限（{_FACTOR_RESTART_MAX} 次/小时），等待人工处置"
-            )
-            logger.error("signal ingest: %s", self._factor_live_degraded)
-            return
-        if now < self._factor_live_next_retry:
-            return
-        idx = min(len(self._factor_live_restarts), len(_FACTOR_RESTART_BACKOFF) - 1)
-        backoff = _FACTOR_RESTART_BACKOFF[idx]
-        self._factor_live_restarts.append(now)
-        self._factor_live_next_retry = now + backoff
-        logger.warning(
-            "signal ingest: qsg-signal-live(live) 退出（rc=%s），%.0fs 后重启（窗口内第 %d 次）",
-            proc.returncode, backoff, len(self._factor_live_restarts),
-        )
-        self._reset_segment(QSG_FACTOR_SEGMENT_LIVE)
-        await self._spawn_factor_live(self._mode)
-
     # ── 停止 / 暂停 ────────────────────────────────────────────
     async def stop(self) -> None:
-        """停止轮询 + 终止两条链路的子进程。"""
+        """停止轮询 + 终止因子宿主子进程。"""
         self._active = False
         if self._startup_task is not None:
             # 门闩等待任务（决定 2/3）：取消 = 本次 live 会话作废。
@@ -1164,17 +934,8 @@ class SignalIngestManager:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
             self._poll_task = None
-        if self._model_load_task is not None:
-            self._model_load_task.cancel()
-            try:
-                await self._model_load_task
-            except asyncio.CancelledError:
-                pass
-            self._model_load_task = None
         await self._terminate_group(self._factor_proc)
         self._factor_proc = None
-        await self._terminate_group(self._factor_live_proc)
-        self._factor_live_proc = None
         # 结束 tick 订阅者（队列换新 = 旧订阅者拿到 None）
         if self._tick_drain is not None and not self._tick_drain.done():
             self._tick_drain.cancel()
@@ -1221,33 +982,23 @@ class SignalIngestManager:
                 pass
 
     def pause(self) -> None:
-        """暂停回放：SIGSTOP 冻结两条链路的子进程（保留内存状态，SIGCONT 恢复）。
-
-        宿主的 market-ingest 子进程无需显式停：宿主不再读管道后，管道写满即反压，
-        子进程自然停在 MDBX 游标处。
-        """
-        for proc, tag in (
-            (self._factor_proc, "qsg-signal-live"),
-            (self._factor_live_proc, "qsg-signal-live(live)"),
-        ):
-            if proc is not None and proc.returncode is None:
-                try:
-                    os.kill(proc.pid, signal.SIGSTOP)
-                    logger.info("signal ingest: 暂停 %s pid=%d", tag, proc.pid)
-                except (ProcessLookupError, PermissionError) as exc:
-                    logger.warning("signal ingest: 暂停 %s 失败 %s", tag, exc)
+        """暂停回放：SIGSTOP 冻结因子宿主（保留内存状态，SIGCONT 恢复）。"""
+        proc = self._factor_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                os.kill(proc.pid, signal.SIGSTOP)
+                logger.info("signal ingest: 暂停 qsg-signal-live pid=%d", proc.pid)
+            except (ProcessLookupError, PermissionError) as exc:
+                logger.warning("signal ingest: 暂停 qsg-signal-live 失败 %s", exc)
         self._paused = True
 
     def resume(self) -> None:
-        """继续回放：SIGCONT 解冻两条链路的子进程。"""
-        for proc, tag in (
-            (self._factor_proc, "qsg-signal-live"),
-            (self._factor_live_proc, "qsg-signal-live(live)"),
-        ):
-            if proc is not None and proc.returncode is None:
-                try:
-                    os.kill(proc.pid, signal.SIGCONT)
-                    logger.info("signal ingest: 继续 %s pid=%d", tag, proc.pid)
-                except (ProcessLookupError, PermissionError) as exc:
-                    logger.warning("signal ingest: 继续 %s 失败 %s", tag, exc)
+        """继续回放：SIGCONT 解冻因子宿主。"""
+        proc = self._factor_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+                logger.info("signal ingest: 继续 qsg-signal-live pid=%d", proc.pid)
+            except (ProcessLookupError, PermissionError) as exc:
+                logger.warning("signal ingest: 继续 qsg-signal-live 失败 %s", exc)
         self._paused = False

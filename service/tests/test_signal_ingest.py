@@ -49,7 +49,8 @@ def test_build_factor_cmd_replay_and_symbols(monkeypatch):
     assert "--catchup" in manager._build_factor_cmd("replay")
 
     monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_SYMBOLS", "600000,000001")
-    assert manager._build_factor_cmd("live")[-2:] == ["--symbols", "600000,000001"]
+    live = manager._build_factor_cmd("live")
+    assert live[live.index("--symbols") + 1] == "600000,000001"
 
 
 def test_build_factor_cmd_replay_uses_speed_without_start_offsets(monkeypatch):
@@ -171,20 +172,18 @@ async def test_factor_restart_backoff_then_limit(monkeypatch):
     assert "重启超限" in manager.factor_degraded
 
 
-def test_primary_factor_chain_can_be_disabled(monkeypatch):
-    """QSG_SIGNAL_LIVE_PRIMARY=0：主链不 spawn、不算降级（生产只跑第二链）。"""
+def test_launch_degrades_when_host_missing(monkeypatch):
+    """宿主二进制不可用：不 spawn、标降级、本轮不启动轮询（单链形态）。"""
     _patch_factor_paths(monkeypatch)
-    monkeypatch.setattr(sig_mod, "QSG_SIGNAL_LIVE_PRIMARY", False)
     manager = SignalIngestManager()
-    assert manager._factor_binary_ready() is False
-
-    # 关闭时起链路：主链跳过，`_factor_degraded` 保持空（不误报降级）
     manager._factor_signals = ["/x/a.so"]
-    manager._factor_live = False
     monkeypatch.setattr(manager, "_spawn_factor", _boom)
-    monkeypatch.setattr(manager, "_spawn_factor_live", _boom)
+
     asyncio.run(manager._launch("live", "20260909", 0.0))
-    assert manager._factor_degraded == ""
+
+    assert "qsg-signal-live 不可用" in manager.factor_degraded
+    assert manager.factor_degraded == manager.degraded
+    assert manager._active is False
 
 
 async def _boom(*_a, **_k):
@@ -192,10 +191,10 @@ async def _boom(*_a, **_k):
 
 
 @pytest.mark.asyncio
-async def test_poll_loop_restarts_chains_then_updates_board(monkeypatch):
-    """心跳只做三件事：主链存活检查 → 第二链存活检查 → 看板快照推进。
+async def test_poll_loop_restarts_host_then_updates_board(monkeypatch):
+    """心跳只做两件事：因子宿主存活检查 → 看板快照推进。
 
-    进程内打分（链路三）已下线：因子段不再由 Python 读回，打分由 Runner 负责。
+    因子段不再由 Python 读回（打分在 Runner 进程），进程内打分已下线。
     """
     manager = SignalIngestManager()
     order = []
@@ -203,18 +202,14 @@ async def test_poll_loop_restarts_chains_then_updates_board(monkeypatch):
     async def restart():
         order.append("restart")
 
-    async def restart_live():
-        order.append("restart_live")
-
     async def board():
         order.append("board")
         manager._active = False
 
     monkeypatch.setattr(manager, "_maybe_restart_factor", restart)
-    monkeypatch.setattr(manager, "_maybe_restart_factor_live", restart_live)
     monkeypatch.setattr(manager, "_update_board_snapshots", board)
     manager._active = True
 
     await manager._poll_loop()
 
-    assert order == ["restart", "restart_live", "board"]
+    assert order == ["restart", "board"]

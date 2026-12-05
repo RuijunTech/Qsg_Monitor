@@ -73,29 +73,13 @@ async def test_tick_drain_ends_on_eof(monkeypatch):
     assert manager._tick_drain is not None and manager._tick_drain.done()
 
 
-def test_tick_out_args_only_on_owner_chain(monkeypatch):
+def test_tick_out_args_follow_switch(monkeypatch):
+    """单链形态：开 tick 流就带 --tick-out，关掉就不带。"""
     manager = SignalIngestManager()
     manager._date = "20261201"
     manager._tick_out_enabled = True
-    manager._tick_owner = "live"
     monkeypatch.setattr(sig_mod, "QSG_TICK_RESUME", False)
-    assert manager._tick_out_args("live") == ["--tick-out"]
-    assert manager._tick_out_args("primary") == []
+    assert manager._tick_out_args() == ["--tick-out"]
 
     manager._tick_out_enabled = False
-    assert manager._tick_out_args("live") == []
-
-
-def test_tick_owner_resolution(monkeypatch):
-    manager = SignalIngestManager()
-    monkeypatch.setattr(sig_mod, "QSG_TICK_CHAIN", "primary")
-    assert manager._resolve_tick_owner() == "primary"
-    monkeypatch.setattr(sig_mod, "QSG_TICK_CHAIN", "live")
-    assert manager._resolve_tick_owner() == "live"
-    # auto：没有第二链 → 主链
-    monkeypatch.setattr(sig_mod, "QSG_TICK_CHAIN", "auto")
-    manager._factor_live = False
-    assert manager._resolve_tick_owner() == "primary"
-    manager._factor_live = True
-    monkeypatch.setattr(manager, "_factor_live_ready", lambda: True)
-    assert manager._resolve_tick_owner() == "live"
+    assert manager._tick_out_args() == []
