@@ -11,7 +11,6 @@ from app.persistence.persist_bootstrap import (
     persist_lu_desc,
     persist_stock_basic,
 )
-from app.persistence.persist_strategy import persist_strategy_scores
 from app.persistence.schema import init_immutable_db
 from app.quote.models import QuoteTick
 
@@ -137,18 +136,6 @@ def test_persist_auction_snapshot_is_readable_by_board(monkeypatch, tmp_path):
     auction_row = sources.load_auction("20260915")["000001.SZ"]
     assert auction_row["pct_chg"] == 10.0
     assert auction_row["amount"] == 8800000.0
-
-
-def test_persist_strategy_scores_is_readable_by_board(monkeypatch, tmp_path):
-    path = _db(monkeypatch, tmp_path)
-    records = [
-        {"ts_code": "000001.SZ", "strategy_id": "limit_up_v1", "score": 91.0, "seal_prob": 80.0},
-    ]
-    assert persist_strategy_scores(records, "20260915", path) == 1
-
-    # 读侧按 (trade_date, ts_code, limit_up_v1) 匹配
-    scores = sources.load_strategy_scores("20260915")
-    assert scores["000001.SZ"] == {"score": 91.0, "seal_prob": 80.0}
 
 
 def test_record_and_flush_auction_snapshot(monkeypatch, tmp_path):

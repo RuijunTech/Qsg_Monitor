@@ -344,8 +344,8 @@ def test_build_rows_excludes_delisting(monkeypatch, tmp_path):
     )
     conn.executemany(
         "INSERT INTO strategy_score "
-        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES (?,?,?,?,?,?)",
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id) "
+        "VALUES (?,?,?,?,?,?,'test-release')",
         [(_DATE, code, "limit_up_v1", 50.0, 0.9, "2026-09-15T10:00:00+08:00")
          for code in ("600000.SH", "600488.SH")],
     )

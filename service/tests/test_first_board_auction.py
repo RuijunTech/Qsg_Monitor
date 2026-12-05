@@ -28,8 +28,8 @@ def _seed_seal_prob(path: str, trade_date: str, codes: list[str], prob: float = 
     conn = sqlite3.connect(path)
     conn.executemany(
         "INSERT INTO strategy_score "
-        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES (?,?,?,?,?,?)",
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id) "
+        "VALUES (?,?,?,?,?,?,'test-release')",
         [(trade_date, code, "limit_up_v1", 50.0, prob, "2026-09-15T10:00:00+08:00") for code in codes],
     )
     conn.commit()

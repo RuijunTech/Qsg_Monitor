@@ -52,7 +52,7 @@
 | 4 | 代码 | `code` | 各来源主键派生（ts_code → 6 位） | 各来源 `ts_code` | — | 无代码则整行丢弃 | 6 表相同 |
 | 5 | 名称 | `name` | Tushare `stock_basic`（盘前落库） | `immutable.db.stock_basic.name` | 盘前加载 | 降级 `market_state.stock_names` → `daily_limit.name`；仍无 → 6 位代码 | 6 表相同 |
 | 6 | 涨幅 | `pct_chg` | 聚合层（shm 快照实时值 / `seal-signal` 事件时点值） | shm 快照 `pct_chg`（仅当日、每 tick）；无快照或无可用价时回落 `immutable.db.stock_status.pct_chg` | 每 tick（快照）/ 状态机 emit（事件时点值） | 竞价表降级用同源的 `auction_pct`；否则 `null` | **按表**：仅 `time_source=auction` 的两张竞价表降级用 `auction_pct`；`time_source=seal` 的 4 张盘中表保持 `null`（不编造） |
-| 7 | 得分 | `score` | **策略计算任务**（runner / 旧进程内 `limit_up_v1`） | `immutable.db.strategy_score.score`（runner：`release_id` 非空；in_process：`strategy_id='limit_up_v1'`） | 每轮打分产出 | `null`（**不编造**） | **6 表共用**：同一生效链路的结果；runner 模式同一代码多行时取 `activation_seq` 最新 |
+| 7 | 得分 | `score` | **策略计算任务**（Runner） | `immutable.db.strategy_score.score`（只读 `release_id` 非空行） | 每轮打分产出 | `null`（**不编造**） | **6 表共用**：同一生效链路的结果；同一代码多行时取 `activation_seq` 最新 |
 | 8 | 封板概率 | `seal_prob` | **策略计算任务**（同上） | `immutable.db.strategy_score.seal_prob`（与 `score` 同一来源行） | 同上 | `null`（**不编造**） | **6 表共用**：与 `score` 同一行 |
 | 9 | 金额 | `amount` | 行情 tick `acc_turover`（累计成交额） | 聚合层 `MarketSnapshotStore` 快照槽 `amount` → `snapshot_reader` | 每 tick（仅当日有快照） | `null`（历史日期无快照） | 6 表相同 |
 | 10 | 流值 | `float_mv` | Tushare `daily_basic`（HTTP API，盘前拉取；`circ_mv` 万元 / `float_share` 万股） | **当日**：`HistCache.data[*].float_share` × 最新价（`circ_mv` 盘中未发布）；无股本/无现价回落基准日 `circ_mv`；**历史日期**：当日 `circ_mv`（均换算为元） | 盘前加载（回放按回放日重建） | 无股本且无 `circ_mv` → `null` | 6 表相同 |
@@ -130,9 +130,9 @@
 ## 3. 看板表（6 张策略表 + 1 张固定来源表）的归属口径
 
 6 张表是 **6 个展示 / 归属池**，不再等价于 6 个打分策略。2026-10-10 决策：当前只有一个策略，6 张表的 `score / seal_prob` 共用该策略结果，不伪造表级
-`strategy_id`。读取口径随打分运行时切换：`in_process` 读 `strategy_id='limit_up_v1'`；`runner`
-（旧链路已下线）读 `release_id` 非空的新链路行——`strategy_id` 只是双跑期的命名空间
-（`limit_up_runner` / `limit_up`），不作为看板读取条件。标的池仍由 `board/groups.py` 的规则产出；
+`strategy_id`。读取口径只有一条：读 `strategy_score` 中 `release_id` 非空的行（Runner 产出）。
+旧进程内打分（`strategy_id='limit_up_v1'`、`release_id` 为空）实现已删除，其历史行不再参与展示；
+`strategy_id` 只是命名空间（`limit_up_runner` / `limit_up`），不作为看板读取条件。标的池仍由 `board/groups.py` 的规则产出；
 未来出现真实多策略时，再为每张表引入独立策略输出。
 
 | 表 id | 表名 | 分组 | 池规则（替身口径） |

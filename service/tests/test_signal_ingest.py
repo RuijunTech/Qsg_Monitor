@@ -1,4 +1,4 @@
-"""Tests for signal subprocess management and in-process scoring."""
+"""Tests for signal subprocess management and board snapshot polling."""
 
 from __future__ import annotations
 
@@ -124,19 +124,10 @@ class _FakeProc:
         self.returncode = returncode
 
 
-class _FakeReader:
-    def close(self):
-        return None
-
-    def reset_cursor(self):
-        return None
-
-
 @pytest.mark.asyncio
 async def test_factor_normal_exit_is_not_restarted(monkeypatch):
     manager = SignalIngestManager()
     manager._factor_proc = _FakeProc(returncode=0)
-    manager._factor_reader = _FakeReader()
     spawned = []
 
     async def fake_spawn(mode):
@@ -154,17 +145,12 @@ async def test_factor_normal_exit_is_not_restarted(monkeypatch):
 async def test_factor_restart_backoff_then_limit(monkeypatch):
     manager = SignalIngestManager()
     manager._factor_proc = _FakeProc()
-    manager._factor_reader = _FakeReader()
     spawned = []
 
     async def fake_spawn(mode):
         spawned.append(mode)
 
-    async def fake_wait_open(*args, **kwargs):
-        return None
-
     monkeypatch.setattr(manager, "_spawn_factor", fake_spawn)
-    monkeypatch.setattr(manager, "_wait_open", fake_wait_open)
     monkeypatch.setattr(
         sig_mod.SignalIngestManager,
         "_reset_segment",
@@ -185,358 +171,6 @@ async def test_factor_restart_backoff_then_limit(monkeypatch):
     assert "重启超限" in manager.factor_degraded
 
 
-def test_score_ready_checks_local_model(monkeypatch, tmp_path):
-    model_dir = tmp_path / "model"
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_ENABLED", True)
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_MODEL_DIR", str(model_dir))
-    assert not SignalIngestManager._score_ready()
-
-    model_dir.mkdir()
-    (model_dir / "manifest.json").write_text("{}", encoding="utf-8")
-    assert SignalIngestManager._score_ready()
-
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_ENABLED", False)
-    assert not SignalIngestManager._score_ready()
-
-
-@pytest.mark.asyncio
-async def test_start_clears_factor_store_even_when_factor_host_missing(monkeypatch):
-    manager = SignalIngestManager()
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager,
-        "_factor_binary_ready",
-        staticmethod(lambda: False),
-    )
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager, "_score_ready", staticmethod(lambda: False)
-    )
-    cleared = []
-    monkeypatch.setattr(sig_mod, "clear_factors", lambda: cleared.append(True))
-
-    await manager.start("live", "20260909")
-
-    assert cleared == [True]
-    assert manager.degraded
-    assert manager.factor_degraded
-    assert manager.score_degraded
-    assert not manager._active
-
-
-@pytest.mark.asyncio
-async def test_start_enables_engine_and_preloads(monkeypatch, tmp_path):
-    manager = SignalIngestManager()
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager,
-        "_factor_binary_ready",
-        staticmethod(lambda: True),
-    )
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager, "_score_ready", staticmethod(lambda: True)
-    )
-    monkeypatch.setattr(
-        sig_mod.SignalIngestManager,
-        "_reset_segment",
-        staticmethod(lambda segment: None),
-    )
-
-    class FakeEngine:
-        repository = object()
-
-        def __init__(self):
-            self.preloaded = False
-
-        def preload(self):
-            self.preloaded = True
-
-    engine = FakeEngine()
-    monkeypatch.setattr(
-        sig_mod,
-        "build_default_score_engine",
-        lambda model_dir, db_path: engine,
-    )
-
-    async def fake_load():
-        await asyncio.to_thread(engine.preload)
-        manager._score_model_ready = True
-
-    monkeypatch.setattr(manager, "_load_score_model", fake_load)
-    spawned = []
-
-    async def fake_spawn_factor(mode):
-        spawned.append(mode)
-
-    async def fake_poll():
-        while manager._active:
-            await asyncio.sleep(0.01)
-
-    monkeypatch.setattr(manager, "_spawn_factor", fake_spawn_factor)
-    monkeypatch.setattr(manager, "_poll_loop", fake_poll)
-    manager._factor_reader = _FakeReader()
-
-    # 当日 MDBX 门闩：把根目录指到已就绪的临时库 + 快速轮询，
-    # 断言「门闩打开后 spawn 因子宿主」（决定 2/3）。链路三不等门闩。
-    day = tmp_path / "20260909"
-    day.mkdir(parents=True, exist_ok=True)
-    (day / "mdbx.dat").touch()
-    import app.quote.gate as gate_mod
-    from app.quote.gate import MdbxDataGate
-
-    monkeypatch.setattr(gate_mod, "MDBX_ROOT", str(tmp_path))
-    monkeypatch.setattr(gate_mod, "GATE_POLL_MS", 20)
-    monkeypatch.setattr(sig_mod, "mdbx_gate", MdbxDataGate())
-    monkeypatch.setattr(
-        sig_mod.trade_calendar, "resolve_trade_date", lambda strict=True: "20260909"
-    )
-
-    await manager.start("live", "20260909")
-    assert manager._startup_task is not None
-    await asyncio.wait_for(manager._startup_task, 5)
-    await asyncio.sleep(0.01)
-
-    assert spawned == ["live"]
-    assert manager._score_engine is engine
-    assert manager.score_running
-    assert manager._score_model_ready
-    assert engine.preloaded
-    assert not manager.score_degraded
-
-    await manager.stop()
-    assert manager._score_engine is None
-    assert not manager._score_model_ready
-
-
-@pytest.mark.asyncio
-async def test_model_preload_failure_degrades_only_score():
-    manager = SignalIngestManager()
-
-    class FakeEngine:
-        repository = None
-
-        def preload(self):
-            raise RuntimeError("xgboost unavailable")
-
-    manager._score_engine = FakeEngine()
-    await manager._load_score_model()
-
-    assert not manager._score_model_ready
-    assert "模型加载失败" in manager.score_degraded
-    assert manager._score_failed_count == 1
-    assert manager._score_model_error == "xgboost unavailable"
-
-
-class _RunScoreEngine:
-    def __init__(self, result):
-        self.repository = self
-        self.calls = 0
-        self.result = result
-
-    def board_pool(self, trade_date):
-        assert trade_date == "20260909"
-        return {"X.SZ"}
-
-    def run_cycle(self, frames, trade_date, *, pool):
-        self.calls += 1
-        assert frames == [{"name": "a", "symbol": "X.SZ"}]
-        assert trade_date == "20260909"
-        assert pool == {"X.SZ"}
-        if isinstance(self.result, Exception):
-            raise self.result
-        return self.result
-
-
-@pytest.mark.asyncio
-async def test_run_score_uses_factor_store_and_skips_unchanged(monkeypatch):
-    from app.score.types import ScoreCycleResult
-
-    engine = _RunScoreEngine(ScoreCycleResult(1, 0, 1, (), 1.0))
-    manager = SignalIngestManager()
-    manager._date = "20260909"
-    manager._score_engine = engine
-    manager._score_model_ready = True
-    manager._factor_reader = type("R", (), {"signature": lambda self: 17})()
-    manager._score_last_run = -999.0
-    manager._factor_sync_ok = True
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_INTERVAL", 0.0)
-    monkeypatch.setattr(
-        sig_mod,
-        "factors_snapshot",
-        lambda: ([{"name": "a", "symbol": "X.SZ"}], 1),
-    )
-
-    await manager._run_score()
-    assert engine.calls == 1
-    assert manager._score_signature == 17
-    assert manager._score_pool == {"X.SZ"}
-    assert manager._score_factor_generation == 1
-    assert not manager.score_degraded
-
-    manager._score_last_run = -999.0
-    await manager._run_score()
-    assert engine.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_run_score_retries_after_failure_when_inputs_unchanged(monkeypatch):
-    from app.score.types import ScoreCycleResult
-
-    engine = _RunScoreEngine(RuntimeError("predict failed"))
-    manager = SignalIngestManager()
-    manager._date = "20260909"
-    manager._score_engine = engine
-    manager._score_model_ready = True
-    manager._factor_reader = type("R", (), {"signature": lambda self: 17})()
-    manager._score_last_run = -999.0
-    manager._factor_sync_ok = True
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_INTERVAL", 0.0)
-    monkeypatch.setattr(
-        sig_mod,
-        "factors_snapshot",
-        lambda: ([{"name": "a", "symbol": "X.SZ"}], 1),
-    )
-
-    await manager._run_score()
-    assert engine.calls == 1
-    assert "进程内打分失败" in manager.score_degraded
-    assert manager._score_failed_count == 1
-
-    manager._score_last_run = -999.0
-    engine.result = ScoreCycleResult(1, 0, 1, (), 1.0)
-    await manager._run_score()
-    assert engine.calls == 2
-    assert manager._score_failed_count == 0
-    assert not manager.score_degraded
-
-
-@pytest.mark.asyncio
-async def test_run_score_skips_when_factor_sync_failed():
-    from app.score.types import ScoreCycleResult
-
-    engine = _RunScoreEngine(ScoreCycleResult(1, 0, 1, (), 1.0))
-    manager = SignalIngestManager()
-    manager._date = "20260909"
-    manager._score_engine = engine
-    manager._score_model_ready = True
-    manager._factor_sync_ok = False
-    manager._score_last_run = -999.0
-
-    await manager._run_score()
-
-    assert engine.calls == 0
-
-
-@pytest.mark.asyncio
-async def test_run_score_retries_when_factor_generation_changes(monkeypatch):
-    from app.score.types import ScoreCycleResult
-
-    engine = _RunScoreEngine(ScoreCycleResult(1, 0, 1, (), 1.0))
-    manager = SignalIngestManager()
-    manager._date = "20260909"
-    manager._score_engine = engine
-    manager._score_model_ready = True
-    manager._factor_sync_ok = True
-    manager._factor_reader = type("R", (), {"signature": lambda self: 17})()
-    manager._score_last_run = -999.0
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_INTERVAL", 0.0)
-    monkeypatch.setattr(
-        sig_mod,
-        "factors_snapshot",
-        lambda: ([{"name": "a", "symbol": "X.SZ"}], 1),
-    )
-
-    await manager._run_score()
-    assert engine.calls == 1
-
-    manager._score_last_run = -999.0
-    monkeypatch.setattr(
-        sig_mod,
-        "factors_snapshot",
-        lambda: ([{"name": "a", "symbol": "X.SZ"}], 2),
-    )
-    await manager._run_score()
-
-    assert engine.calls == 2
-    assert manager._score_factor_generation == 2
-
-
-@pytest.mark.asyncio
-async def test_poll_factors_tracks_sync_success_and_failure(monkeypatch):
-    manager = SignalIngestManager()
-    manager._factor_reader = type(
-        "R", (), {"read_changed": lambda self: {}}
-    )()
-
-    await manager._poll_factors()
-    assert manager._factor_sync_ok is True
-
-    def fail(self):
-        raise RuntimeError("segment read failed")
-
-    manager._factor_reader = type("R", (), {"read_changed": fail})()
-    await manager._poll_factors()
-    assert manager._factor_sync_ok is False
-
-
-@pytest.mark.asyncio
-async def test_run_score_reports_repository_error(monkeypatch):
-    class BrokenRepository:
-        def board_pool(self, trade_date):
-            raise FileNotFoundError("wrong db")
-
-    class FakeEngine:
-        repository = BrokenRepository()
-
-        def preload(self):
-            return None
-
-    manager = SignalIngestManager()
-    manager._date = "20260909"
-    manager._score_engine = FakeEngine()
-    manager._score_model_ready = True
-    manager._factor_sync_ok = True
-    manager._factor_reader = type("R", (), {"signature": lambda self: 17})()
-    manager._score_last_run = -999.0
-    monkeypatch.setattr(sig_mod, "QSG_SCORE_INTERVAL", 0.0)
-
-    await manager._run_score()
-
-    assert "wrong db" in manager.score_degraded
-    assert manager._score_failed_count == 1
-
-
-@pytest.mark.asyncio
-async def test_poll_updates_board_before_score(monkeypatch):
-    manager = SignalIngestManager()
-    order = []
-
-    async def wait_open(reader, segment, tag):
-        return None
-
-    async def factors():
-        order.append("factors")
-
-    async def board():
-        order.append("board")
-
-    async def score():
-        order.append("score")
-        manager._active = False
-
-    async def drain():
-        return None
-
-    monkeypatch.setattr(manager, "_wait_open", wait_open)
-    monkeypatch.setattr(manager, "_poll_factors", factors)
-    monkeypatch.setattr(manager, "_update_board_snapshots", board)
-    monkeypatch.setattr(manager, "_run_score", score)
-    monkeypatch.setattr(manager, "_drain_factors_once", drain)
-    manager._active = True
-    manager._factor_reader = _FakeReader()
-
-    await manager._poll_loop()
-
-    assert order == ["factors", "board", "score"]
-
-
 def test_primary_factor_chain_can_be_disabled(monkeypatch):
     """QSG_SIGNAL_LIVE_PRIMARY=0：主链不 spawn、不算降级（生产只跑第二链）。"""
     _patch_factor_paths(monkeypatch)
@@ -549,10 +183,38 @@ def test_primary_factor_chain_can_be_disabled(monkeypatch):
     manager._factor_live = False
     monkeypatch.setattr(manager, "_spawn_factor", _boom)
     monkeypatch.setattr(manager, "_spawn_factor_live", _boom)
-    monkeypatch.setattr(manager, "_enable_score_link", lambda: False)
     asyncio.run(manager._launch("live", "20260909", 0.0))
     assert manager._factor_degraded == ""
 
 
 async def _boom(*_a, **_k):
     raise AssertionError("不应被调用")
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_restarts_chains_then_updates_board(monkeypatch):
+    """心跳只做三件事：主链存活检查 → 第二链存活检查 → 看板快照推进。
+
+    进程内打分（链路三）已下线：因子段不再由 Python 读回，打分由 Runner 负责。
+    """
+    manager = SignalIngestManager()
+    order = []
+
+    async def restart():
+        order.append("restart")
+
+    async def restart_live():
+        order.append("restart_live")
+
+    async def board():
+        order.append("board")
+        manager._active = False
+
+    monkeypatch.setattr(manager, "_maybe_restart_factor", restart)
+    monkeypatch.setattr(manager, "_maybe_restart_factor_live", restart_live)
+    monkeypatch.setattr(manager, "_update_board_snapshots", board)
+    manager._active = True
+
+    await manager._poll_loop()
+
+    assert order == ["restart", "restart_live", "board"]

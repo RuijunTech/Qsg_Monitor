@@ -19,7 +19,7 @@ def test_not_ready_without_release(control_conn):
     assert report.can_disable_legacy is False
     assert report.new_chain_ready is False
     assert any("actual_release_id" in b for b in report.blocking)
-    assert report.legacy_enabled is True
+    assert report.legacy_enabled is False
 
 
 def test_ready_with_active_segment(control_conn, tmp_path):
@@ -51,19 +51,13 @@ def test_candidate_blocks_cutover(control_conn, tmp_path):
     assert report.can_disable_legacy is False
 
 
-def test_legacy_env_flag(monkeypatch):
-    monkeypatch.setenv("QSG_SCORE_ENABLED", "0")
-    assert cutover.legacy_enabled() is False
-    assert cutover.runtime_mode() == "runner"
-
-
-def test_runtime_mode_override(monkeypatch):
-    monkeypatch.setenv("QSG_SCORE_ENABLED", "0")
-    monkeypatch.setenv("QSG_SCORING_RUNTIME", "in_process")
-    assert cutover.legacy_enabled() is True
-    assert cutover.runtime_mode() == "in_process"
-    monkeypatch.setenv("QSG_SCORING_RUNTIME", "runner")
-    assert cutover.legacy_enabled() is False
+def test_legacy_chain_is_gone(monkeypatch):
+    """旧进程内打分已删除：env 开关不再影响模式判定。"""
+    for value in ("1", "0"):
+        monkeypatch.setenv("QSG_SCORE_ENABLED", value)
+        monkeypatch.setenv("QSG_SCORING_RUNTIME", "in_process")
+        assert cutover.legacy_enabled() is False
+        assert cutover.runtime_mode() == "runner"
 
 
 def test_record_cutover_writes_audit(control_conn, tmp_path):

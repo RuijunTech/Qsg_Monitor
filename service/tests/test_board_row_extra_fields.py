@@ -35,8 +35,8 @@ def _seed_rows(path: str, trade_date: str, codes: list[str]) -> None:
     )
     conn.executemany(
         "INSERT INTO strategy_score "
-        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES (?,?,?,?,?,?)",
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id) "
+        "VALUES (?,?,?,?,?,?,'test-release')",
         [(trade_date, code, "limit_up_v1", 50.0, 0.9, "2026-10-19T10:00:00+08:00") for code in codes],
     )
     conn.commit()

@@ -1,8 +1,10 @@
 """旧链路下线（P4-07）：预检 + 审计。
 
-新链路（supervisor + Runner + 分数段）就绪后，把 FastAPI 进程内打分关掉：
-设置 `QSG_SCORE_ENABLED=0` 并重启服务。本模块只负责**判定能否关**、
-记录审计与给出可执行清单，不直接改 env、不 import 旧打分实现。
+FastAPI 进程内打分（旧链路）**已删除**：现在只有 supervisor + Runner + 分数段这一条
+打分链路。`legacy_enabled()` / `runtime_mode()` 保留为审计与调用方的稳定接口，恒定返回
+「旧链路关闭 / runner」，避免历史脚本读 `QSG_SCORE_ENABLED` 得到误导性结果。
+
+本模块只负责**判定新链路是否就绪**、记录审计与给出可执行清单，不 import 打分实现。
 """
 
 from __future__ import annotations
@@ -18,25 +20,13 @@ from .control_db import runtime_dir
 
 
 def runtime_mode() -> str:
-    """灰度模式：优先 `QSG_SCORING_RUNTIME`，否则由 `QSG_SCORE_ENABLED` 推导。
-
-    - `runner`：只走 Runner 正式输出（旧链路必须关闭）；
-    - `in_process`：仍由 FastAPI 进程内打分（双跑/回退期）。
-    """
-    mode = os.getenv("QSG_SCORING_RUNTIME", "").strip().lower()
-    if mode in ("runner", "in_process"):
-        return mode
-    return "in_process" if legacy_enabled() else "runner"
+    """打分链路模式：恒为 ``runner``（FastAPI 进程内打分已删除）。"""
+    return "runner"
 
 
 def legacy_enabled() -> bool:
-    """旧进程内打分是否仍开启（与 `signal_ingest.QSG_SCORE_ENABLED` 同一变量）。"""
-    mode = os.getenv("QSG_SCORING_RUNTIME", "").strip().lower()
-    if mode == "runner":
-        return False
-    if mode == "in_process":
-        return True
-    return os.getenv("QSG_SCORE_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+    """旧进程内打分是否仍开启：恒为 ``False``（实现已删除，env 不再生效）。"""
+    return False
 
 
 @dataclass
@@ -65,7 +55,7 @@ class CutoverReport:
             "can_disable_legacy": self.can_disable_legacy,
             "blocking": self.blocking,
             "next_step": (
-                "设置 QSG_SCORE_ENABLED=0 并重启 FastAPI"
+                "旧链路已删除，无需操作"
                 if self.can_disable_legacy
                 else "先完成升级切换，确认新链路在产出分数"
             ),

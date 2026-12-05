@@ -25,14 +25,14 @@ PREV_LIMIT = "Tushare limit_list_d（盘前落库）"
 STOCK_BASIC = "Tushare stock_basic（盘前落库）"
 DAILY_BASIC = "Tushare daily_basic 日频"
 AUCTION_SNAPSHOT = "09:25 竞价快照（auction_limit）"
-STRATEGY_TASK = "策略计算任务（runner / 旧进程内 limit_up_v1）"
+STRATEGY_TASK = "策略计算任务（Runner）"
 DERIVED_FROM_SOURCE = "各来源主键派生（ts_code → 6 位）"
 
 # 按表差异标注（与 docs/design/board/board-contract.md §2「按表差异」列一致）
 SAME_FOR_ALL_TABLES = "6 表相同"
 PER_TABLE_TIME = "按表：time_source=auction 的竞价表取 auction_limit.time；time_source=seal 的其余 4 表取首次入池 tick 时间"
 PER_TABLE_PCT_CHG = "按表：仅 time_source=auction 的竞价表在盘中值缺失时降级用 auction_pct；盘中表保持 null"
-PER_TABLE_SCORE = "6 表共用：runner 模式读 release_id 非空行（取最新 activation_seq）；in_process 模式读 strategy_id=limit_up_v1"
+PER_TABLE_SCORE = "6 表共用：读 strategy_score 中 release_id 非空行（取最新 activation_seq）"
 PER_TABLE_SEAL_PROB = "6 表共用：与 score 同一来源行"
 
 

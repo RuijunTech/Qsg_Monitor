@@ -35,8 +35,8 @@ def _seed_scores(path: str, trade_date: str, scores: dict[str, float | None]) ->
     conn = sqlite3.connect(path)
     conn.executemany(
         "INSERT INTO strategy_score "
-        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES (?,?,?,?,?,?)",
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id) "
+        "VALUES (?,?,?,?,?,?,'test-release')",
         [(trade_date, code, "limit_up_v1", 50.0, prob, "2026-10-19T10:00:00+08:00") for code, prob in scores.items()],
     )
     conn.commit()

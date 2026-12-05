@@ -27,8 +27,6 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-from ..score.types import STRATEGY_ID_LIMIT_UP_V1
-from ..scoring.cutover import runtime_mode
 from ..topics import normalize_topic
 from .concepts import load_fallback_topics
 
@@ -1179,49 +1177,29 @@ def _format_news(title: str, calendar_day: Any) -> str:
 
 @_scope_cached
 def load_strategy_scores(trade_date: str) -> dict[str, dict[str, float | None]]:
-    """Read score and seal probability from the active scoring chain.
+    """策略计算任务（Runner）落库的得分 / 封板概率。
 
-    ``runtime_mode() == "runner"``（旧进程内链路已下线）：读新链路落库行，
-    即 ``release_id`` 非空的行。``strategy_id`` 只是双跑期的命名空间
-    （``limit_up_runner`` / ``limit_up``），不作为读取条件；同一代码若有多行，
-    按 ``activation_seq`` 取最新一次激活的结果。
-
-    ``in_process``（双跑/回退期）：仍读旧链路的 ``strategy_id='limit_up_v1'``，
-    并显式排除带 ``release_id`` 的新链路行，避免两套口径混读。
-    历史空 ``strategy_id`` 行不读。
+    只读新链路写出的行（``release_id`` 非空）：旧进程内打分（``strategy_id='limit_up_v1'``、
+    ``release_id`` 为空）已下线，其历史行不再参与展示。``strategy_id`` 只作为双跑期的
+    命名空间，不作为读取条件；同一代码若有多行，按 ``activation_seq`` 取最新一次激活。
     """
-    if runtime_mode() == "runner":
-        rows = _select(
-            "strategy_score",
-            "ts_code, score, seal_prob",
-            "trade_date = ? AND release_id IS NOT NULL AND release_id != '' "
-            "ORDER BY activation_seq DESC, updated_at DESC",
-            (trade_date,),
-        )
-        out: dict[str, dict[str, float | None]] = {}
-        for row in rows:
-            code = str(row["ts_code"])
-            if code in out:  # 已按 activation_seq 倒序，首行为最新
-                continue
-            out[code] = {
-                "score": _number(row["score"]),
-                "seal_prob": _number(row["seal_prob"]),
-            }
-        return out
-
     rows = _select(
         "strategy_score",
         "ts_code, score, seal_prob",
-        "trade_date = ? AND strategy_id = ? AND COALESCE(release_id, '') = ''",
-        (trade_date, STRATEGY_ID_LIMIT_UP_V1),
+        "trade_date = ? AND release_id IS NOT NULL AND release_id != '' "
+        "ORDER BY activation_seq DESC, updated_at DESC",
+        (trade_date,),
     )
-    return {
-        str(row["ts_code"]): {
+    out: dict[str, dict[str, float | None]] = {}
+    for row in rows:
+        code = str(row["ts_code"])
+        if code in out:  # 已按 activation_seq 倒序，首行为最新
+            continue
+        out[code] = {
             "score": _number(row["score"]),
             "seal_prob": _number(row["seal_prob"]),
         }
-        for row in rows
-    }
+    return out
 
 
 # ── 多模型打分产出（model_score_latest + 列配置，D13/D18/D26）────────────

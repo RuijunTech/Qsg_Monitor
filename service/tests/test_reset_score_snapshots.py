@@ -27,8 +27,8 @@ def test_reset_score_snapshots_only_target_date(monkeypatch, tmp_path):
     )
     conn.executemany(
         "INSERT INTO strategy_score "
-        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES (?,?,?,?,?,?)",
+        "(trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id) "
+        "VALUES (?,?,?,?,?,?,'test-release')",
         [
             ("20261124", "600001.SH", "limit_up_v1", 50.0, 0.8, "t"),
             ("20261123", "600001.SH", "limit_up_v1", 50.0, 0.8, "t"),

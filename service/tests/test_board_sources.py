@@ -102,10 +102,11 @@ def test_load_seal_status_reads_stock_status(monkeypatch, tmp_path):
     assert status["000001.SZ"]["is_sealed"] == 1
 
 
-def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
-    monkeypatch.setenv("QSG_SCORING_RUNTIME", "in_process")
+def test_load_strategy_scores_only_reads_runner_rows(monkeypatch, tmp_path):
+    """旧进程内打分（release_id 为空）已下线：其行一律不读，只认 Runner 落库行。"""
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
+    # 旧链路行（无 release_id）——必须被忽略
     conn.execute(
         "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
         "VALUES ('20260915', '000001.SZ', 'limit_up_v1', 88.0, 76.5, '2026-09-15T10:00:00')"
@@ -114,11 +115,7 @@ def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
         "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
         "VALUES ('20260915', '000001.SZ', '', 1.0, 2.0, '2026-09-15T10:00:00')"
     )
-    conn.execute(
-        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES ('20260915', '000001.SZ', 'first_board_intraday', 3.0, 4.0, '2026-09-15T10:00:00')"
-    )
-    # 双跑期新链路行：in_process 模式不得混读
+    # Runner 行——生效
     conn.execute(
         "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id, activation_seq) "
         "VALUES ('20260915', '000001.SZ', 'limit_up_runner', 55.0, 66.0, '2026-09-15T10:00:00', 'r1', 1)"
@@ -127,7 +124,7 @@ def test_load_strategy_scores_reads_strategy_score(monkeypatch, tmp_path):
     conn.close()
 
     assert sources.load_strategy_scores("20260915") == {
-        "000001.SZ": {"score": 88.0, "seal_prob": 76.5}
+        "000001.SZ": {"score": 55.0, "seal_prob": 66.0}
     }
 
 
@@ -671,12 +668,11 @@ def test_collect_accepts_strategy_score_rows(monkeypatch, tmp_path):
     该 bug 只在「当日有分」时触发（09:38 分之前 strategy_score 为空，所以一直没暴露），
     导致旧的 ``GET /board/panels``（已删除）500；SSE 路径不经过 ``collect()`` 故不受影响。
     """
-    monkeypatch.setenv("QSG_SCORING_RUNTIME", "in_process")
     path = _db(monkeypatch, tmp_path)
     conn = sqlite3.connect(path)
     conn.execute(
-        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at) "
-        "VALUES (?, '000001.SZ', 'limit_up_v1', 88.0, 76.5, '2026-10-08T10:00:00')",
+        "INSERT INTO strategy_score (trade_date, ts_code, strategy_id, score, seal_prob, updated_at, release_id) "
+        "VALUES (?, '000001.SZ', 'limit_up_runner', 88.0, 76.5, '2026-10-08T10:00:00', 'r1')",
         (sources.today(),),
     )
     conn.commit()

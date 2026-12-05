@@ -10,7 +10,7 @@
 - **不受** ``seal_prob`` 展示门槛与已入板 latch 限制（见
   ``_snapshot_common.SEAL_PROB_EXEMPT_TABLES``）；
 - 回放切换时**不清空**（不加入 ``sources.BOARD_SNAPSHOT_TABLES``）；
-- 参与打分池（``score.repository.BOARD_TABLES`` / ``scoring.multi_contracts.BOARD_POOL_TABLES``）。
+- 参与打分池（``scoring.multi_contracts.BOARD_POOL_TABLES``）。
 """
 from __future__ import annotations
 

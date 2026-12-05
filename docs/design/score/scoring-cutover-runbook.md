@@ -96,5 +96,7 @@
    顶部保留 `superseded by scoring-runtime-version-switch-design.md`；
 5. 验收：`rg "ScoreEngine|_enable_score_link" service/app` 只剩历史注释。
 
-> 当前仓库状态：`QSG_SCORING_RUNTIME` 灰度开关与 `cutover.precheck_cutover()` 审计已实现；
-> 默认值 `in_process`（双跑期保持旧行为），正式下线时显式设为 `runner`。
+> 当前仓库状态（2026-12-05）：**旧进程内打分实现已删除** —— `app/score/{engine,algorithm,features,repository,types}.py`、
+> `app/score/limit_up/`、`app/score/model/`、`persist_strategy.py` 与 `_run_score` 全部移除；
+> `cutover.legacy_enabled()` / `runtime_mode()` 保留为稳定接口，恒返回「旧链路关闭 / runner」。
+> 本文 §1~§3 作为历史操作记录保留，§4「旧实现下线」的清理步骤已完成。
