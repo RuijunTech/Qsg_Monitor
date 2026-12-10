@@ -1,4 +1,4 @@
-"""59 特征 pkl 模型入口（`pkl/seal_open.pkl`）：输出**炸板率**。
+"""12 特征 pkl 模型入口（`pkl/seal_open.pkl`）：输出**炸板率**。
 
 **接入方式**：走 `runner/multi.py` 的“新式入口” ——
 ``import 模块 → load_model(dir) → predict(rows, trade_date)``，与
@@ -7,8 +7,8 @@
 **bundle 形态**（部署放置，不入 git）::
 
     service/models/seal_open/v1/model/
-    ├── seal_open.pkl        # XGBoost 二分类权重（59 特征）→ seal_open_prob
-    └── feature_map.csv      # 59 列的 (信号名, 因子名) 映射（列序 = 模型输入序）
+    ├── seal_open.pkl        # XGBoost 二分类权重（12 特征）→ seal_open_prob
+    └── feature_map.csv      # 12 列的 (模型列名, 共享内存字段, 信号名) 映射
 
 **输出口径（单列）**：
 
@@ -16,14 +16,14 @@
   目标为正类“封板被打开/炸板”，看板列 label 为 **炸板率**，按 ``prob`` 格式化
   （0.0321 → 3.2%）。
 
-**特征口径**：59 列全部来自共享内存因子段（`hx_limit_up_watch_v2` 一支 `.so`），
+**特征口径**：12 列全部来自共享内存因子段（`limitup_seal_break_feats` 一支 `.so`），
 列序 = 训练 CSV 列序，见 `app.score.seal_open.feature_map`。缺失一律 NaN，不填 0
-—— XGBoost 原生吃 NaN。
+—— XGBoost 原生吃 NaN。第 9 列 `f_seal_amt` 是信号主值（shm 键 `value`）。
 
 **加载期自检**（事故都当场失败，不静默出错误分）：
 
-1. booster 的 `num_feature` 必须等于 59；
-2. booster 的特征名（`huaxin_v1_0..58`）必须与规格逐位一致；
+1. booster 的 `num_feature` 必须等于 12；
+2. booster 的特征名（`huaxin_v1_0..11`）必须与规格逐位一致；
 3. bundle 内 `feature_map.csv`（若存在）必须与代码里的 `FEATURE_ORDER` 逐行一致
    —— 防“权重换了、映射表没同步”。
 """
@@ -88,7 +88,7 @@ def _find_pkl(bundle: Path, filename: str) -> Path:
 
 
 class SealOpenModel:
-    """59 特征 pkl 打分器：只出 `seal_open_prob`（炸板率）。"""
+    """12 特征 pkl 打分器：只出 `seal_open_prob`（炸板率）。"""
 
     def __init__(self, model_path: str | Path) -> None:
         bundle = Path(model_path)
@@ -128,7 +128,8 @@ class SealOpenModel:
             rows = load_bundle_map(path)
         except (OSError, ValueError) as exc:
             raise SealOpenError(f"读取 {path} 失败：{exc}") from exc
-        expected = tuple((spec.signal, spec.name) for spec in SPECS)
+        # 映射表记的是 `.so` 的共享内存字段（主值列 = `value`），不是训练列名。
+        expected = tuple((spec.signal, spec.field) for spec in SPECS)
         if rows != expected:
             mismatch = next(
                 (
@@ -153,7 +154,7 @@ class SealOpenModel:
     ) -> list[dict]:
         """返回 ``[{ts_code, seal_open_prob}]``；概率非有限的票被丢弃。
 
-        ``trade_date`` 只用于日志/契约，59 列不依赖它（无日线因子）。
+        ``trade_date`` 只用于日志/契约，12 列不依赖它（无日线因子）。
         """
         records = self._records(rows)
         if not records:
@@ -185,7 +186,8 @@ class SealOpenModel:
         self._last_coverage_warn = now
         logger.warning(
             "seal_open: %d/%d 只的非空特征不足 %.0f%%（阈值 %.0f%%）——不出分。"
-            "因子段可能没接上 hx_limit_up_watch_v2（用 app.score.seal_open.missing_columns 查缺列）",
+            "因子段可能没接上 limitup_seal_break_feats"
+            "（用 app.score.seal_open.missing_columns 查缺列）",
             skipped, total, MIN_COVERAGE * 100, MIN_COVERAGE * 100,
         )
 

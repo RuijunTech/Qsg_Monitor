@@ -1,4 +1,4 @@
-"""59 特征炸板模型（`app.models.seal_open` + `app.score.seal_open`）的回归测试。
+"""12 特征炸板模型（`app.models.seal_open` + `app.score.seal_open`）的回归测试。
 
 跑法::
 
@@ -6,7 +6,7 @@
 
 依赖（缺失则跳过）：
 - `service/models/seal_open/v1/model/`（bundle：seal_open.pkl + feature_map.csv）
-- `score_so/1130/seal_open_v2.so`（字段名/信号名的来源 .so）
+- `score_so/1204/seal_open.so`（字段名/信号名的来源 .so）
 """
 from __future__ import annotations
 
@@ -30,11 +30,11 @@ from app.score.seal_open import (
     missing_columns,
     missing_signals,
 )
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUNDLE = REPO_ROOT / "service" / "models" / "seal_open" / "v1" / "model"
-SIGNAL_SO = REPO_ROOT / "score_so" / "1130" / "seal_open_v2.so"
-SOURCE_MAP = REPO_ROOT / "score_so" / "1130" / "seal_open_feature_map.csv"
+SIGNAL_SO = REPO_ROOT / "score_so" / "1204" / "seal_open.so"
+# bundle 内的映射表与权重一起部署，作为列序/信号名的对照来源。
+SOURCE_MAP = BUNDLE / MAP_FILENAME
 
 BUNDLE_AVAILABLE = BUNDLE.is_dir()
 needs_bundle = pytest.mark.skipif(
@@ -58,29 +58,40 @@ def model():
 
 
 def test_feature_specs_are_full_and_unique():
-    assert len(SPECS) == N_FEATURES == 59
+    assert len(SPECS) == N_FEATURES == 12
     assert len(set(FEATURE_ORDER)) == N_FEATURES
     assert tuple(spec.name for spec in SPECS) == FEATURE_ORDER
     assert list(FEATURE_NAMES) == [f"huaxin_v1_{i}" for i in range(N_FEATURES)]
     assert all(spec.signal == SIGNAL for spec in SPECS)
 
 
-@pytest.mark.skipif(not SIGNAL_SO.is_file(), reason="缺少 seal_open_v2.so")
+def test_main_value_column_maps_to_value_key():
+    """`f_seal_amt` 是信号主值：shm 键是 `value`（+ 裸信号名别名），不是列名。"""
+    spec = next(spec for spec in SPECS if spec.name == "f_seal_amt")
+    assert spec.field == "value"
+    assert spec.row_keys == (f"{SIGNAL}.value", SIGNAL)
+    assert FEATURE_ORDER.index("f_seal_amt") == 9
+
+
+@pytest.mark.skipif(not SIGNAL_SO.is_file(), reason="缺少 seal_open.so")
 def test_so_emits_all_feature_fields():
-    """59 个字段与信号名都必须出现在 `.so` 里（防规格抄错/抄漏）。"""
+    """每个特征的 shm 字段与信号名都必须出现在 `.so` 里（防规格抄错/抄漏）。"""
     blob = SIGNAL_SO.read_bytes()
-    missing = [name for name in FEATURE_ORDER if name.encode() not in blob]
+    missing = [spec.field for spec in SPECS if spec.field.encode() not in blob]
     assert missing == []
     assert SIGNAL.encode() in blob
+    # 换版后不能还挂着旧信号名（同一目录两份 .so 会出两套列）
+    assert b"limitup_break_feats" not in blob.replace(SIGNAL.encode(), b"")
 
 
-@pytest.mark.skipif(not SOURCE_MAP.is_file(), reason="缺少 seal_open_feature_map.csv")
+@pytest.mark.skipif(not SOURCE_MAP.is_file(), reason="缺少 feature_map.csv")
 def test_feature_order_matches_source_csv():
-    """59 列顺序 == `seal_open_feature_map.csv` 行序，逐行比对。"""
+    """12 列顺序 == bundle `feature_map.csv` 行序，逐行比对列名与 shm 字段。"""
     with SOURCE_MAP.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert len(rows) == N_FEATURES
-    assert [row["对应因子名称"] for row in rows] == list(FEATURE_ORDER)
+    assert [row["模型列名"] for row in rows] == list(FEATURE_ORDER)
+    assert [row["对应因子名称"] for row in rows] == [spec.field for spec in SPECS]
     assert {row["信号名"] for row in rows} == {SIGNAL}
 
 
@@ -88,7 +99,7 @@ def test_feature_order_matches_source_csv():
 
 
 @needs_bundle
-def test_loads_and_matches_59_features(model):
+def test_loads_and_matches_12_features(model):
     assert tuple(model.booster.features) == FEATURE_NAMES
     assert model.booster.transform == "raw"  # binary:logistic → predict 即概率
     contract = model.contract()
@@ -216,17 +227,22 @@ def test_missing_columns_and_signals_probes():
 
 
 def test_feature_matrix_reads_signal_field_keys():
-    row = {"ts_code": "600000.SH", f"{SIGNAL}.amt_3s": 3.25}
+    row = {"ts_code": "600000.SH", f"{SIGNAL}.f_vol_60s": 3.25}
     codes, matrix = feature_matrix([row])
     assert codes == ["600000.SH"]
-    assert matrix[0][FEATURE_ORDER.index("amt_3s")] == pytest.approx(3.25)
-    others = [
-        v for i, v in enumerate(matrix[0]) if i != FEATURE_ORDER.index("amt_3s")
-    ]
+    index = FEATURE_ORDER.index("f_vol_60s")
+    assert matrix[0][index] == pytest.approx(3.25)
+    others = [v for i, v in enumerate(matrix[0]) if i != index]
     assert all(math.isnan(v) for v in others)
 
 
-def test_value_accepts_bare_signal_key():
-    """`value` 列兼容 `_group_by_symbol` 产出的裸信号键。"""
+def test_main_value_reads_signal_value_key():
+    """主值列 `f_seal_amt` 从 `{SIGNAL}.value` 取；裸信号名也兼容。"""
+    index = FEATURE_ORDER.index("f_seal_amt")
+    _, matrix = feature_matrix([{"ts_code": "600000.SH", f"{SIGNAL}.value": 7.5}])
+    assert matrix[0][index] == pytest.approx(7.5)
     _, matrix = feature_matrix([{"ts_code": "600000.SH", SIGNAL: 7.5}])
-    assert matrix[0][FEATURE_ORDER.index("value")] == pytest.approx(7.5)
+    assert matrix[0][index] == pytest.approx(7.5)
+    assert all(
+        math.isnan(v) for i, v in enumerate(matrix[0]) if i != index
+    ), "裸信号名只应有主值列命中"

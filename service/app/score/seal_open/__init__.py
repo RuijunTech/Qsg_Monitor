@@ -1,7 +1,7 @@
-"""59 列模型输入（`pkl/seal_open.pkl`，`score_so/1130/seal_open_v2.so`）。
+"""12 列模型输入（`pkl/seal_open.pkl`，`score_so/1204/seal_open.so`）。
 
-- `feature_map`：59 条规格（`FEATURE_ORDER` = 训练 CSV 列序 = 模型输入序）
-- `assemble`：取值规则（`hx_limit_up_watch_v2.field` → 值）、缺失即 NaN
+- `feature_map`：12 条规格（`FEATURE_ORDER` = 训练 CSV 列序 = 模型输入序）
+- `assemble`：取值规则（`limitup_seal_break_feats.field` → 值）、缺失即 NaN
 
 模型入口见 `app.models.seal_open`。与 249 列（`:mod:`app.score.pkl249`）并存，
 互不影响。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""注册 59 特征炸板模型（`pkl/seal_open.pkl` → 看板「炸板率」列）。
+"""注册 12 特征炸板模型（`pkl/seal_open.pkl` → 看板「炸板率」列）。
 
 用法（service 目录下）::
 
@@ -9,7 +9,7 @@
 做的事（全部**先校验再写库**，任一步失败不落库）：
 
 1. 校验 bundle：``<expanded>/model/{seal_open.pkl, feature_map.csv}``；
-2. 加载校验：`app.models.seal_open:load_model` —— booster `num_feature` 必须 59、
+2. 加载校验：`app.models.seal_open:load_model` —— booster `num_feature` 必须 12、
    特征名逐位一致、bundle 映射表与代码规格逐行一致；
 3. UPSERT ``model_registry``：`entry=app.models.seal_open:load_model`；
 4. UPSERT ``board_model_column``：登记 `seal_open_prob` 一列（label=炸板率、format=prob）。
@@ -17,9 +17,10 @@
 幂等：重复执行只更新同一行。盘中改 `model_version` 会被 Runner 的 D16 守护拒绝，
 需重启 Runner；新增/启停模型下一轮（registry 60s 刷新）即生效。
 
-**因子段**：本模型只吃 `hx_limit_up_watch_v2`（`score_so/1130/seal_open_v2.so`），
-该信号在第二因子链段里，因此 `.env` 的 ``QSG_MODEL_FACTOR_SEGMENT`` 需要加
-``seal_open=<第二因子链段名>``（见 `.env.example`）。
+**因子段**：本模型只吃 `limitup_seal_break_feats`（`score_so/1204/seal_open.so`）。
+2026-12-05 起因子链已合并为单链，它与 `limit_up_v3` 读同一个因子段；仍建议在
+`.env` 的 ``QSG_MODEL_FACTOR_SEGMENT`` 显式写 ``seal_open=<段名>``，防止段名
+调整后漏映射（未列出的模型会落到默认 `QSG_FACTOR_SEGMENT`）。
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ def _check_name(value: str, what: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="注册 59 特征炸板模型")
+    parser = argparse.ArgumentParser(description="注册 12 特征炸板模型")
     parser.add_argument("--db", default="", help="不可变状态库路径（默认 $IMMUTABLE_DB）")
     parser.add_argument("--models-root", default="", help="模型根目录（默认 $QSG_MODELS_ROOT 或 service/models）")
     parser.add_argument("--model-id", default="seal_open", help="registry 模型 ID（默认 seal_open）")
@@ -155,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         f"已注册：model_id={model_id} version={args.model_version} "
         f"expanded_path={bundle_rel} 列={model_id}.{OUT_SEAL_OPEN}（{args.label}）"
     )
-    print("提示：该模型吃第二因子链段，需在 QSG_MODEL_FACTOR_SEGMENT 里映射；"
+    print("提示：该模型与 limit_up_v3 读同一因子段，建议在 QSG_MODEL_FACTOR_SEGMENT 显式映射；"
           "盘中改 model_version 会被 Runner 拒绝（D16），需重启 Runner。")
     return 0
 

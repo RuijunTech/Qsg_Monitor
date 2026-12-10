@@ -45,6 +45,12 @@ const HIDDEN_TABLE_IDS = new Set(['first_board_auction', 'consecutive_auction'])
 // 「隐藏涨停」只作用于这两张盘中表（表 id 同后端 STRATEGY_TABLES）。
 const INTRADAY_TABLE_IDS = new Set(['first_board_intraday', 'consecutive_intraday']);
 
+// 前端隐藏的模型列（column_key 同后端 board_model_column）：炸板率 = seal_open 模型。
+// 2026-12-09 起 seal_open 已停跑（model_registry 与 board_model_column 均 enabled=0，
+// 见 docs/design/score/seal-open-12-model.md），后端本就不会再下发该列；这里再兜
+// 一层：万一重新注册/放开列，看板也不会把「炸板率」带回来。删掉 key 即恢复展示。
+const HIDDEN_COLUMN_KEYS = new Set(['seal_open.seal_open_prob']);
+
 // 前端隐藏的分区（groupKey 口径）：资讯组、用户策略组、容量组。
 // 同样只在前端过滤，数据照常随 SSE 下发；工具栏也不再加对应开关。
 const HIDDEN_GROUP_KEYS = new Set(['news', 'user_strategy', 'capacity']);
@@ -60,8 +66,8 @@ function fmtUpdatedAt(value?: string | null): string {
 export default function BoardPage() {
   const [ready, setReady] = useState(false);
   const [enabledGroups, setEnabledGroups] = useState<Record<string, boolean>>({ first: true, consecutive: true });
-  /** 隐藏「封板概率已跌破 FALLEN_SEAL_PROB（0.8）」的已入板行（仅前端过滤，库不删）；默认勾选。 */
-  // 与后端盘中表入池/展示门槛同为 0.8（2026-12-04 由 0.86 统一下调）。
+  /** 隐藏「封板概率已跌破 FALLEN_SEAL_PROB（0.837383）」的已入板行（仅前端过滤，库不删）；默认勾选。 */
+  // 与后端盘中表入池/展示门槛同为 0.837383（2026-12-07 由 0.8 上调）。
   const [hideFallen, setHideFallen] = useState(true);
   /** 隐藏「达到涨停价且封单金额 > LIMIT_UP_SEAL_AMOUNT（3000 万）」的行；默认隐藏（勾选）。
    *  只作用于首板盘中/连板盘中（INTRADAY_TABLE_IDS）；仅前端过滤，库不删。 */
@@ -91,6 +97,12 @@ export default function BoardPage() {
     };
   }, []);
   const groups = useMemo(() => data?.groups || [], [data]);
+  // 列序仍以后端 frames 为准，只剔除 HIDDEN_COLUMN_KEYS（BoardTable 会同步把
+  // 该列从 localStorage 的列存档里移除，避免历史存档把旧列带回表头）。
+  const columns = useMemo(
+    () => (data?.columns || []).filter((column) => !HIDDEN_COLUMN_KEYS.has(column.key)),
+    [data],
+  );
   const closeBlock = data?.model_score_close;
   const toggle = (id: string) => setEnabledGroups((old) => ({ ...old, [id]: old[id] === false }));
   // 组内表全部渲染（不再按空表隐藏）；按 HIDDEN_GROUP_KEYS 与分组开关过滤。
@@ -145,7 +157,7 @@ export default function BoardPage() {
                     昨日池今日 <b className="font-normal" style={{ color: pctColor(pp?.avg_pct ?? null) }}>{ppText}</b>
                   </span>
                 </div>
-                <BoardTable table={table} columns={data?.columns} contentField={field} hideFallen={effHideFallen} hideLimitUp={limitUpHidden} />
+                <BoardTable table={table} columns={columns} contentField={field} hideFallen={effHideFallen} hideLimitUp={limitUpHidden} />
               </div>;
             })}
           </div>
