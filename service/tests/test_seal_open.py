@@ -73,6 +73,25 @@ def test_main_value_column_maps_to_value_key():
     assert FEATURE_ORDER.index("f_seal_amt") == 9
 
 
+def _count_bare_literals(blob: bytes, name: bytes) -> int:
+    """`name` 作为 rodata 字面量出现的次数（排除 Rust 符号表里的 crate/module 名）。
+
+    `.so` 的符号表会带 crate/module 名（如 `limitup_break_feats_signal`、
+    `19limitup_break_feats21...`），它们是 Rust name mangling 的长度前缀形式，
+    与 ``Signal::name()`` 的返回值无关；只把「前面不是长度前缀」的出现算字面量。
+    """
+    count = 0
+    start = 0
+    while (i := blob.find(name, start)) != -1:
+        head = blob[max(0, i - 3):i]
+        is_mangled = head.endswith(b"19") or head.endswith(b"_26")
+        is_crate_name = blob[i:i + len(name) + 7] == name + b"_signal"
+        if not (is_mangled or is_crate_name):
+            count += 1
+        start = i + 1
+    return count
+
+
 @pytest.mark.skipif(not SIGNAL_SO.is_file(), reason="缺少 seal_open.so")
 def test_so_emits_all_feature_fields():
     """每个特征的 shm 字段与信号名都必须出现在 `.so` 里（防规格抄错/抄漏）。"""
@@ -80,8 +99,10 @@ def test_so_emits_all_feature_fields():
     missing = [spec.field for spec in SPECS if spec.field.encode() not in blob]
     assert missing == []
     assert SIGNAL.encode() in blob
-    # 换版后不能还挂着旧信号名（同一目录两份 .so 会出两套列）
-    assert b"limitup_break_feats" not in blob.replace(SIGNAL.encode(), b"")
+    # 换版后不能还挂着旧信号名（同一目录两份 .so 会出两套列）。
+    # crate/module 名仍叫 limitup_break_feats_signal，符号表里的名字不算；
+    # 只看是否有旧的 `Signal::name()` 字面量。
+    assert _count_bare_literals(blob, b"limitup_break_feats") == 0
 
 
 @pytest.mark.skipif(not SOURCE_MAP.is_file(), reason="缺少 feature_map.csv")
