@@ -40,6 +40,16 @@ kill_all() {
             kill -9 "$pid" 2>/dev/null || true
         done
     done
+    # `--reload` 的 dev 后端：杀掉 supervisor 后 reload 出来的子进程仍占着 7001
+    # （实测：新后端 bind 报 Errno 98 → 悄悄退出，脚本却对着旧后端发 replay 请求，
+    #  旧后端没有 QSG_SCORE_AUDIT / QSG_CLOSE_TICK_TIME，于是「回放有 tick 但没有打分」）。
+    # 所以按端口占用再杀一遍，直到端口释放。
+    for _ in $(seq 1 10); do
+        holders=$(ss -tlnpH 2>/dev/null | grep ':7001 ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)
+        [ -z "$holders" ] && break
+        for pid in $holders; do kill -9 "$pid" 2>/dev/null || true; done
+        sleep 1
+    done
 }
 cleanup() {
     log "cleanup: 停后端 / Runner / 因子宿主"
@@ -53,7 +63,10 @@ log "审计日志：$AUDIT_LOG"
 # ── 1. 停掉旧进程 ─────────────────────────────────────────────────────
 log "1/7 停止旧进程"
 kill_all
-sleep 2
+if ss -tlnH 2>/dev/null | grep -q ':7001 '; then
+    log "失败：7001 仍被占用，回放会打到旧后端（不打分/不审计）"
+    exit 1
+fi
 
 # ── 2. 生成快速回放符号集（只给因子宿主）────────────────────────────────
 log "2/7 生成因子链符号集（上限 ~250 只，避免 5000+ 只跑几十分钟）"
@@ -112,6 +125,12 @@ PY
 printf '%s' "$DATE" > /dev/shm/qsg_trade_date
 
 # ── 4. 起后端（宿主由后端 supervisor 拉起）────────────────────────────
+# 日志切新文件：先 mv 再 truncate。mv 只改路径，旧进程仍持有旧 inode；新文件必须
+# 是空的，否则监控会把上一轮残留的 tick_hwm 当成本轮进度。
+if [ -f "$BACKEND_LOG" ]; then
+    mv -f "$BACKEND_LOG" "$BACKEND_LOG.prev"
+fi
+: > "$BACKEND_LOG"
 log "4/7 起后端（QSG_CLOSE_TICK_TIME=$TARGET, QSG_SCORE_AUDIT=1）"
 ( cd "$SERVICE" && set -a && source .env.dev && set +a \
     && export QSG_CLOSE_TICK_TIME="$TARGET" QSG_CLOSE_GRACE_MS=0 \
@@ -154,9 +173,14 @@ curl -s -m 240 -X POST http://localhost:7001/quote/mode \
 
 # ── 7. 监控（等宿主到收盘；最多 2 小时）────────────────────────────────
 log "7/7 监控回放进度（宿主 进度 tick_hwm=）"
+# 基线行号：日志文件可能是上一轮进程的旧 inode（多进程共用 fd 时 mv 不会换掉它们的
+# 写入目标），尾部可能残留久的 tick_hwm=15:00:00，直接 grep 会把「开跑 0 秒」误判成
+# 已到收盘（实测踩过：刚切 replay 就打印 host=15:00:00 → 立即收尾）。
+# 所以只解析「启动监控之后」新写入的行。
+BASE_LINES=$(wc -l < "$BACKEND_LOG" 2>/dev/null || echo 0)
 FINAL=""
 for i in $(seq 1 1440); do
-    POS=$(tail -n 400 "$BACKEND_LOG" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
+    POS=$(tail -n +$((BASE_LINES + 1)) "$BACKEND_LOG" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
           | grep -oE 'tick_hwm=[0-9]{2}:[0-9]{2}:[0-9]{2}' | tail -1 | cut -d= -f2 || true)
     LINES=$( [ -f "$AUDIT_LOG" ] && wc -l < "$AUDIT_LOG" 2>/dev/null || echo 0 )
     log "监控 #$i host=$POS audit_lines=$LINES"
