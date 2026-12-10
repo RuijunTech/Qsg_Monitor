@@ -35,8 +35,8 @@ export type ContentField = 'reason' | 'news';
 type SortKey = string;
 
 /** 封板概率低于该值：默认由「隐藏跌破行」前端过滤（库不删）。
- *  与后端「盘中表准入门槛」同口径（2026-12-04 由 0.86 统一调整为 0.8）。 */
-export const FALLEN_SEAL_PROB = 0.8;
+ *  与后端「盘中表准入门槛」同口径（2026-12-07 由 0.8 调为 0.837383）。 */
+export const FALLEN_SEAL_PROB = 0.837383;
 export const isFallenRow = (row: BoardRow): boolean =>
   row.seal_prob != null && row.seal_prob < FALLEN_SEAL_PROB;
 

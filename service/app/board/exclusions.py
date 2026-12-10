@@ -3,7 +3,8 @@
 口径见 ``docs/design/board/board-contract.md`` §7：
 
 - **北交所**：``.BJ`` 后缀（``is_bj``）。
-- **ST**：名称匹配 ``^(?:\\*?ST|S\\*?ST|SST)``（覆盖 ``ST`` / ``*ST`` / ``SST`` / ``S*ST``）。
+- **ST**：名称中带 ``ST``（不区分大小写，涵盖 ``ST`` / ``*ST`` / ``SST`` / ``S*ST`` /
+  ``XD*ST`` 等带前缀修饰的写法）。
 - **退市整理**：名称 ``^退市`` 或 ``退$``（退市整理期仍可交易，但 Tushare
   ``stock_st`` 不返回，必须单独判据）。
 
@@ -18,7 +19,9 @@ from datetime import datetime
 from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
-ST_NAME_RE = re.compile(r"^(?:\*?ST|S\*?ST|SST)")
+# 名称中带 ST 即判 ST（2026-12-10 由「前缀匹配」改为「包含匹配」：
+# 除 ST/*ST/SST/S*ST 外，还覆盖 XD/XR/DR 等除权除息前缀修饰的 ST 名称）。
+ST_NAME_RE = re.compile(r"ST", re.IGNORECASE)
 _TZ = ZoneInfo("Asia/Shanghai")
 
 _lock = threading.Lock()
@@ -40,7 +43,7 @@ def classify_name(name: object) -> str | None:
     text = normalize_name(name)
     if not text:
         return None
-    if ST_NAME_RE.match(text):
+    if ST_NAME_RE.search(text):
         return "st"
     if text.startswith("退市") or text.endswith("退"):
         return "delisting"

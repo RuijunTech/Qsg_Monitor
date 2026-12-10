@@ -118,3 +118,55 @@ def test_consecutive_table_uses_same_channel(db):
     _write(db, {"600007.SH": _snap(_ns(9, 40), 10.75)}, {"600007.SH": 0.9},
            builder=consecutive_intraday)
     assert _prices(db, "consecutive_intraday_snapshot") == {"600007.SH": 10.75}
+
+
+def test_window_starts_at_0931_not_0930(db):
+    """09:30:00 那拍是竞价撮合尾巴，不入盘中池；09:31:00 起才入池。"""
+    _write(db, {"600009.SH": _snap(_ns(9, 30), 11.0)}, None)
+    assert _prices(db) == {}
+    _write(db, {"600009.SH": _snap(_ns(9, 31), 11.0)}, None)
+    assert _prices(db) == {"600009.SH": 11.0}
+
+
+def test_window_boundary_applies_to_score_channel_too(db):
+    # 分数驱动通道同样要过 09:31 窗口：09:30 的近距离高价不放行
+    _write(db, {"600010.SH": _snap(_ns(9, 30), 10.75)}, {"600010.SH": 0.9})
+    assert _prices(db) == {}
+    _write(db, {"600010.SH": _snap(_ns(9, 31), 10.75)}, {"600010.SH": 0.9})
+    assert _prices(db) == {"600010.SH": 10.75}
+
+
+def _seed_name(db_path, code: str, name: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO stock_basic (ts_code, name) VALUES (?, ?)",
+            (code, name),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    sources.invalidate_board_reads()
+
+
+def test_st_name_never_enters_pool(db):
+    """名称中带 ST 的票两条通道都不入池（写侧兜底，不依赖已注入的排除名单）。"""
+    _seed_name(db, "600011.SH", "*ST测试")
+    _seed_name(db, "600012.SH", "ST测试")
+    _write(db, {
+        "600011.SH": _snap(_ns(9, 40), 11.0),   # 触板通道
+        "600012.SH": _snap(_ns(9, 40), 10.75),  # 分数通道
+    }, {"600012.SH": 0.95})
+    assert _prices(db) == {}
+
+
+def test_st_name_does_not_delete_existing_row(db):
+    """ST 兜底只拦新进：已入表行不因名称变 ST 而被删。"""
+    code = "600013.SH"
+    _seed_name(db, code, "测试股份")
+    _write(db, {code: _snap(_ns(9, 40), 11.0)}, None)
+    assert _prices(db) == {code: 11.0}
+
+    _seed_name(db, code, "*ST测试")
+    _write(db, {code: _snap(_ns(9, 41), 10.9)}, None)
+    assert _prices(db) == {code: 10.9}

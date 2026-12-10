@@ -17,6 +17,7 @@
 > | §4.9 | §4 对 §2 契约的变更清单 | **已废止**（改为 §6.4） |
 > | §6 | 首板竞价01 新端点（shm → 表 → 只读表） | **已实现，测试守护** |
 > | §6.14 | 按交易日读库（历史视图，`/board/dates` + `/board/panels`） | **已实现，测试守护** |
+> | §6.15 | 首次触板/炸板日志页（`/board/limit-up-log*`） | **已实现，测试守护**（详见 `board-limit-up-log-page.md`） |
 >
 > 历史文档：`docs/design/board/board-intraday-shm.md`（2026-09-22 的三文档合并稿）——其内容已按主题
 > 拆入本文件与 `docs/remaining_todos_20260916.md`，待归档。
@@ -155,15 +156,20 @@
 `first_board_auction_snapshot` 与 `consecutive_auction_snapshot`。
 旧变量名 `BOARD_FIRST_AUCTION_EARLY_MIN_SEAL_PROB` / `BOARD_FIRST_AUCTION_LATE_MIN_SEAL_PROB` 仍兼容。
 
-**盘中表门槛（2026-12-01 统一为 0.86，2026-12-04 下调为 0.8）**：`first_board_intraday_snapshot` / `consecutive_intraday_snapshot`
-新进看板要求 `seal_prob >= BOARD_INTRADAY_MIN_SEAL_PROB`（默认 `0.8`）；latch 仍只拦新进，
-已展示行跌破 `0.8` 由前端「隐藏跌破行」（默认勾选）过滤。
+**盘中表门槛（2026-12-01 统一为 0.86，2026-12-04 下调为 0.8，2026-12-07 调为 0.837383）**：`first_board_intraday_snapshot` / `consecutive_intraday_snapshot`
+新进看板要求 `seal_prob >= BOARD_INTRADAY_MIN_SEAL_PROB`（代码默认 `0.8`；当前 `.env.dev` = `0.837383`）；latch 仍只拦新进，
+已展示行跌破 `0.837383` 由前端「隐藏跌破行」（默认勾选）过滤。
 
 **盘中表「分数驱动」入池（2026-12-01）**：除触板通道外，距涨停价 `<= BOARD_INTRADAY_ADMIT_LIMIT_DISTANCE`
 （默认 `0.03`，以涨停价为基准，即 `price >= 涨停价 × 0.97`）**且**
-`seal_prob >= BOARD_INTRADAY_ADMIT_SEAL_PROB`（默认 `0.8`）的标的也入池；
+`seal_prob >= BOARD_INTRADAY_ADMIT_SEAL_PROB`（代码默认 `0.8`；当前 `.env.dev` = `0.837383`）的标的也入池；
 入池后只增不删。Runner 池外候选集（`runner/multi.py::admit_candidates`）与该判据同口径，
 否则距涨停 3% 的票永远拿不到 `seal_prob`。
+
+**盘中表入池窗口晚 1 分钟（2026-12-10）**：两张盘中表的入池窗口从 `tick_time >= 09:30`
+调整为 **`tick_time >= 09:31`**（`_snapshot_common.INTRADAY_START_NS`）。09:30:00 那一拍是开盘竞价
+撮合价的尾巴，不是连续竞价成交，把它当盘中 tick 会让「开盘即涨停」的票从触板通道绕开排除规则；
+竞价表（首板竞价01 / 连板竞价05）的 `>=09:30` 名单冻结口径不变。
 
 **盘中表排除「竞价涨停 + 开盘即涨停」（2026-12-02）**：一字板 / 开盘封板的涨停在集合竞价
 阶段就已形成，不是盘中形成的板（打板本无介入机会），**两张盘中表都不入池**。判据（严格版）
@@ -198,10 +204,10 @@
 `{date}` 占位），进程重启后仍然生效。灰度开关 `BOARD_SEAL_PROB_LATCH=0` 可退回旧行为
 （跌破即隐藏）。
 
-**跌破标记 + 「隐藏跌破行」（2026-11-06，2026-12-01 调整，2026-12-04 门槛改 0.8）**：已展示的行若当前 `seal_prob < 0.8`
+**跌破标记 + 「隐藏跌破行」（2026-11-06，2026-12-01 调整，2026-12-04 门槛改 0.8，2026-12-07 改 0.837383）**：已展示的行若当前 `seal_prob < 0.837383`
 （`frontend/components/board/BoardTable.tsx::FALLEN_SEAL_PROB`），数据仍在库；
 前端工具栏「隐藏跌破行」默认勾选（`board/page.tsx::hideFallen=true`），**仅前端过滤**这些行（库不删），
-表头「N 只」按实际可见行数计（扣除被过滤行）。取消勾选可临时查看（跌破行底色 `#F5E6B8`）；回到 `>= 0.8` 即恢复无标记。
+表头「N 只」按实际可见行数计（扣除被过滤行）。取消勾选可临时查看（跌破行底色 `#F5E6B8`）；回到 `>= 0.837383` 即恢复无标记。
 `seal_prob` 缺失不标记。适用于 6 张表（含豁免门槛的翘板/用户策略——有值才判定）。
 原「隐藏空表」（隐藏 0 候选表）逻辑已移除。
 
@@ -571,8 +577,9 @@ CREATE TABLE IF NOT EXISTS capacity_mode_snapshot (
 
 | 规则 | 说明 |
 |---|---|
-| 窗口 | **仅 `tick_time >= 09:30`** 才读写；`<09:30`（含 `tick_ns <= 0`）一个字节都不动 |
+| 窗口 | **仅 `tick_time >= 09:31`**（`INTRADAY_START_NS`）才读写；`<09:31`（含 `tick_ns <= 0` 与 09:30 竞价撮合尾巴）一个字节都不动 |
 | 入池判据 | 昨日未涨停（`is_limit_up == 0`）∧ `price > 0` ∧ `upper_limit > 0` ∧ `price >= upper_limit` |
+| 排除（新进） | 名称中带 ST（写侧兜底 `st_by_name`）∧ 竞价涨停∧开盘即涨停（`auction_open_limit`）都不入池；已入表行不删 |
 | 满足 | UPSERT（`time` 仅首次写入）`pct_chg/amount/price`（预留列不动） |
 | `#1 时间` | **冻结在首次入池**；后续只更新 `pct_chg/amount/price` |
 | 不满足 | 已入表行**不删除**（`price<=0` 时不动），继续更新实时列 → 表 = “今日曾涨停” |
@@ -685,7 +692,7 @@ model_score_close: {
 
 ### 6.9 连板盘中06（`consecutive_intraday`）
 
-与「首板盘中03」**完全对称**（只增不删、无冻结列、`>=09:30` 且 `price >= 涨停价` 入池、
+与「首板盘中03」**完全对称**（只增不删、无冻结列、`>=09:31` 且 `price >= 涨停价` 入池、
 炸板不删），**唯一差别是入池判据 `is_limit_up == 1`（昨日涨停）**。表 `consecutive_intraday_snapshot`,
 写入端 `write_intraday_snapshot(..., lambda times: times >= 1)`。
 
@@ -779,6 +786,23 @@ model_score_close: {
 **守护测试**：`tests/test_board_history.py`（日期列表/降序/limit、历史口径 B、今天仍走门槛、
 历史不写 latch、跳过竞价冻结、非法日期 400）。
 
+### 6.15 首次触板/炸板日志（2026-12-09）
+
+看板工具栏「首次触板/炸板日志」进入 `/board/limit-up-log`，按交易日只读展示
+`limit_up_first_log`（`(trade_date, ts_code, event_type)` 一行，事件只留第一条）。
+
+| 端点 | 作用 |
+|---|---|
+| `GET /board/limit-up-log/dates?limit=60` | 有日志的交易日（降序，带触板/炸板行数）与 `today` |
+| `GET /board/limit-up-log?date=YYYYMMDD&collapse=true&min_seal_prob=0.833` | 该日日志行 + `summary`；`collapse=true`（默认）按股票合并（每票一行，炸板信息落 `break_*`），`collapse=false` 返回原始事件行；`min_seal_prob`（0~1，可选）过滤封板概率；**不含** 249 参数文本；非法日期 400 |
+| `GET /board/limit-up-log/features?date=&ts_code=&event_type=` | 单行 249 参数（按需展开时才取）；行/参数不存在 404 |
+
+前端从看板进入时带 `?date=`（看板当前选中日）；列表只带主字段，参数按行懒加载。
+今天默认 15s 自动刷新（日志仍在写入），历史日期只读不轮询。纯读、不鉴权。
+详见 `docs/design/board/board-limit-up-log-page.md`。
+
+**守护测试**：`tests/test_board_first_log.py`。
+
 ## 7. 排除口径：北交所 / ST / 退市整理
 
 board 6 张表（含翘板模式逐 tick）在**写入侧与读侧**都剔除以下标的；`/market/*`
@@ -788,10 +812,14 @@ board 6 张表（含翘板模式逐 tick）在**写入侧与读侧**都剔除以
 | 类别 | 判据 | 说明 |
 |---|---|---|
 | 北交所 | `ts_code` 后缀 `.BJ` | 一直如此 |
-| ST | 名称匹配 `^(?:\*?ST|S\*?ST|SST)` | 覆盖 `ST` / `*ST` / `SST` / `S*ST` |
+| ST | 名称中带 `ST`（不区分大小写） | 覆盖 `ST` / `*ST` / `SST` / `S*ST` / `XD*ST` 等（2026-12-10 由前缀匹配改为包含匹配） |
 | 退市整理 | 名称 `^退市` 或 `退$` | 「退市XX」/「XX退」；整理期仍可交易，但 Tushare `stock_st` **不返回**，必须单独判据 |
 
 **按交易日作用域**：名单只对注入它的 `trade_date` 生效；回放历史日不会套用今日名单。
+
+**盘中表的写侧兜底（2026-12-10）**：两张盘中表的入池额外按 `stock_basic.name` 判一次
+「名称中带 ST」（`SnapshotBatch.st_by_name`）——即使排除名单未注入（重建/回放脚本、
+live 名单 09:35 前未就绪）也不会把 ST 票放进池子；只拦新进，已入表行不删。
 
 **live 取数**：`stock_basic` 当日名称（主判据，同时覆盖 ST 与退市整理）∪ Tushare
 `stock_st`（权威补充）。`stock_st` 返回 0 条或异常时，监视任务在 **09:35 前**每

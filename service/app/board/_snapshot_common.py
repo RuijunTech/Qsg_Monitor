@@ -20,6 +20,7 @@ from typing import Any, Mapping
 
 from . import groups, prev_pool, sources, value_cache
 from .exclusions import (  # noqa: F401 - re-export：保持 `_snapshot_common.is_excluded` 等旧导入路径可用
+    classify_name,
     delisting_codes,
     derive_exclusions,
     exclusion_sets,
@@ -36,8 +37,13 @@ from ..persistence.snapshot_reader import MarketSnapshotReader
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_SEGMENT = os.getenv("MARKET_SNAPSHOT_SEGMENT", "/dev/shm/qsg_aggregation_snapshot")
-# 09:30:00 的当日纳秒值：tick_time >= 该值即连续竞价
+# 09:30:00 的当日纳秒值：tick_time >= 该值即连续竞价（竞价表冻结、实时列刷新用）
 AUCTION_END_NS = (9 * 3600 + 30 * 60) * 1_000_000_000
+# 盘中表（首板盘中03 / 连板盘中06）入池窗口起点：09:31:00。
+# 09:30:00 那一拍仍是开盘竞价撮合价的尾巴（09:25 撮合、09:30 首笔前常有竞价残留），
+# 若把它当盘中 tick 会让「开盘即涨停」的票从触板通道漏进盘中池；
+# 因此盘中表比竞价表晚 1 分钟起步（2026-12-10 由 09:30 调整为 09:31）。
+INTRADAY_START_NS = (9 * 3600 + 31 * 60) * 1_000_000_000
 # 09:25:00 集合竞价撮合时点：此后以撮合价（`price`）作为入池竞价价
 AUCTION_MATCH_NS = (9 * 3600 + 25 * 60) * 1_000_000_000
 
@@ -261,6 +267,7 @@ class SnapshotBatch:
         "_float_mv",
         "_prev_amount",
         "_auction_open_limit",
+        "_st_by_name",
     )
 
     def __init__(self, trade_date: str, rows: list[Row]) -> None:
@@ -272,6 +279,7 @@ class SnapshotBatch:
         self._float_mv: dict[str, float] | None = None
         self._prev_amount: dict[str, float] | None = None
         self._auction_open_limit: frozenset[str] | None = None
+        self._st_by_name: frozenset[str] | None = None
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -312,6 +320,22 @@ class SnapshotBatch:
                 else frozenset()
             )
         return self._auction_open_limit
+
+    @property
+    def st_by_name(self) -> frozenset[str]:
+        """名称中带 ST 的标的（盘中表写侧兜底排除集，一轮只算一次）。
+
+        ``begin_batch`` 已经按**已注入**的 ST 名单过滤，但回放/重建与名单未就绪时
+        该名单为空；这里再按 ``stock_basic.name`` 判一次，保证「名称带 ST」的票
+        不会因为名单不在而进入盘中池。只拦**新进**，已入表行仍只增不删。
+        """
+        if self._st_by_name is None:
+            self._st_by_name = frozenset(
+                str(code)
+                for code, name in sources.load_names(self.trade_date).items()
+                if classify_name(name) == "st"
+            )
+        return self._st_by_name
 
     def existing(self, table: str) -> set[str]:
         codes = self._existing.get(table)
@@ -678,7 +702,7 @@ def write_intraday_snapshot(
     """盘中类快照表写入（实时视图，**只增不删**）。
 
     入池有两条通道（取并集）：
-    1. **触板**：`>=09:30` 且 `price >= 涨停价`；
+    1. **触板**：`>=09:31`（``INTRADAY_START_NS``）且 `price >= 涨停价`；
     2. **分数驱动**：距涨停价 `<= admit_distance`（默认 3%，即 `price >= 涨停价×0.97`）**且**
        `seal_probs[ts_code] >= admit_seal_prob`（默认 0.8）—— 用于把「预测将封板」
        的票提前放进看板；`seal_probs` 为空时该通道不生效。
@@ -687,6 +711,8 @@ def write_intraday_snapshot(
     **排除**：竞价涨停∧开盘即涨停的标的（一字板 / 开盘封板）两条通道都不入池——
     它的涨停在集合竞价就形成了，不属于盘中形成的板（判据见
     ``sources.load_auction_open_limit``，开关 ``BOARD_INTRADAY_EXCLUDE_AUCTION_OPEN_LIMIT``）。
+    **名称中带 ST** 的标的同样不入池（写侧兜底判据 ``SnapshotBatch.st_by_name``，
+    读侧本就不展示；回放/重建未注入排除名单时也能拦住）。
     已入表的行不受影响（仍只增不删）；竞价数据缺失时不排除（fail-open）。
 
     入池判据仍用**原始** `price`；``align_price=True`` 时只把存入的 ``price``（#11）按 `/market` 口径对齐。
@@ -699,17 +725,21 @@ def write_intraday_snapshot(
         limit_state = batch.limit_state
         conn = batch.conn
         existing = batch.existing(table)
-        end_ns = AUCTION_END_NS
+        start_ns = INTRADAY_START_NS
         dist_th = ADMIT_LIMIT_DISTANCE if admit_distance is None else admit_distance
         seal_th = ADMIT_SEAL_PROB if admit_seal_prob is None else admit_seal_prob
         # 竞价涨停 ∧ 开盘即涨停：不是盘中形成的板，两条入池通道都不放行（9:25 定稿）。
         excluded = batch.auction_open_limit
+        # 名称中带 ST：读侧本就隐藏，这里在写侧也拦掉新进（回放/名单未就绪时兜底）。
+        st_by_name = batch.st_by_name
         for ts_code, tick_ns, price, pre_close, amount, bid_p1, _bid_v1, upper_limit, pct in batch.rows:
-            if tick_ns < end_ns:
-                continue  # <09:30 是竞价表的窗口，本表一个字节都不动
+            if tick_ns < start_ns:
+                continue  # <09:31（含 09:30 竞价撮合尾巴）不是盘中窗口，本表一个字节都不动
             if price is None or price <= 0:
                 continue  # 无有效价，不动已入表行
             known = ts_code in existing
+            if not known and ts_code in st_by_name:
+                continue  # 名称带 ST：不入盘中池（已入表的不删）
             if not known and ts_code in excluded:
                 continue  # 竞价涨停 + 开盘涨停：不入盘中池（已入表的不删）
             is_eligible = eligible(limit_state.get(ts_code))

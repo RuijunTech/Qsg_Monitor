@@ -118,7 +118,7 @@ def test_excludes_sealed_auction_with_limit_open(db, builder):
     code = "600001.SH"
     _seed_prev_limit(db, [code], 1 if builder is consecutive_intraday else 0)
     _seed_auction(db, {code: {"bid_p": 11.0, "upper_limit": 11.0, "open_price": 11.0}})
-    _write(db, {code: _snap(_ns(9, 30), 11.0)}, builder=builder)
+    _write(db, {code: _snap(_ns(9, 31), 11.0)}, builder=builder)
     assert _prices(db, f"{builder.TABLE}") == {}
 
 
@@ -145,7 +145,7 @@ def test_keeps_limit_open_but_auction_not_sealed(db):
     """开盘价在涨停，但 09:25 买一不在涨停（竞价没封住）→ 入池。"""
     code = "600004.SH"
     _seed_auction(db, {code: {"bid_p": 10.9, "upper_limit": 11.0, "open_price": 11.0}})
-    _write(db, {code: _snap(_ns(9, 30), 11.0)})
+    _write(db, {code: _snap(_ns(9, 31), 11.0)})
     assert _prices(db) == {code: 11.0}
 
 
@@ -153,14 +153,14 @@ def test_keeps_when_open_price_missing(db):
     """`open_price` NULL（无撮合价）→ fail-open，不排除。"""
     code = "600005.SH"
     _seed_auction(db, {code: {"bid_p": 11.0, "upper_limit": 11.0, "open_price": None}})
-    _write(db, {code: _snap(_ns(9, 30), 11.0)})
+    _write(db, {code: _snap(_ns(9, 31), 11.0)})
     assert _prices(db) == {code: 11.0}
 
 
 def test_keeps_when_auction_snapshot_missing(db):
     """竞价快照整行缺失（启动晚 / 回放未到 09:25）→ fail-open，不排除。"""
     code = "600006.SH"
-    _write(db, {code: _snap(_ns(9, 30), 11.0)})
+    _write(db, {code: _snap(_ns(9, 31), 11.0)})
     assert _prices(db) == {code: 11.0}
 
 
@@ -170,11 +170,11 @@ def test_keeps_when_auction_snapshot_missing(db):
 def test_already_admitted_row_is_not_deleted(db):
     """新规则只拦「新进」：已入表的行不因竞价数据到达而被删除。"""
     code = "600007.SH"
-    _write(db, {code: _snap(_ns(9, 30), 11.0)})
+    _write(db, {code: _snap(_ns(9, 31), 11.0)})
     assert _prices(db) == {code: 11.0}
 
     _seed_auction(db, {code: {"bid_p": 11.0, "upper_limit": 11.0, "open_price": 11.0}})
-    _write(db, {code: _snap(_ns(9, 31), 11.0)})
+    _write(db, {code: _snap(_ns(9, 32), 11.0)})
     assert _prices(db) == {code: 11.0}
 
 
@@ -183,7 +183,7 @@ def test_switch_off_disables_exclusion(db, monkeypatch):
     monkeypatch.setattr(_snapshot_common, "EXCLUDE_AUCTION_OPEN_LIMIT", False)
     code = "600008.SH"
     _seed_auction(db, {code: {"bid_p": 11.0, "upper_limit": 11.0, "open_price": 11.0}})
-    _write(db, {code: _snap(_ns(9, 30), 11.0)})
+    _write(db, {code: _snap(_ns(9, 31), 11.0)})
     assert _prices(db) == {code: 11.0}
 
 

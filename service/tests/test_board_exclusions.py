@@ -46,7 +46,7 @@ def _clean_state(monkeypatch):
 
 @pytest.mark.parametrize(
     "name",
-    ["ST星农", "*ST美丽", "SST前锋", "S*ST天发", "  ＊ST某某"],
+    ["ST星农", "*ST美丽", "SST前锋", "S*ST天发", "  ＊ST某某", "XD*ST传媒", "st测试"],
 )
 def test_classify_st(name):
     assert exclusions.classify_name(name) == "st"
@@ -57,7 +57,7 @@ def test_classify_delisting(name):
     assert exclusions.classify_name(name) == "delisting"
 
 
-@pytest.mark.parametrize("name", ["巨星农牧", "平安银行", "万 科Ａ", "", None])
+@pytest.mark.parametrize("name", ["巨星农牧", "平安银行", "万 科Ａ", "S佳通", "TCL科技", "", None])
 def test_classify_negative(name):
     assert exclusions.classify_name(name) is None
 

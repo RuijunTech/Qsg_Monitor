@@ -3,8 +3,9 @@
 数据流：shm 行情快照 ──(0.5s 轮询，`quote/signal_ingest.py::_poll_loop`)──▶
 ``first_board_intraday_snapshot`` 表 ──▶ ``build_panels`` 只读表。
 
-规则（见 docs/design/board/board-contract.md §6）：**实时视图**——`tick_time >= 09:30` 且
-（`price >= 涨停价`（触板通道）或「距涨停价 ≤3% 且 `seal_prob >= 0.8`」（分数驱动通道）），
+规则（见 docs/design/board/board-contract.md §6）：**实时视图**——`tick_time >= 09:31`（`INTRADAY_START_NS`；09:30 那拍是竞价撮合尾巴，不入盘中池）且
+（`price >= 涨停价`（触板通道）或「距涨停价 ≤3% 且 `seal_prob >= 门槛`」（分数驱动通道；
+代码默认 0.8，当前 `.env.dev` = 0.837383）），
 且昨日未涨停；炸板不删（只增不删）；无冻结列。写入逻辑见 `_snapshot_common`。
 池判据：`stock_last_limit.is_limit_up == 0`（昨日未涨停）。
 
