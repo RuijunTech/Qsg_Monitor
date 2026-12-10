@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
-from . import sources
+from . import first_log, seal_risk, sources
 from .broadcast import broadcaster, build_panels
 from .position_advice import get_position_advice
 
@@ -33,6 +35,58 @@ def board_panels(date: str) -> dict:
     if not (len(date) == 8 and date.isdigit()):
         raise HTTPException(status_code=400, detail="date 需为 YYYYMMDD")
     return build_panels(date, show_all=date != sources.today())
+
+
+@router.get("/limit-up-log/dates")
+def limit_up_log_dates(limit: int = Query(60, ge=1, le=250)) -> dict:
+    """有首次事件日志（``limit_up_first_log``）的交易日，供日志页下拉。
+
+    与 ``/board/dates``（看板快照表）口径不同：这里只列真的写过触板/炸板日志的日期。
+    纯读；库/表不存在返回空列表。**不鉴权**（与看板只读接口一致）。
+    """
+    return {"today": sources.today(), "dates": first_log.log_dates(limit)}
+
+
+@router.get("/limit-up-log")
+def limit_up_log(
+    date: str,
+    collapse: bool = True,
+    min_seal_prob: Annotated[float | None, Query(ge=0, le=1)] = None,
+) -> dict:
+    """某交易日的首次触板/炸板日志（一次性读库，不含 249 参数明细）。
+
+    ``collapse=True``（默认）：同一股票只出一行（保留最早事件，炸板信息合并到
+    ``break_*`` 字段）；``collapse=false`` 返回原始事件行。
+    ``min_seal_prob``（0~1，可选）：只保留 ``seal_prob >= 阈值`` 的行（缺失分滤掉）。
+    249 参数按行懒加载，见 ``GET /board/limit-up-log/features``。**不鉴权**。
+    """
+    if not (len(date) == 8 and date.isdigit()):
+        raise HTTPException(status_code=400, detail="date 需为 YYYYMMDD")
+    return first_log.log_rows(date, collapse=collapse, min_seal_prob=min_seal_prob)
+
+
+@router.get("/limit-up-log/features")
+def limit_up_log_features(date: str, ts_code: str, event_type: str) -> dict:
+    """单行日志的 249 个参数（按 ``ts_code + event_type`` 定位；缺失时 features=null）。"""
+    if not (len(date) == 8 and date.isdigit()):
+        raise HTTPException(status_code=400, detail="date 需为 YYYYMMDD")
+    payload = first_log.log_features(date, ts_code, event_type)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="日志行或参数不存在")
+    return payload
+
+
+@router.get("/seal-risk")
+def board_seal_risk(date: str | None = None) -> dict:
+    """封板风险页静态快照（一次性；``date`` 缺省 = 当前会话日）。
+
+    名单 = 当日两张盘中表的行（已排北交所/一字板，炸板后保留）；不套分数门槛。
+    炸板率仅对「当前仍封着」的行有值，其余为 null（前端显示 ``-``）。
+    页面只在加载时拉一次，不订阅推送、不自动刷新。**不鉴权**。
+    """
+    if date is not None and not (len(date) == 8 and date.isdigit()):
+        raise HTTPException(status_code=400, detail="date 需为 YYYYMMDD")
+    return seal_risk.build_payload(date)
 
 
 @router.get("/position-advice")

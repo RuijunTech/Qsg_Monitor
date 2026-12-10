@@ -47,3 +47,19 @@ def test_migration_adds_lu_desc_to_legacy_stock_basic(tmp_path):
     assert "lu_desc" in columns
     assert conn.execute("SELECT name FROM stock_basic WHERE ts_code='000001.SZ'").fetchone()[0] == "平安银行"
     conn.close()
+
+
+def test_limit_up_log_is_event_table(tmp_path):
+    """首次事件表按 (trade_date, ts_code, event_type) 唯一，支持同票同日两类事件。"""
+    db = tmp_path / "immutable.db"
+    init_immutable_db(str(db))
+    conn = sqlite3.connect(str(db))
+    try:
+        pk = [
+            row[1]
+            for row in conn.execute("PRAGMA table_info(limit_up_first_log)")
+            if row[5]
+        ]
+    finally:
+        conn.close()
+    assert pk == ["trade_date", "ts_code", "event_type"]

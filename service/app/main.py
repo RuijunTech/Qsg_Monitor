@@ -152,7 +152,7 @@ def _consume_tick(tick) -> None:
     try:
         from .audit import live_audit as _live_audit
 
-        _live_audit.emit_touch(tick, _current_trade_date())
+        _live_audit.emit_tick(tick, _current_trade_date())
     except Exception:  # noqa: BLE001 - 审计失败不阻断行情消费
         pass
     if not _LIGHT_CONSUME:
@@ -217,6 +217,7 @@ async def lifespan(app: FastAPI):
                 immutable_db=immutable_db_path(),
                 output_path=output_path,
                 start_time=os.getenv("QSG_SCORE_AUDIT_START_TIME", "09:30:00").strip(),
+                end_time=os.getenv("QSG_SCORE_AUDIT_END_TIME", "14:57:00").strip(),
             )
             logger.info("live audit: 已启动（factor=%s model=%s）", factor_segment, model_dir)
     except Exception:  # noqa: BLE001 - 审计启动失败不影响主服务

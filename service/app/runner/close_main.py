@@ -418,6 +418,24 @@ def run_close(date: str, deps: CloseDeps) -> int:
                                  "factor_rc": 0, "marker": marker})
             return RC_INCOMPLETE
 
+        # ── 阶段 1.5：首次事件日志 → 收盘口径填充 ─────────────────────
+        # 只有 ``saw_close`` 成立才写（数据证据，不看墙钟）。只 UPDATE 不改行，
+        # 所以 backend 的事件写入先落库即可；异常只告警，不影响阶段 2 与退出码。
+        try:
+            from ..audit.close_fill import fill_limit_up_log_from_snapshot
+
+            init_immutable_db(deps.immutable_db)  # 表可能还没建（幂等）
+            stats = fill_limit_up_log_from_snapshot(
+                db_path=deps.immutable_db,
+                trade_date=date,
+                segment=deps.factor_flink,
+                model_dir=deps.models_root / "limit_up_v3" / "v1" / "model",
+            )
+            deps.log.append(f"limit_up_first_log 收盘填充: {stats}")
+            logger.info("close: limit_up_first_log 收盘填充 %s", stats)
+        except Exception:  # noqa: BLE001 - 填充失败不阻断日终打分
+            logger.warning("close: limit_up_first_log 收盘填充失败（继续）", exc_info=True)
+
         # ── 阶段 2：单轮推理 ────────────────────────────────────────────
         # Q3=a：日终因子段缺列的模型（如引用非 8 因子列的 qlib 模型）跳过。
         excluded_models = _close_excluded_models(deps)

@@ -1,9 +1,15 @@
-"""事件触发审计：在「触板 tick 当刻」和「首次入池当刻」现算分数 + 249 参数。
+"""事件触发审计：在「首次触板 / 首次炸板 / 首次入池」当刻现算分数 + 249 参数。
 
 与 ``score_audit.py``（Runner 每轮采样）的区别：
 
-- 触板：``main._consume_tick`` 在**每一条 tick** 上判 ``price >= upper_limit``，
-  首次成立时把该 tick 入队；不是等 Runner 的 5s 轮询。
+- 触板/炸板：``main._consume_tick`` 在**每一条 tick** 上推进一个逐票状态机：
+  （命中后只写**事件元数据**；249 参数与分数由收盘的
+  ``app.audit.close_fill`` 用冻结因子段统一覆盖，``eval_mode='close'``）
+
+  首次 ``price >= upper_limit`` 入队 ``first_touch``；首次触板之后第一次
+  ``price < upper_limit`` 入队 ``first_break``（不看 bid_v1）。窗口限定在连续竞价
+  ``[start_time, end_time)``（默认 09:30:00~14:57:00，竞价两头都不算）。
+  首次炸板之后 latch DONE，再触板/再炸板都不再记录。
 - 入池：``board._snapshot_common`` 在**首次 INSERT** 时把当时的 ``pct_chg`` /
   ``tick_ns`` / 准入分数入队；不是等 Runner 下一轮读表。
 - 249 参数/分数：后台线程收到事件后读一次因子段，用 ``limit_up_v3`` 现算；
@@ -25,7 +31,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..persistence.limit_up_log import write_limit_up_log
+from ..persistence.limit_up_log import (
+    EVENT_FIRST_BREAK,
+    EVENT_FIRST_TOUCH,
+    write_limit_up_log,
+)
 from ..quote.codes import to_ts_code
 from ..runner.factor_snapshot import FactorSnapshot
 from ..runner.pipeline import _group_by_symbol
@@ -113,6 +123,53 @@ def _relative_gain_ratio(
     return (price - pre_close) / (upper_limit - pre_close)
 
 
+# ── 触板 / 炸板状态机（纯函数，便于单测）──────────────────────────────
+#
+# 口径（与看板 ``is_sealed`` 不同：这里刻意不看 bid_v1）：
+# - 事件窗口 ``start_time <= tick_time < end_time``（默认 09:30:00~14:57:00，
+#   开盘竞价与收盘集合竞价都排除）；
+# - 首次 ``price >= upper_limit - 1e-6`` → ``first_touch``；
+# - 首次触板之后，第一次 ``price < upper_limit - 1e-6`` → ``first_break``；
+# - 炸板后 latch DONE，后续再触板/再炸板全部忽略。
+PHASE_IDLE = "idle"
+PHASE_TOUCHED = "touched"
+PHASE_DONE = "done"
+
+#: 价格比较容差（价格在 MDBX/JSON 里是 4 位小数，1e-6 不会跨过真实价位）
+_PRICE_EPS = 1e-6
+
+
+def classify_tick(
+    *,
+    phase: str,
+    price: Any,
+    upper_limit: Any,
+    tick_time: str,
+    start_time: str,
+    end_time: str,
+) -> tuple[str, Optional[str]]:
+    """推进一票的状态机，返回 ``(新状态, 事件类型或 None)``。
+
+    事件类型是内部队列口径：``"touch"`` / ``"break"``。
+    """
+    if tick_time and (tick_time < start_time or tick_time >= end_time):
+        return phase, None
+    px = _num(price)
+    ul = _num(upper_limit)
+    if px is None or px <= 0 or ul is None or ul <= 0:
+        return phase, None
+    if phase == PHASE_DONE:
+        return phase, None
+    if phase == PHASE_IDLE:
+        if px < ul - _PRICE_EPS:
+            return phase, None
+        return PHASE_TOUCHED, "touch"
+    # TOUCHED
+    if px < ul - _PRICE_EPS:
+        return PHASE_DONE, "break"
+    return phase, None
+
+
 class LiveAudit:
     """单后台线程：事件队列 → 读因子段 → 模型出分 → JSONL。"""
 
@@ -126,6 +183,7 @@ class LiveAudit:
         model_id: str = "limit_up_v3",
         output_name: str = "seal_prob",
         start_time: str = "09:30:00",
+        end_time: str = "14:57:00",
         retries: int = 40,
     ) -> None:
         self.factor_segment = Path(factor_segment)
@@ -135,6 +193,7 @@ class LiveAudit:
         self.output_name = output_name
         self.model_version = Path(model_dir).parent.name or ""
         self.start_time = start_time
+        self.end_time = end_time
         self.retries = retries
         self.output_path = Path(output_path) if output_path else None
         self._queue: queue.Queue = queue.Queue(maxsize=20000)
@@ -147,12 +206,14 @@ class LiveAudit:
         self._date = ""
         self._fh = None
         self._names: dict[str, str] = {}
-        self._touch_pending: set[str] = set()
-        self._touch_seen: set[str] = set()
-        self._admit_pending: set[tuple[str, str]] = set()
-        self._admit_seen: set[tuple[str, str]] = set()
+        # 逐票触板/炸板状态：(trade_date, code) → PHASE_*。炸板后 latch DONE。
+        self._phases: dict[tuple[str, str], str] = {}
+        # 当前状态所属交易日（跨日时清理旧日期，避免长跑无界增长）。
+        self._state_date = ""
+        self._admit_pending: set[tuple[str, str, str]] = set()
+        self._admit_seen: set[tuple[str, str, str]] = set()
         self._lock = threading.Lock()
-        self._counts = {"limit_up_score": 0, "pool_admit": 0}
+        self._counts = {"limit_up_score": 0, "limit_up_break": 0, "pool_admit": 0}
 
     def start(self) -> None:
         self._thread.start()
@@ -177,28 +238,43 @@ class LiveAudit:
 
     # ── 入队（调用方在行情/看板线程）────────────────────────────────────
 
-    def enqueue_touch(self, tick: Any, trade_date: str) -> None:
+    def enqueue_tick(self, tick: Any, trade_date: str) -> None:
+        """逐 tick 推进入口：触板/炸板判定是 O(1)，不读因子段、不跑模型。"""
+        event = self._classify(tick, trade_date)
+        if event is not None:
+            self._put(event)
+
+    def _classify(self, tick: Any, trade_date: str) -> Optional[dict[str, Any]]:
+        """推进该票状态机；命中事件时返回入队 payload，否则 None。"""
         code = str(getattr(tick, "code", "") or "")
         if not code or not trade_date:
-            return
+            return None
         # tick.code 是 6 位纯代码；因子段/模型/stock_basic 都用带后缀的 ts_code。
         try:
             ts_code = to_ts_code(code)
         except ValueError:
             ts_code = code
         tick_time = str(getattr(tick, "time", "") or "")
-        if tick_time and tick_time < self.start_time:
-            return
         price = _num(getattr(tick, "price", None))
         upper = _num(getattr(tick, "upper_limit", None))
-        if price is None or upper is None or upper <= 0 or price < upper - 1e-6:
-            return
+        key = (trade_date, code)
         with self._lock:
-            if code in self._touch_seen or code in self._touch_pending:
-                return
-            self._touch_pending.add(code)
-        event = {
-            "type": "touch",
+            if self._state_date != trade_date:
+                self._state_date = trade_date
+                self._prune_dates_locked(trade_date)
+            phase, kind = classify_tick(
+                phase=self._phases.get(key, PHASE_IDLE),
+                price=price,
+                upper_limit=upper,
+                tick_time=tick_time,
+                start_time=self.start_time,
+                end_time=self.end_time,
+            )
+            if kind is None:
+                return None
+            self._phases[key] = phase
+        return {
+            "type": kind,
             "trade_date": trade_date,
             "code": code,
             "ts_code": ts_code,
@@ -215,7 +291,24 @@ class LiveAudit:
             "ask_p1": _num(getattr(tick, "ask_p1", None)),
             "ask_v1": _clean(getattr(tick, "ask_v1", None)),
         }
-        self._put(event)
+
+    def _prune_dates_locked(self, trade_date: str) -> None:
+        """只保留当前交易日的状态（调用方需持锁）。"""
+        self._phases = {k: v for k, v in self._phases.items() if k[0] == trade_date}
+        self._admit_seen = {k for k in self._admit_seen if k[0] == trade_date}
+        self._admit_pending = {k for k in self._admit_pending if k[0] == trade_date}
+
+    def reset(self, trade_date: str) -> None:
+        """清掉某交易日的状态（回放重跑时调用；空日期 = 全清）。"""
+        with self._lock:
+            if trade_date:
+                self._prune_dates_locked(trade_date)
+            else:
+                self._phases.clear()
+                self._admit_seen.clear()
+                self._admit_pending.clear()
+            if not trade_date or self._state_date == trade_date:
+                self._state_date = ""
 
     def enqueue_admit(self, event: Mapping[str, Any]) -> None:
         code = str(event.get("ts_code") or "")
@@ -226,7 +319,7 @@ class LiveAudit:
         tick_time = str(event.get("tick_time") or "")
         if tick_time and tick_time < self.start_time:
             return
-        key = (table, code)
+        key = (trade_date, table, code)
         with self._lock:
             if key in self._admit_seen or key in self._admit_pending:
                 return
@@ -263,8 +356,8 @@ class LiveAudit:
             if event is None:
                 break
             try:
-                if event.get("type") == "touch":
-                    self._process_touch(event)
+                if event.get("type") in ("touch", "break"):
+                    self._process_limit(event)
                 elif event.get("type") == "admit":
                     self._process_admit(event)
             except Exception:  # noqa: BLE001
@@ -280,8 +373,8 @@ class LiveAudit:
             if event is None:
                 continue
             try:
-                if event.get("type") == "touch":
-                    self._process_touch(event)
+                if event.get("type") in ("touch", "break"):
+                    self._process_limit(event)
                 elif event.get("type") == "admit":
                     self._process_admit(event)
             except Exception:  # noqa: BLE001
@@ -292,15 +385,19 @@ class LiveAudit:
 
     # ── 事件处理 ─────────────────────────────────────────────────────────
 
-    def _process_touch(self, event: Mapping[str, Any]) -> None:
+    def _process_limit(self, event: Mapping[str, Any]) -> None:
+        """处理首次触板 / 首次炸板：同一套 249 参数 + 模型分 + 落盘。"""
+        is_break = str(event.get("type") or "touch") == "break"
+        event_type = EVENT_FIRST_BREAK if is_break else EVENT_FIRST_TOUCH
         # 因子段/模型/stock_basic 的键都是带后缀 ts_code；老事件只有 6 位 code。
         code = str(event.get("ts_code") or event["code"])
-        with self._lock:
-            if code in self._touch_seen:
-                self._touch_pending.discard(code)
-                return
-        row, feature_ts = self._read_row_with_retry(code, event.get("tick_time"))
-        score = self._score(code, row, int(event["trade_date"]) if str(event["trade_date"]).isdigit() else 0)
+        # 收盘口径：这里只写**事件元数据**，不读因子段、不出分。
+        # 盘中因子段可能还没发布全部信号（实测 09:38:33 只有 43/249 列有值）；
+        # 收盘后由 close_main 阶段 1.5（audit/close_fill.py）用冻结段统一覆盖
+        # 249 参数与 seal_prob，并置 eval_mode='close'。
+        row = None
+        feature_ts = None
+        score = None
         price = _num(event.get("price"))
         pre_close = _num(event.get("pre_close"))
         upper = _num(event.get("upper_limit"))
@@ -308,7 +405,8 @@ class LiveAudit:
         if pct_chg is None and price is not None and pre_close and pre_close > 0:
             pct_chg = round((price / pre_close - 1) * 100, 2)
         record = {
-            "event": "limit_up_score",
+            "event": "limit_up_break" if is_break else "limit_up_score",
+            "event_type": event_type,
             "trade_date": event["trade_date"],
             "ts_code": code,
             "name": self._name(event["trade_date"], code),
@@ -332,22 +430,21 @@ class LiveAudit:
             "score": score,
             "score_available": score is not None,
             "feature_ts_event_ns": _clean(feature_ts),
-            "source": "tick_first_touch",
+            "source": "tick_first_break" if is_break else "tick_first_touch",
             "logged_at": datetime.now(_TZ).isoformat(),
+            "eval_mode": "event",
             **_feature_payload(row),
         }
         self._write(record)
-        # 同一份 record 再落“首次涨停日志表”：249 参数一个大文本（JSON）。
+        # 同一份 record 再落“首次事件日志表”：249 参数一个大文本（JSON）。
         write_limit_up_log(self.immutable_db, record)
-        with self._lock:
-            self._touch_seen.add(code)
-            self._touch_pending.discard(code)
-        self._counts["limit_up_score"] += 1
+        self._counts["limit_up_break" if is_break else "limit_up_score"] += 1
 
     def _process_admit(self, event: Mapping[str, Any]) -> None:
         table = str(event["table"])
         code = str(event["ts_code"])
-        key = (table, code)
+        trade_date = str(event["trade_date"])
+        key = (trade_date, table, code)
         with self._lock:
             if key in self._admit_seen:
                 self._admit_pending.discard(key)
@@ -530,13 +627,19 @@ def _feature_ts_ok(feature_ts: Any, tick_time: str | None) -> bool:
     if not isinstance(feature_ts, int) or not tick_time:
         return False
     try:
-        h, m, s = (int(x) for x in tick_time.split(":")[:3])
+        event_sec = _hms_seconds(tick_time)
     except (TypeError, ValueError):
         return False
-    event_sec = h * 3600 + m * 60 + s
     dt = datetime.fromtimestamp(feature_ts / 1e9, tz=_TZ)
     feature_sec = dt.hour * 3600 + dt.minute * 60 + dt.second
     return abs(feature_sec - event_sec) <= 5
+
+
+def _hms_seconds(text: str) -> int:
+    """``HH:MM:SS[.mmm]`` → 当日秒数（吞掉小数部分）。"""
+    hms, _, _frac = str(text).partition(".")
+    hour, minute, second = (int(part) for part in hms.split(":"))
+    return hour * 3600 + minute * 60 + second
 
 
 def start(**kwargs: Any) -> Optional[LiveAudit]:
@@ -560,10 +663,23 @@ def stop() -> None:
         worker.stop()
 
 
-def emit_touch(tick: Any, trade_date: str) -> None:
+def emit_tick(tick: Any, trade_date: str) -> None:
+    """逐 tick 入口（触板/炸板都在这里判定）。"""
     worker = _worker
     if worker is not None:
-        worker.enqueue_touch(tick, trade_date)
+        worker.enqueue_tick(tick, trade_date)
+
+
+def emit_touch(tick: Any, trade_date: str) -> None:
+    """兼容旧调用名；等价于 :func:`emit_tick`。"""
+    emit_tick(tick, trade_date)
+
+
+def reset(trade_date: str) -> None:
+    """清掉某交易日的触板/炸板状态（回放重跑时由 `QuoteControl` 调用）。"""
+    worker = _worker
+    if worker is not None:
+        worker.reset(trade_date)
 
 
 def emit_admit(event: Mapping[str, Any]) -> None:

@@ -175,6 +175,13 @@ export default function BoardToolbar({
       </span>
     ) : null}
     <div className="ml-auto flex items-center gap-2">
+      <Link
+        href={`/board/limit-up-log${(selectedDate || dataDate) ? `?date=${selectedDate || dataDate}` : ''}`}
+        className="rounded border border-slate-400 px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-50"
+        title="按当前看板交易日查看首次触板/炸板日志（limit_up_first_log）"
+      >
+        首次触板/炸板日志
+      </Link>
       {closeCount ? (
         <Link
           href="/board/close"

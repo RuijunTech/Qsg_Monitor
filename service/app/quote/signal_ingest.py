@@ -578,14 +578,18 @@ class SignalIngestManager:
         # 回放切换：清空当日 6 张看板快照表——后端初始 live 阶段（续传游标、全速）会先写入
         # 一批盘中行，不清理会让回放页面残留 live 时点的旧数据。
         if mode == "replay":
+            from ..audit import live_audit
             from ..board.sources import reset_board_snapshots, reset_score_snapshots
             from ..persistence.limit_up_log import reset_limit_up_log
 
             await asyncio.to_thread(reset_board_snapshots, self._date)
             # 分数也清空：否则 09:20 入池会读到实盘/上次回放的收盘分数（lookahead）。
             await asyncio.to_thread(reset_score_snapshots, self._date)
-            # 首次涨停日志同样按交易日重跑：保留上次回放的“第一次”会挡住本次 tick。
+            # 首次触板/炸板日志同样按交易日重跑：保留上次回放的“第一次”会挡住本次 tick。
             await asyncio.to_thread(reset_limit_up_log, self._date)
+            # 审计 worker 的逐票状态（触板/炸板 latch）也必须同步清掉，
+            # 否则同一进程内 live→replay 会被上一轮的状态挡住。
+            live_audit.reset(self._date)
 
         # 当日 MDBX 库 09:15 才由 quote_server 创建（后端 09:00 启动）：
         #   - 决定 1：非交易日不进入等待（日历判定见 trade_calendar）

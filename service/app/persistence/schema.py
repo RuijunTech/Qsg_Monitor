@@ -6,8 +6,40 @@
 - 幂等建表，服务启动时调用 init_immutable_db 确保库就绪。
 """
 
+import logging
 import sqlite3
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# 首次触板/炸板事件日志（每票每天每类第一条）：249 参数整体存成一个大文本（JSON）。
+#
+# PK 含 ``event_type``：同一票同一天最多两行（``first_touch`` / ``first_break``），
+# 写入侧用 ``INSERT OR IGNORE`` 保留每类的第一条。旧库（PK 只有 trade_date+ts_code）
+# 由 :func:`_migrate_limit_up_log_events` 在初始化时重建。
+_LIMIT_UP_LOG_DDL = """CREATE TABLE IF NOT EXISTS limit_up_first_log (
+        trade_date TEXT NOT NULL,
+        ts_code TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        name TEXT,
+        tick_time TEXT,
+        tick_ns INTEGER,
+        price REAL,
+        upper_limit REAL,
+        pre_close REAL,
+        pct_chg REAL,
+        model_id TEXT,
+        model_version TEXT,
+        seal_prob REAL,
+        feature_ts_event_ns INTEGER,
+        feature_count INTEGER,
+        feature_missing INTEGER,
+        features_text TEXT,
+        created_at TEXT,
+        eval_at TEXT,
+        eval_mode TEXT,
+        PRIMARY KEY(trade_date, ts_code, event_type)
+    )"""
 
 # 表结构 DDL（幂等 CREATE TABLE IF NOT EXISTS）
 DDL = [
@@ -281,27 +313,8 @@ DDL = [
         task_id TEXT,
         PRIMARY KEY(trade_date, ts_code, model_id, output_name)
     )""",
-    # 首次涨停日志（每票每天第一条）：249 参数整体存成一个大文本（JSON）。
-    """CREATE TABLE IF NOT EXISTS limit_up_first_log (
-        trade_date TEXT NOT NULL,
-        ts_code TEXT NOT NULL,
-        name TEXT,
-        tick_time TEXT,
-        tick_ns INTEGER,
-        price REAL,
-        upper_limit REAL,
-        pre_close REAL,
-        pct_chg REAL,
-        model_id TEXT,
-        model_version TEXT,
-        seal_prob REAL,
-        feature_ts_event_ns INTEGER,
-        feature_count INTEGER,
-        feature_missing INTEGER,
-        features_text TEXT,
-        created_at TEXT,
-        PRIMARY KEY(trade_date, ts_code)
-    )""",
+    # 首次触板/炸板事件日志（见 `_LIMIT_UP_LOG_DDL`）。
+    _LIMIT_UP_LOG_DDL,
     # 盘后日终打分终值表（issue #58）：与 model_score_latest 同列，但语义是
     # 「当日最终权威分」——由盘后重放链路按模型整块事务替换写入（同日重跑覆盖）。
     """CREATE TABLE IF NOT EXISTS model_score_close (
@@ -393,6 +406,78 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 
 
+# 旧 `limit_up_first_log` 的全部列（迁移时按名拷贝，不含 event_type）。
+_LIMIT_UP_LOG_OLD_COLUMNS = (
+    "trade_date",
+    "ts_code",
+    "name",
+    "tick_time",
+    "tick_ns",
+    "price",
+    "upper_limit",
+    "pre_close",
+    "pct_chg",
+    "model_id",
+    "model_version",
+    "seal_prob",
+    "feature_ts_event_ns",
+    "feature_count",
+    "feature_missing",
+    "features_text",
+    "created_at",
+)
+
+
+def _migrate_limit_up_log_events(conn: sqlite3.Connection) -> bool:
+    """把 `limit_up_first_log` 从「每票每天一行」升级为「每票每天每事件一行」。
+
+    旧 PK = ``(trade_date, ts_code)`` 装不下同一天的 ``first_touch`` 与
+    ``first_break``；SQLite 不支持改 PK，只能重建表。旧行的语义就是首次触板，
+    统一补 ``event_type='first_touch'``。
+
+    幂等：PK 已含 ``event_type`` 时直接返回 False；表不存在时按新结构建表。
+    返回 True = 本次做了迁移。
+    """
+    info = list(conn.execute("PRAGMA table_info(limit_up_first_log)"))
+    if not info:
+        conn.execute(_LIMIT_UP_LOG_DDL)
+        return False
+    pk_columns = {row[1] for row in info if row[5]}
+    if "event_type" in pk_columns:
+        # 上次迁移中途崩溃可能残留临时表
+        conn.execute("DROP TABLE IF EXISTS limit_up_first_log_migrate")
+        return False
+
+    conn.execute("DROP TABLE IF EXISTS limit_up_first_log_migrate")
+    conn.execute("ALTER TABLE limit_up_first_log RENAME TO limit_up_first_log_migrate")
+    conn.execute(_LIMIT_UP_LOG_DDL)
+    columns = ", ".join(_LIMIT_UP_LOG_OLD_COLUMNS)
+    conn.execute(
+        f"INSERT INTO limit_up_first_log ({columns}, event_type) "
+        f"SELECT {columns}, 'first_touch' FROM limit_up_first_log_migrate"
+    )
+    conn.execute("DROP TABLE limit_up_first_log_migrate")
+    logger.info(
+        "limit_up_first_log: 已迁移为事件表（旧行标记 event_type=first_touch）"
+    )
+    return True
+
+
+def _migrate_limit_up_log_eval_columns(conn: sqlite3.Connection) -> None:
+    """给 `limit_up_first_log` 补 ``eval_at`` / ``eval_mode`` 两列（幂等）。
+
+    用于区分一行里的两套时间语义：
+    - 事件元数据（``tick_time`` / ``price`` / ``pct_chg``）= 触板那一刻；
+    - ``features_text`` / ``seal_prob`` = **收盘快照**（``eval_mode='close'``）。
+    """
+    info = {row[1] for row in conn.execute("PRAGMA table_info(limit_up_first_log)")}
+    if not info:
+        return
+    for column in ("eval_at", "eval_mode"):
+        if column not in info:
+            conn.execute(f"ALTER TABLE limit_up_first_log ADD COLUMN {column} TEXT")
+
+
 def seed_multi_score_defaults(conn: sqlite3.Connection) -> dict[str, int]:
     """多模型打分默认 seed（D28）：**只在表空时写入**，绝不覆盖已有配置。
 
@@ -453,6 +538,8 @@ def init_immutable_db(db_path: str) -> None:
         for ddl in DDL:
             conn.execute(ddl)
         _ensure_columns(conn)
+        _migrate_limit_up_log_events(conn)
+        _migrate_limit_up_log_eval_columns(conn)
         seed_multi_score_defaults(conn)
         conn.commit()
     finally:

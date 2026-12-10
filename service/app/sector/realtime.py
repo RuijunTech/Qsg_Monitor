@@ -86,6 +86,20 @@ class StockRealtime:
     _zhaban_count: int = field(default=0, repr=False)
     _was_sealed: bool = field(default=False, repr=False)
 
+    @property
+    def is_sealed(self) -> bool:
+        """当前是否封着（首封 / 回封态；炸板后为 False）。
+
+        封板风险页（``/board/seal-risk``）用它决定「炸板率」是否展示——
+        炸板模型的 12 维输入全部是封板后特征，炸板后不再可比。
+        """
+        return self._seal_state in (_SealState.FIRST_SEAL, _SealState.RE_SEAL)
+
+    @property
+    def zhaban_count(self) -> int:
+        """累计炸板次数（状态机维护）。"""
+        return self._zhaban_count
+
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 

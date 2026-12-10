@@ -1,72 +1,55 @@
 #!/usr/bin/env python3
-"""回填 `limit_up_first_log` 的 249 参数与模型分。
+"""按**收盘快照**回填 `limit_up_first_log`（首次触板 / 首次炸板）的 249 参数与模型分。
 
-用途：全速回放时 `live_audit` 可能在因子段写入前就读事件，导致日志表里
-`feature_count=0` / `seal_prob=NULL`。回放结束后因子段已冻结，用本工具按
-`(trade_date, ts_code)` 补一次：从因子段取该票的行，按模型输入顺序生成 249
-参数的大文本，并用 `limit_up_v3` 现算 seal_prob。
+盘中 `live_audit` 只写事件元数据（触板/炸板那一刻的 tick），249 参数与分数在
+**收盘后**用冻结的因子段统一填充——同一口径也由 `close_main` 阶段 1.5 自动执行
+（``app.audit.close_fill``）。本工具是同一实现的手动入口，用于：
+
+- 收盘流程失败/漏跑后的补救；
+- 只想在某个历史日期上重跑一次填充（需要该日的收盘因子段）。
 
 用法::
 
     service/.venv/bin/python tools/backfill_limit_up_log.py --date 20261204
     service/.venv/bin/python tools/backfill_limit_up_log.py --date 20261204 \
-        --segment /dev/shm/qsg_factors_live_step1 \
+        --segment /dev/shm/qsg_factors_close.flink \
         --model-dir service/models/limit_up_v3/v1/model
+
+注意：填的是**收盘快照**，不是触板时刻的值；事件时刻看行内 ``tick_time``/``tick_ns``，
+本次评估时刻看 ``eval_at``、口径看 ``eval_mode``（``close``）。
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import math
 import os
-import sqlite3
 import sys
 from pathlib import Path
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1] / "service"
 sys.path.insert(0, str(SERVICE_ROOT))
 
-from app.models.pkl249 import load_model  # noqa: E402
-from app.persistence.limit_up_log import TABLE  # noqa: E402
-from app.runner.factor_snapshot import FactorSnapshot  # noqa: E402
-from app.runner.pipeline import _group_by_symbol  # noqa: E402
-from app.score.pkl249.feature_map import SPECS  # noqa: E402
-
-
-def _num(value):
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _features(row: dict) -> tuple[dict, int]:
-    features: dict[str, float | None] = {}
-    present = 0
-    for spec in SPECS:
-        value = None
-        for key in spec.row_keys:
-            if key in row:
-                value = _num(row[key])
-                break
-        features[spec.row_key] = value
-        if value is not None:
-            present += 1
-    return features, present
+from app.audit.close_fill import (  # noqa: E402
+    DEFAULT_MODEL_ID,
+    DEFAULT_SEGMENT,
+    fill_limit_up_log_from_snapshot,
+)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", required=True, help="交易日 YYYYMMDD")
     parser.add_argument(
-        "--segment", default="/dev/shm/qsg_factors_live_step1", help="因子段"
+        "--segment", default=os.getenv("QSG_CLOSE_FACTOR_SEGMENT", DEFAULT_SEGMENT),
+        help="收盘因子段（flink 或段文件）",
     )
     parser.add_argument(
         "--model-dir",
-        default=str(SERVICE_ROOT / "models" / "limit_up_v3" / "v1" / "model"),
+        default=str(SERVICE_ROOT / "models" / DEFAULT_MODEL_ID / "v1" / "model"),
         help="limit_up_v3 bundle 目录",
+    )
+    parser.add_argument(
+        "--model-id", default=DEFAULT_MODEL_ID, help="模型 id（写库用）"
     )
     parser.add_argument("--db", default=os.getenv("IMMUTABLE_DB", ""), help="immutable DB")
     parser.add_argument("--dry-run", action="store_true", help="只统计不写库")
@@ -74,80 +57,32 @@ def main() -> int:
 
     db_path = args.db or str(SERVICE_ROOT / "data" / "immutablev2.db")
     if not Path(db_path).is_file():
-        print(f"DB 不存在：{db_path}", file=sys.stderr)
+        print(f"库不存在：{db_path}", file=sys.stderr)
+        return 2
+    if not Path(args.model_dir).is_dir():
+        print(f"模型目录不存在：{args.model_dir}", file=sys.stderr)
         return 2
 
-    conn = sqlite3.connect(db_path, timeout=30)
-    conn.execute("PRAGMA busy_timeout=30000")
-    targets = conn.execute(
-        f"SELECT ts_code FROM {TABLE} "
-        "WHERE trade_date = ? AND (feature_count = 0 OR seal_prob IS NULL)",
-        (args.date,),
-    ).fetchall()
-    if not targets:
-        print("没有需要回填的行")
-        conn.close()
-        return 0
-
-    snapshot = FactorSnapshot(args.segment)
-    reading = snapshot.read()
-    grouped = _group_by_symbol(reading)
-    snapshot.close()
-    model = load_model(args.model_dir)
-    model_version = Path(args.model_dir).parent.name or ""
-
-    filled = no_row = no_score = 0
-    for (ts_code,) in targets:
-        row = grouped.get(ts_code)
-        if not row:
-            no_row += 1
-            print(f"  {ts_code}: 因子段没有该票，跳过")
-            continue
-        features, present = _features(row)
-        try:
-            payload = json.dumps(
-                features, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-            )
-        except (TypeError, ValueError) as exc:
-            print(f"  {ts_code}: 参数序列化失败 {exc}", file=sys.stderr)
-            continue
-        score = None
-        try:
-            for item in model.predict([row], int(args.date)):
-                if str(item.get("ts_code") or "") == ts_code:
-                    score = _num(item.get("seal_prob"))
-                    break
-        except Exception as exc:  # noqa: BLE001
-            print(f"  {ts_code}: 模型出分失败 {exc}", file=sys.stderr)
-        if score is None:
-            no_score += 1
-        if not args.dry_run:
-            conn.execute(
-                f"UPDATE {TABLE} SET feature_ts_event_ns = ?, feature_count = ?, "
-                " feature_missing = ?, features_text = ?, seal_prob = ?, "
-                " model_version = COALESCE(NULLIF(model_version, ''), ?) "
-                "WHERE trade_date = ? AND ts_code = ?",
-                (
-                    int(row.get("ts_event") or 0) or None,
-                    present,
-                    len(SPECS) - present,
-                    payload,
-                    score,
-                    model_version,
-                    args.date,
-                    ts_code,
-                ),
-            )
-        filled += 1
-        print(f"  {ts_code}: features={present}/{len(SPECS)} score={score}")
-
-    if not args.dry_run:
-        conn.commit()
-    conn.close()
+    stats = fill_limit_up_log_from_snapshot(
+        db_path=db_path,
+        trade_date=args.date,
+        segment=args.segment,
+        model_dir=args.model_dir,
+        model_id=args.model_id,
+        dry_run=args.dry_run,
+    )
     print(
-        f"完成：候选 {len(targets)}，回填 {filled}，因子段无行 {no_row}，无分 {no_score}"
+        "完成："
+        f"表内 {stats['codes']} 票，段内命中 {stats['filled']}，"
+        f"段内无行 {stats['no_row']}，未出分 {stats['no_score']}，"
+        f"更新行 {stats['updated']}，未命中 {stats['missing']}"
         + ("（dry-run）" if args.dry_run else "")
     )
+    if stats["missing"]:
+        print(
+            "提示：有票未命中（事件行还没落库），可稍后重跑本工具。",
+            file=sys.stderr,
+        )
     return 0
 
 
