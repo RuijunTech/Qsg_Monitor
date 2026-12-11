@@ -933,6 +933,25 @@ def reset_admitted_cache() -> None:
         _admitted.clear()
 
 
+def reset_admitted(trade_date: str) -> None:
+    """清某交易日的 latch：内存缓存 + 盘上 ``board_admitted_<date>.json``。
+
+    回放切换用：latch 按交易日持久化，不清会让回放继承实盘/上一次回放的名单，
+    从而绕过当前门槛（回放会话必须自包含）。历史只读视图本来就不走 latch，
+    删掉该日文件不影响历史展示。
+    """
+    if not trade_date:
+        return
+    with _admitted_lock:
+        _admitted.pop(trade_date, None)
+    if not ADMITTED_LATCH_ENABLED:
+        return
+    try:
+        _admitted_file(trade_date).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("board: 清理已入板记档失败 date=%s: %s", trade_date, exc)
+
+
 def auction_min_seal_prob(table: str, row_time: Any) -> float:
     """竞价表按首次入池时间返回封板概率门槛；其它表用全局 MIN_SEAL_PROB。
 

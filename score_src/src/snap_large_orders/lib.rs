@@ -69,7 +69,10 @@ fn right_align_3s(ts: i64) -> i64 {
 
 #[inline]
 fn is_sse_symbol(sym: &str) -> bool {
-    sym.ends_with(".sh") || sym.starts_with("SH") || sym.starts_with("sh")
+    // 注意：MDBX 转换出的 symbol 是大写后缀（601579.SH），离线 parquet 是小写（601579.sh），
+    // 必须大小写不敏感，否则沪市会被当成深市（cxl 全 0、撤单被当新增委托）。
+    let s = sym.to_ascii_lowercase();
+    s.ends_with(".sh") || s.starts_with("sh")
 }
 
 /// 同一主键的委托聚合：首行时刻、首行方向、全部 add 行金额之和。

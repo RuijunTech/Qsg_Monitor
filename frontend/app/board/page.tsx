@@ -45,11 +45,10 @@ const HIDDEN_TABLE_IDS = new Set(['first_board_auction', 'consecutive_auction'])
 // 「隐藏涨停」只作用于这两张盘中表（表 id 同后端 STRATEGY_TABLES）。
 const INTRADAY_TABLE_IDS = new Set(['first_board_intraday', 'consecutive_intraday']);
 
-// 前端隐藏的模型列（column_key 同后端 board_model_column）：炸板率 = seal_open 模型。
-// 2026-12-09 起 seal_open 已停跑（model_registry 与 board_model_column 均 enabled=0，
-// 见 docs/design/score/seal-open-12-model.md），后端本就不会再下发该列；这里再兜
-// 一层：万一重新注册/放开列，看板也不会把「炸板率」带回来。删掉 key 即恢复展示。
-const HIDDEN_COLUMN_KEYS = new Set(['seal_open.seal_open_prob']);
+// 前端隐藏的模型列（column_key 同后端 board_model_column）。
+// 2026-12-10 起重新放开「炸板率」（seal_open.seal_open_prob）：key 已移除，
+// 是否下发由后端 board_model_column.enabled 决定。以后要临时隐藏某列，把 key 加回来。
+const HIDDEN_COLUMN_KEYS = new Set<string>();
 
 // 前端隐藏的分区（groupKey 口径）：资讯组、用户策略组、容量组。
 // 同样只在前端过滤，数据照常随 SSE 下发；工具栏也不再加对应开关。

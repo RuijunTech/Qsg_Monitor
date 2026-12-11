@@ -35,7 +35,7 @@ from .market.router import router as market_router
 from .market import state as market_state
 from .market.async_bar_cache import async_bar_aggregator
 from .market.auction import record_auction_snapshot, update_auction_limit
-from .board import tipping_mode
+from .board import tipping_mode, touch_score
 from .persistence.schema import init_immutable_db
 from .scoring.router_admin import router as scoring_admin_router
 from .scoring.router_multi import router as multi_score_router
@@ -163,6 +163,12 @@ def _consume_tick(tick) -> None:
             pass
     try:
         market_state.tick_cache.update(tick)
+    except Exception:  # noqa: BLE001
+        pass
+    # 触板按需打分：首次触板当刻用因子段现算一次分（快速回放补分）。
+    # 未启动/无准入模型时 no-op；失败不阻断行情消费。
+    try:
+        touch_score.emit_tick(tick, _current_trade_date())
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -478,6 +484,12 @@ async def lifespan(app: FastAPI):
         )
     except Exception as exc:  # noqa: BLE001
         logger.error("signal ingest: 启动失败，信号链路降级：%s", exc)
+    # 4.1 触板按需打分：首次触板时用因子段现算一次分并落库/落表（快速回放补分）。
+    #     需要在 signal_ingest.start 之后注入回调（write_touch_snapshot 用 _date）。
+    try:
+        touch_score.start(snapshot_update=state.signal_ingest.write_touch_snapshot)
+    except Exception:  # noqa: BLE001 - 补分链路失败不影响主服务
+        logger.warning("touch score: 启动失败（继续主服务）", exc_info=True)
     # 5. 看板 SSE 广播（单生产者 0.5s 构建 + 多连接共享，供 /board/first-board-auction/stream）
     from .board.broadcast import broadcaster
 
@@ -494,6 +506,10 @@ async def lifespan(app: FastAPI):
         from .audit import live_audit
 
         live_audit.stop()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        touch_score.stop()
     except Exception:  # noqa: BLE001
         pass
     shutdown_multi()

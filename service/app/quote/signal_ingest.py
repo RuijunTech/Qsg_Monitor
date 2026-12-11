@@ -591,6 +591,17 @@ class SignalIngestManager:
             # 否则同一进程内 live→replay 会被上一轮的状态挡住。
             live_audit.reset(self._date)
 
+            # 触板按需打分的缓存/首次触板 latch / 1s TTL 也按交易日清。
+            # 否则同进程重复回放同一天时，第二次触板会被上一次的内存分挡住；
+            # 已入板 latch（board_admitted_<date>.json）同理必须清（原先从未清过）。
+            from ..board import touch_score as _touch_score
+            from ..board._snapshot_common import reset_admitted
+
+            _touch_score.reset(self._date)
+            reset_admitted(self._date)
+            self._seal_probs = {}
+            self._seal_probs_at = 0.0
+
         # 当日 MDBX 库 09:15 才由 quote_server 创建（后端 09:00 启动）：
         #   - 决定 1：非交易日不进入等待（日历判定见 trade_calendar）
         #   - 决定 2/3：交易日先挂门闩，打开后再统一启动三条链路
@@ -777,9 +788,59 @@ class SignalIngestManager:
         except Exception as exc:  # noqa: BLE001 - 入池增强，失败只降级
             logger.debug("signal ingest: 读取封板概率失败（本轮不做分数入池）：%s", exc)
             return self._seal_probs
+        # 触板按需现算的分：1s TTL / DB 读取窗口内也让它对分数通道可见。
+        # 只补缺失（DB 已有同票分时不覆盖，保持「后写覆盖」交给 UPSERT）。
+        try:
+            from ..board import touch_score as _touch_score
+
+            for code, value in _touch_score.probs(trade_date).items():
+                out.setdefault(code, value)
+        except Exception:  # noqa: BLE001
+            pass
         self._seal_probs = out
         self._seal_probs_at = now
         return out
+
+    def write_touch_snapshot(self, trade_date: str) -> int:
+        """触板按需打分后立即落表（A 方案）：只更两张盘中表。
+
+        由 ``board.touch_score`` 的 worker 线程调用；不触碰 ``_update_board_snapshots``
+        的 5s 节流状态（``_last_board_tick/_last_board_write``），那两张表之外的其它表
+        仍由常规轮询维护。
+        """
+        if not trade_date:
+            return 0
+        from ..board import (
+            consecutive_intraday,
+            first_board_intraday,
+            touch_score,
+            value_cache,
+        )
+        from ..board import sources as board_sources
+        from ..board import state as board_state
+        from ..board._snapshot_common import begin_batch_from_tick_cache
+
+        probs = dict(self._seal_probs)
+        for code, value in touch_score.probs(trade_date).items():
+            probs[code] = value
+        written = 0
+        with board_sources.read_scope():
+            batch = begin_batch_from_tick_cache(trade_date)
+            try:
+                if not batch.rows:
+                    return 0
+                written += first_board_intraday.update_snapshot(
+                    trade_date, batch, seal_probs=probs
+                )
+                written += consecutive_intraday.update_snapshot(
+                    trade_date, batch, seal_probs=probs
+                )
+                batch.commit()
+            finally:
+                batch.close()
+        value_cache.clear()
+        board_state.bump()
+        return written
 
     async def _update_board_snapshots(self) -> None:
         """策略表快照：按 ``QSG_BOARD_WRITE_S``（默认 5s）读一次 ``tick_cache`` 并落库。
