@@ -21,6 +21,9 @@ const fmtPct = (value?: number | null) =>
 const fmtProb = (value?: number | null) =>
   value == null || Number.isNaN(value) ? '-' : `${(value * 100).toFixed(2)}%`;
 
+/** 封板概率过滤门槛：与看板盘中表同口径（后端 `BOARD_INTRADAY_MIN_SEAL_PROB` = 0.837383）。 */
+const MIN_SEAL_PROB = 0.837383;
+
 const rowKeyOf = (row: Pick<LimitUpLogRow, 'ts_code' | 'event_type'>) =>
   `${row.ts_code}|${row.event_type}`;
 
@@ -53,10 +56,10 @@ export default function LimitUpLogPage() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   /** 每票一行（后端按 ts_code 合并触板/炸板）；关闭则展示原始事件行。默认去重。 */
   const [collapse, setCollapse] = useState(true);
-  /** 封板概率阈值（百分数输入框，默认 83.3%）。 */
-  const [minProbInput, setMinProbInput] = useState('83.3');
+  /** 封板概率阈值（百分数输入框，默认 83.7383% = 0.837383 × 100，与看板门槛一致）。 */
+  const [minProbInput, setMinProbInput] = useState((MIN_SEAL_PROB * 100).toFixed(4));
   /** 实际生效的阈值（0~1）；null = 不过滤。 */
-  const [minSealProb, setMinSealProb] = useState<number | null>(0.833);
+  const [minSealProb, setMinSealProb] = useState<number | null>(MIN_SEAL_PROB);
   const [sortKey, setSortKey] = useState<SortKey>(TIME_KEY);
   const [asc, setAsc] = useState(true);
 
@@ -231,9 +234,6 @@ export default function LimitUpLogPage() {
                   <th className="cursor-pointer whitespace-nowrap px-2 py-1.5 text-right font-normal" onClick={() => toggleSort('price')}>
                     现价{arrow('price')}
                   </th>
-                  <th className="cursor-pointer whitespace-nowrap px-2 py-1.5 text-right font-normal" onClick={() => toggleSort('upper_limit')}>
-                    涨停价{arrow('upper_limit')}
-                  </th>
                   <th className="cursor-pointer whitespace-nowrap px-2 py-1.5 text-right font-normal" onClick={() => toggleSort('pct_chg')}>
                     涨幅{arrow('pct_chg')}
                   </th>
@@ -251,7 +251,6 @@ export default function LimitUpLogPage() {
                       <td className="whitespace-nowrap px-2 py-1 font-mono text-slate-700">{row.ts_code}</td>
                       <td className="whitespace-nowrap px-2 py-1 text-slate-800">{row.name || '-'}</td>
                       <td className="whitespace-nowrap px-2 py-1 text-right font-mono tabular-nums text-slate-700">{fmtPrice(row.price)}</td>
-                      <td className="whitespace-nowrap px-2 py-1 text-right font-mono tabular-nums text-slate-700">{fmtPrice(row.upper_limit)}</td>
                       <td className={`whitespace-nowrap px-2 py-1 text-right font-mono tabular-nums ${(row.pct_chg ?? 0) >= 0 ? 'text-red-600' : 'text-emerald-600'}`}>
                         {fmtPct(row.pct_chg)}
                       </td>

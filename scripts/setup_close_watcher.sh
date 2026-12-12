@@ -5,7 +5,7 @@
 #
 # 单元行为:
 #   - 常驻轮询（5s）：实时快照段最新 tick >= 15:00 且墙钟 >= 15:05 时拉起
-#     app.runner.close_main；15:40 覆盖一轮；rc∈{2,3} 每 10 分钟重试至 16:00
+#     app.runner.close_main；rc∈{2,3} 每 10 分钟重试（跨日重置）
 #   - 重启允许再触发（任务幂等）；回滚 = systemctl --user stop qsg-<env>-close-watcher
 #
 # 环境变量透传（与 close_main 默认一致，通常无需覆盖）:

@@ -8,11 +8,11 @@
 
 | 项 | 口径 |
 |---|---|
-| 数据源 | `immutable.db` 的 `limit_up_first_log`（写入方 `audit/live_audit.py`） |
-| 行粒度 | `(trade_date, ts_code, event_type)`；`event_type ∈ {first_touch, first_break}`，每类只留第一条 |
+| 数据源 | `immutable.db` 的 `limit_up_first_log`（写入方：`audit/snapshot_import.py` 收盘从盘中快照表建行 + `audit/close_fill.py` 收盘补参数/分数；盘中 `audit/live_audit.py` 只写 jsonl，2026-12-12 起不再写表） |
+| 行粒度 | `(trade_date, ts_code, event_type)`；`event_type ∈ {first_touch, first_break}`，每类只留第一条（当前只生成 `first_touch`） |
 | 日期列表 | 真的写过日志的交易日（降序，最多 N 个），带当日触板/炸板行数 |
 | 去重 | 默认**每票一行**：同一 `ts_code` 的 `first_touch` + `first_break` 合并为一行，保留最早事件，炸板信息落 `break_tick_time / break_price / break_pct_chg`；前端「每票一行」取消勾选则展示原始事件行（`collapse=false`） |
-| 封板概率过滤 | 支持 `min_seal_prob`（0~1）阈值，只保留 `seal_prob >= 阈值` 的行（缺失分滤掉）；前端输入百分数，默认 `83.3`，清空 = 不过滤 |
+| 封板概率过滤 | 支持 `min_seal_prob`（0~1）阈值，只保留 `seal_prob >= 阈值` 的行（缺失分滤掉）；前端输入百分数，默认 `83.7383`（= 看板的 `0.837383 × 100`，2026-12-11 由 `83.3` 对齐），清空 = 不过滤 |
 | 排序 | 后端按 `tick_time ASC`；前端可点表头改排序（缺失值恒排末尾，同时间按代码稳定排序） |
 | 249 参数 | 列表**不带** `features_text`；页面也不展示参数（不调用 `/board/limit-up-log/features`，端点仅保留给后端/调试） |
 | 排除 ST | **名称中带 ST 的行不展示**（写侧仍落审计日志，读侧过滤）：日期列表计数、当日 `summary`、`/features` 明细同口径；2026-12-10 起生效，历史 ST 行已于同日从库中清理（备份 `logs/limit_up_first_log_st_removed_*.json`） |
@@ -24,7 +24,7 @@
 | 端点 | 作用 |
 |---|---|
 | `GET /board/limit-up-log/dates?limit=60` | `{today, dates: [{trade_date, rows, first_touch, first_break}]}`；库/表不存在返回空 |
-| `GET /board/limit-up-log?date=YYYYMMDD&collapse=true&min_seal_prob=0.833` | `{date, rows, summary}`；`collapse=true`（默认）每票一行并带 `break_*`，`collapse=false` 返回原始事件行；`min_seal_prob`（0~1，可选）过滤封板概率。`summary = {rows, raw_rows, first_touch, first_break, merged, filtered_out, excluded_st, min_seal_prob}`；非法日期 400 |
+| `GET /board/limit-up-log?date=YYYYMMDD&collapse=true&min_seal_prob=0.837383` | `{date, rows, summary}`；`collapse=true`（默认）每票一行并带 `break_*`，`collapse=false` 返回原始事件行；`min_seal_prob`（0~1，可选）过滤封板概率。`summary = {rows, raw_rows, first_touch, first_break, merged, filtered_out, excluded_st, min_seal_prob}`；非法日期 400 |
 | `GET /board/limit-up-log/features?date=&ts_code=&event_type=` | 单行 249 参数 `{feature_count, feature_missing, features}`；行/参数不存在 404 |
 
 实现：`service/app/board/first_log.py`（读） + `service/app/board/router.py`（路由）。

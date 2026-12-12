@@ -1,4 +1,4 @@
-"""close_watcher 触发判定（issue #58）：close_seen/15:05 组合、每日一次、覆盖轮、重试、截止。"""
+"""close_watcher 触发判定（issue #58）：close_seen/15:05 组合、每日一次、重试、跨日重置。"""
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -41,19 +41,18 @@ def test_triggers_once_after_1505_with_close_tick():
     assert len(calls) == 1
 
 
-def test_coverage_run_at_1540_unconditionally():
+def test_success_does_not_rerun_later_in_the_day():
+    """成功即止：不再有覆盖轮，16:00 之后也不会再跑。"""
     calls = []
-    w = _watcher(_at(15, 6), 15 * 3600 * 10**9, calls)
-    w.tick()  # close
-    assert w.tick() == "wait"  # 15:07~15:39 静默
-    w._now = lambda: _at(15, 40)
-    assert w.tick() == "run:coverage:rc=0"
-    w._now = lambda: _at(15, 41)
-    assert w.tick() == "wait"  # 覆盖轮也只跑一次
-    assert len(calls) == 2
+    w = _watcher(_at(15, 5), 15 * 3600 * 10**9, calls)
+    assert w.tick() == "run:close:rc=0"
+    for h, m in ((15, 40), (16, 0), (20, 0), (23, 59)):
+        w._now = lambda h=h, m=m: _at(h, m)
+        assert w.tick() == "wait"
+    assert len(calls) == 1
 
 
-def test_retryable_rc_schedules_retry_until_deadline():
+def test_retryable_rc_retries_every_interval_without_deadline():
     calls = []
     w = _watcher(_at(15, 5), 15 * 3600 * 10**9, calls, rc=2)
     assert w.tick() == "run:close:rc=2"
@@ -61,13 +60,30 @@ def test_retryable_rc_schedules_retry_until_deadline():
     assert w.tick() == "wait"  # 未到重试点（15:15）
     w._now = lambda: _at(15, 15)
     assert w.tick() == "run:retry:rc=2"
-    w._now = lambda: _at(15, 50)
-    assert w.tick() == "run:coverage:rc=2"
+    # 无截止时刻：16:00 之后继续按间隔重试
+    w._now = lambda: _at(15, 25)
+    assert w.tick() == "run:retry:rc=2"
     w._now = lambda: _at(16, 0)
-    assert w.tick() == "deadline"  # 截止：不再跑
-    w._now = lambda: _at(16, 5)
-    assert w.tick() == "deadline"
-    assert len(calls) == 3
+    assert w.tick() == "run:retry:rc=2"
+    w._now = lambda: _at(23, 0)
+    assert w.tick() == "run:retry:rc=2"
+    assert len(calls) == 5
+
+
+def test_retry_stops_once_rc_becomes_ok():
+    calls = []
+    w = CloseWatcher(
+        now=lambda: _at(15, 5),
+        tick_ns=lambda: 15 * 3600 * 10**9,
+        live_mode=lambda: "live",
+        run_job=lambda date: (calls.append(date) or (2 if len(calls) == 1 else 0)),
+    )
+    assert w.tick() == "run:close:rc=2"
+    w._now = lambda: _at(15, 15)
+    assert w.tick() == "run:retry:rc=0"
+    w._now = lambda: _at(15, 30)
+    assert w.tick() == "wait"
+    assert len(calls) == 2
 
 
 def test_non_retryable_rc_does_not_retry():
@@ -79,13 +95,14 @@ def test_non_retryable_rc_does_not_retry():
     assert len(calls) == 1
 
 
-def test_no_close_tick_by_deadline_alerts_and_never_runs():
+def test_no_close_tick_never_runs():
     calls = []
     w = _watcher(_at(15, 6), 14 * 3600 * 10**9, calls)
     assert w.tick() == "wait"
-    w._now = lambda: _at(16, 0)
-    assert w.tick() == "deadline"
-    assert w.state.deadline_alerted and not w.state.close_seen
+    for h, m in ((16, 0), (20, 0), (23, 59)):
+        w._now = lambda h=h, m=m: _at(h, m)
+        assert w.tick() == "wait"
+    assert not w.state.close_seen
     assert calls == []  # 从未触发
 
 
@@ -102,7 +119,7 @@ def test_new_day_resets_state():
     w = _watcher(_at(15, 5), 15 * 3600 * 10**9, calls)
     w.tick()
     w._now = lambda: _at(23, 0)
-    assert w.tick() == "deadline"  # 过截止：只补终态，不再跑
+    assert w.tick() == "wait"
     # 次日：状态重置（重启允许再触发的同族语义）
     next_day = datetime(2026, 10, 21, 15, 6, tzinfo=CST)
     w._now = lambda: next_day

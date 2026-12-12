@@ -418,6 +418,28 @@ def run_close(date: str, deps: CloseDeps) -> int:
                                  "factor_rc": 0, "marker": marker})
             return RC_INCOMPLETE
 
+        # ── 阶段 1.2：盘中快照表 → 首次事件日志（收盘定行）──────────────
+        # 盘中不再逐 tick 写这张表：收盘时从两张盘中快照表按 seal_prob 阈值建
+        # ``first_touch`` 行（price/pct_chg 取快照最新值 = 收盘口径，tick_time 取
+        # 首次入池时刻）；249 参数与收盘分由下面阶段 1.5 统一覆盖。
+        # 异常只告警，不影响阶段 1.5 与阶段 2 的退出码。
+        try:
+            from ..audit.snapshot_import import (
+                default_min_seal_prob,
+                import_limit_up_log_from_snapshots,
+            )
+
+            init_immutable_db(deps.immutable_db)  # 表可能还没建（幂等）
+            imported = import_limit_up_log_from_snapshots(
+                db_path=deps.immutable_db,
+                trade_date=date,
+                min_seal_prob=default_min_seal_prob(),
+            )
+            deps.log.append(f"limit_up_first_log 快照导入: {imported}")
+            logger.info("close: limit_up_first_log 快照导入 %s", imported)
+        except Exception:  # noqa: BLE001 - 导入失败不阻断日终打分
+            logger.warning("close: limit_up_first_log 快照导入失败（继续）", exc_info=True)
+
         # ── 阶段 1.5：首次事件日志 → 收盘口径填充 ─────────────────────
         # 只有 ``saw_close`` 成立才写（数据证据，不看墙钟）。只 UPDATE 不改行，
         # 所以 backend 的事件写入先落库即可；异常只告警，不影响阶段 2 与退出码。

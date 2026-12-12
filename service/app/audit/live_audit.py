@@ -3,8 +3,9 @@
 与 ``score_audit.py``（Runner 每轮采样）的区别：
 
 - 触板/炸板：``main._consume_tick`` 在**每一条 tick** 上推进一个逐票状态机：
-  （命中后只写**事件元数据**；249 参数与分数由收盘的
-  ``app.audit.close_fill`` 用冻结因子段统一覆盖，``eval_mode='close'``）
+  （**只写 jsonl 审计日志**；``limit_up_first_log`` 表改由**收盘**从盘中快照表
+  导入建行（``app.audit.snapshot_import``），再由 ``app.audit.close_fill`` 用
+  冻结因子段统一覆盖 249 参数与收盘口径分数，``eval_mode='close'``）
 
   首次 ``price >= upper_limit`` 入队 ``first_touch``；首次触板之后第一次
   ``price < upper_limit`` 入队 ``first_break``（不看 bid_v1）。窗口限定在连续竞价
@@ -34,7 +35,6 @@ from typing import Any, Mapping, Optional
 from ..persistence.limit_up_log import (
     EVENT_FIRST_BREAK,
     EVENT_FIRST_TOUCH,
-    write_limit_up_log,
 )
 from ..quote.codes import to_ts_code
 from ..runner.factor_snapshot import FactorSnapshot
@@ -436,8 +436,8 @@ class LiveAudit:
             **_feature_payload(row),
         }
         self._write(record)
-        # 同一份 record 再落“首次事件日志表”：249 参数一个大文本（JSON）。
-        write_limit_up_log(self.immutable_db, record)
+        # 注意：不再写 `limit_up_first_log` 表——盘中记录已取消，该表由收盘阶段的
+        # 快照表导入（app.audit.snapshot_import）建行，jsonl 仍保留事件当刻全量信息。
         self._counts["limit_up_break" if is_break else "limit_up_score"] += 1
 
     def _process_admit(self, event: Mapping[str, Any]) -> None:

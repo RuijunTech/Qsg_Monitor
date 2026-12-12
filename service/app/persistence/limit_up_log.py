@@ -9,8 +9,10 @@ event_type)，``event_type`` 只有两类：
 249 个参数序列化成**一个 JSON 文本**（``features_text``），key 为 ``signal.field``
 （与 ``app.score.pkl249.feature_map.SPECS`` 的 ``row_key`` 一致，顺序即模型输入顺序）。
 
-写入方是 ``audit/live_audit.py``（触板/炸板 tick 触发、现算模型分），因此这里的
-``seal_prob`` 与 ``features_text`` 来自**同一份因子行**。
+写入方有两段（都在收盘）：``audit/snapshot_import.py`` 从盘中快照表
+按 seal_prob 阈值建 ``first_touch`` 行（阶段 1.2），``audit/close_fill.py`` 再用
+收盘因子段覆盖 249 参数与分数（阶段 1.5，``eval_mode='close'``）。
+盘中 ``audit/live_audit.py`` **不再**写这张表（只写 jsonl 审计日志）。
 """
 
 from __future__ import annotations
@@ -181,7 +183,7 @@ def update_limit_up_log_close(
       不会凭空造出一条没有触板/炸板元数据的行。
     - **单事务 + ``BEGIN IMMEDIATE``**：与 backend 进程的写入串行化，配合
       ``busy_timeout`` 避免 ``database is locked``。
-    - **幂等**：同一份因子段重跑，结果逐位相同（watcher 15:40 覆盖/重试安全）。
+    - **幂等**：同一份因子段重跑，结果逐位相同（watcher 失败重试也安全）。
     - 按 ``(trade_date, ts_code)`` 更新：同票的 ``first_touch`` / ``first_break``
       两行共用同一份收盘快照。
 

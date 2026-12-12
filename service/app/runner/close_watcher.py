@@ -6,15 +6,14 @@ B 方案触发（已确认）：
 - ``close_seen && 墙钟 >= 15:05`` → 拉起一次 ``close_main``（子进程）并等它结束；
 - 进程内每日一次；**重启允许再触发**（无持久化去重，任务本身幂等覆盖）；
 - 仅 live 模式 + 当日生效（读 quote_state；回放/联调不触发）；
-- 15:05 仍无 close_seen → 不触发；到 16:00 截止仍无 → 告警一次。
+- 始终没有 close_seen → 一直不触发（当日不产生终值，只体现在状态文件里）。
 
 重试调度（Q14）：
 
-- 上次 rc ∈ {2,3}（数据不完整/推理异常）→ 每 10 分钟重试至 16:00；
-- 15:40 无条件覆盖跑一轮（防部分标的缺行，Q3=a 下唯一自动兜底）；
-- 16:00 后不再跑，写终态状态。
+- 上次 rc ∈ {2,3}（数据不完整/推理异常）→ 每 10 分钟重试；
+- 无覆盖轮、无截止时刻：重试只受「交易日切换即重置」这一个约束。
 
-告警 = 日志 + 状态 JSON（``<status_dir>/close_watcher.json``），无外部推送。
+观测 = 日志 + 状态 JSON（``<status_dir>/close_watcher.json``），无外部推送。
 """
 
 from __future__ import annotations
@@ -64,9 +63,6 @@ class WatcherState:
     date: str = ""
     close_seen: bool = False
     triggered: bool = False
-    coverage_done: bool = False
-    deadline_alerted: bool = False
-    final_logged: bool = False
     last_rc: Optional[int] = None
     last_run_at: Optional[str] = None
     runs: int = 0
@@ -77,9 +73,6 @@ class WatcherState:
         self.date = date
         self.close_seen = False
         self.triggered = False
-        self.coverage_done = False
-        self.deadline_alerted = False
-        self.final_logged = False
         self.last_rc = None
         self.last_run_at = None
         self.runs = 0
@@ -99,8 +92,6 @@ class CloseWatcher:
         run_job: Callable[[str], int] = None,  # type: ignore[assignment]
         close_ns: int = None,  # type: ignore[assignment]
         trigger_ns: int = None,  # type: ignore[assignment]
-        coverage_ns: int = None,  # type: ignore[assignment]
-        deadline_ns: int = None,  # type: ignore[assignment]
         retry_interval: timedelta = None,  # type: ignore[assignment]
         status_path: Optional[Path] = None,
     ) -> None:
@@ -112,10 +103,6 @@ class CloseWatcher:
             os.getenv("QSG_CLOSE_TICK_TIME", "15:00:00"))
         self.trigger_ns = trigger_ns if trigger_ns is not None else _hms_ns(
             os.getenv("QSG_CLOSE_TRIGGER", "15:05"))
-        self.coverage_ns = coverage_ns if coverage_ns is not None else _hms_ns(
-            os.getenv("QSG_CLOSE_COVERAGE", "15:40"))
-        self.deadline_ns = deadline_ns if deadline_ns is not None else _hms_ns(
-            os.getenv("QSG_CLOSE_DEADLINE", "16:00"))
         self.retry_interval = retry_interval or timedelta(
             minutes=float(os.getenv("QSG_CLOSE_RETRY_MIN", "10")))
         self.status_path = status_path
@@ -141,24 +128,7 @@ class CloseWatcher:
                             ns, self.close_ns, _fmt_hms(self.trigger_ns))
                 self._write_status()
 
-        day_ns = _day_ns(now)
-        # 截止后：不再跑；补一次终态/告警。
-        if day_ns >= self.deadline_ns:
-            if self.state._next_retry is not None or not self.state.final_logged:
-                self.state._next_retry = None
-                self.state.next_retry_at = None
-                self.state.final_logged = True
-                if self.state.close_seen:
-                    logger.info("watcher: 到截止 %s（runs=%d last_rc=%s）",
-                                _fmt_hms(self.deadline_ns), self.state.runs, self.state.last_rc)
-                elif not self.state.deadline_alerted:
-                    self.state.deadline_alerted = True
-                    logger.error("watcher: 到截止 %s 仍未见收盘 tick，当日不产生终值（告警）",
-                                 _fmt_hms(self.deadline_ns))
-                self._write_status()
-            return "deadline"
-
-        reason = self._should_run(now, day_ns)
+        reason = self._should_run(now, _day_ns(now))
         if reason is None:
             return "wait"
         return self._run(today, now, reason)
@@ -169,8 +139,6 @@ class CloseWatcher:
             return None
         if not st.triggered and day_ns >= self.trigger_ns:
             return "close"
-        if st.triggered and not st.coverage_done and day_ns >= self.coverage_ns:
-            return "coverage"
         if st._next_retry is not None and now >= st._next_retry:
             return "retry"
         return None
@@ -184,18 +152,11 @@ class CloseWatcher:
         st.last_run_at = now.isoformat(timespec="seconds")
         if reason == "close":
             st.triggered = True
-        elif reason == "coverage":
-            st.coverage_done = True
         if rc in (2, 3):  # RETRYABLE_RCS（close_main 契约）
             nxt = now + self.retry_interval
-            if _day_ns(nxt) >= self.deadline_ns:
-                st._next_retry = None
-                st.next_retry_at = None
-                logger.warning("watcher: rc=%s，但下次重试已过截止，不再重试", rc)
-            else:
-                st._next_retry = nxt
-                st.next_retry_at = nxt.isoformat(timespec="seconds")
-                logger.warning("watcher: rc=%s（%s），%s 后重试", rc, reason, st.next_retry_at)
+            st._next_retry = nxt
+            st.next_retry_at = nxt.isoformat(timespec="seconds")
+            logger.warning("watcher: rc=%s（%s），%s 后重试", rc, reason, st.next_retry_at)
         else:
             st._next_retry = None
             st.next_retry_at = None
@@ -212,7 +173,6 @@ class CloseWatcher:
                 "updated_at": datetime.now(CST).isoformat(timespec="seconds"),
                 "params": {
                     "close": self.close_ns, "trigger": self.trigger_ns,
-                    "coverage": self.coverage_ns, "deadline": self.deadline_ns,
                     "retry_min": self.retry_interval.total_seconds() / 60,
                 },
                 **asdict(self.state),
@@ -286,9 +246,9 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
     logger.info(
-        "watcher: 启动（close=%s trigger=%s coverage=%s deadline=%s）",
+        "watcher: 启动（close=%s trigger=%s retry=%dmin）",
         _fmt_hms(watcher.close_ns), _fmt_hms(watcher.trigger_ns),
-        _fmt_hms(watcher.coverage_ns), _fmt_hms(watcher.deadline_ns),
+        int(watcher.retry_interval.total_seconds() // 60),
     )
     poll = float(os.getenv("QSG_CLOSE_POLL_S", "5"))
     while not stop.wait(poll):

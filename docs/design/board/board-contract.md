@@ -665,10 +665,10 @@ model_score_close: {
   的 D26 口径（只含 enabled 列且有输出）**不同**，不要混用于展示判定。
 - `outputs[].label/format` 复用 `board_model_column`；表里出现但未配置的输出以
   `column_key` 兜底（`format=null` → 前端按 `float:2`）。
-- `task_id` 形如 `close_YYYYMMDD`；`updated_at` 为落库时间（15:05 主跑 / 15:40
-  coverage 轮覆盖后取最新），用于区分两次写入。
+- `task_id` 形如 `close_YYYYMMDD`；`updated_at` 为落库时间（主跑，失败重试
+  覆盖后取最新），用于区分两次写入。
 - 读取走 `sources.load_model_close_block`（`_read_cached`，TTL 30s）：close 表一天
-  只变 1~2 次，不让 2Hz 的帧跟着多查库。
+  只变 1 次，不让 2Hz 的帧跟着多查库。
 
 ### 6.6 已知限制 / 部署前提
 
@@ -790,11 +790,13 @@ model_score_close: {
 
 看板工具栏「首次触板/炸板日志」进入 `/board/limit-up-log`，按交易日只读展示
 `limit_up_first_log`（`(trade_date, ts_code, event_type)` 一行，事件只留第一条）。
+行由收盘阶段从盘中快照表导入（`app.audit.snapshot_import`，按 `seal_prob` 阈值），
+249 参数与收盘分由 `app.audit.close_fill` 补齐。
 
 | 端点 | 作用 |
 |---|---|
 | `GET /board/limit-up-log/dates?limit=60` | 有日志的交易日（降序，带触板/炸板行数）与 `today` |
-| `GET /board/limit-up-log?date=YYYYMMDD&collapse=true&min_seal_prob=0.833` | 该日日志行 + `summary`；`collapse=true`（默认）按股票合并（每票一行，炸板信息落 `break_*`），`collapse=false` 返回原始事件行；`min_seal_prob`（0~1，可选）过滤封板概率；**不含** 249 参数文本；非法日期 400 |
+| `GET /board/limit-up-log?date=YYYYMMDD&collapse=true&min_seal_prob=0.837383` | 该日日志行 + `summary`；`collapse=true`（默认）按股票合并（每票一行，炸板信息落 `break_*`），`collapse=false` 返回原始事件行；`min_seal_prob`（0~1，可选）过滤封板概率；**不含** 249 参数文本；非法日期 400 |
 | `GET /board/limit-up-log/features?date=&ts_code=&event_type=` | 单行 249 参数（按需展开时才取）；行/参数不存在 404 |
 
 前端从看板进入时带 `?date=`（看板当前选中日）；列表只带主字段，参数按行懒加载。

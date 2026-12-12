@@ -70,8 +70,12 @@ def test_block_shape_reuses_column_config(monkeypatch, tmp_path):
     assert block["data"][0]["values"] == {"limit_up_v1.score": 82.5, "limit_up_v1.seal_prob": 0.91}
 
 
-def test_block_reports_latest_write_when_coverage_reruns(monkeypatch, tmp_path):
-    """15:40 coverage 轮覆盖后：task_id / updated_at 指向同一次（最新）写入。"""
+def test_block_reports_latest_write_when_rerun(monkeypatch, tmp_path):
+    """失败重试覆盖后：task_id / updated_at 指向同一次（最新）写入。
+
+    ``close_main`` 无论主跑还是重试都写同一个 ``task_id``（``close_YYYYMMDD``），
+    两轮之间只能靠 ``updated_at`` 区分。
+    """
     path = _db(monkeypatch, tmp_path)
     _seed_close(path)
     conn = sqlite3.connect(path)
@@ -80,14 +84,14 @@ def test_block_reports_latest_write_when_coverage_reruns(monkeypatch, tmp_path):
         "model_version, value, input_ts, produced_at, updated_at, release_id, task_id) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (DATE, "600003.SH", "limit_up_v1", "score", "v1", 70.0, 0, 0,
-         "2026-10-20T15:41:02+08:00", None, f"close_coverage_{DATE}"),
+         "2026-10-20T15:41:02+08:00", None, f"close_{DATE}"),
     )
     conn.commit()
     conn.close()
 
     block = sources.load_model_close_block(DATE)
     assert block["rows"] == 4
-    assert block["task_id"] == f"close_coverage_{DATE}"
+    assert block["task_id"] == f"close_{DATE}"
     assert block["updated_at"] == "2026-10-20T15:41:02+08:00"
 
 

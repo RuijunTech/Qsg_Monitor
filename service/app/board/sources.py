@@ -1444,7 +1444,7 @@ def load_model_close_block(trade_date: str) -> dict[str, Any]:
     列、不做准入门槛，供复盘时核对“终值表到底写了什么”。空表返回 ``{}``，
     前端据此隐藏入口。
 
-    ``_read_cached``：close 表一天只变 1~2 次（15:05 / 15:40 coverage 轮），
+    ``_read_cached``：close 表一天只变 1 次（15:05 主跑，失败重试另计），
     没必要让 2Hz 的看板帧每轮都多查一次库。
     """
     rows = _select(
@@ -1487,7 +1487,7 @@ def load_model_close_block(trade_date: str) -> dict[str, Any]:
         key = f"{row['model_id']}.{row['output_name']}"
         values.setdefault(str(row["ts_code"]), {})[key] = _number(row["value"])
 
-    # 同一交易日可能被 15:05 主跑 / 15:40 coverage 轮两度覆盖：取 updated_at 最新的那行，
+    # 同一交易日可能被主跑 / 失败重试多度覆盖：取 updated_at 最新的那行，
     # 让 task_id 与 updated_at 指向同一次写入（避免“时间对、任务号是上一轮”）。
     latest = max(rows, key=lambda row: str(row["updated_at"] or ""))
     return {
