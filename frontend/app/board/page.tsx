@@ -45,10 +45,10 @@ const HIDDEN_TABLE_IDS = new Set(['first_board_auction', 'consecutive_auction'])
 // 「隐藏涨停」只作用于这两张盘中表（表 id 同后端 STRATEGY_TABLES）。
 const INTRADAY_TABLE_IDS = new Set(['first_board_intraday', 'consecutive_intraday']);
 
-// 前端隐藏的模型列（column_key 同后端 board_model_column）。
-// 2026-12-10 起重新放开「炸板率」（seal_open.seal_open_prob）：key 已移除，
-// 是否下发由后端 board_model_column.enabled 决定。以后要临时隐藏某列，把 key 加回来。
-const HIDDEN_COLUMN_KEYS = new Set<string>();
+// 前端隐藏的模型列（column_key 同后端 board_model_column）：炸板率 = seal_open 模型。
+// 2026-12-11 起重新隐藏：因子信号 seal_open.so 未加载（12 特征全缺、覆盖率不足），
+// 该列恒空。这里兜一层：后端即便重新下发也不展示；删掉 key 即恢复展示。
+const HIDDEN_COLUMN_KEYS = new Set(['seal_open.seal_open_prob']);
 
 // 前端隐藏的分区（groupKey 口径）：资讯组、用户策略组、容量组。
 // 同样只在前端过滤，数据照常随 SSE 下发；工具栏也不再加对应开关。
