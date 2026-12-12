@@ -5,6 +5,9 @@
 
 - 每轮取所有「启用且带收件人」的计划，睡到最近一个计划时刻，到点后发送该时刻
   的全部计划，再排下一轮。
+- **只在交易日发**：非交易日（周末/节假日）当天所有计划都不发，排到次日再判定
+  （见 :mod:`app.notify.trading_day`）；日历查询失败时按星期兜底（周一~周五发、
+  周六周日不发）。手动测试发送不受此限制。
 - **设置变更时会被唤醒**（``wake_scheduler``）：否则保存新计划后，循环还在旧的
   长 sleep 里，会漏掉当天刚加的时间点（例如 17:20 加 17:30 的计划）。
 - 进程在计划时刻之后启动则该计划顺延到次日（避免补发/重复）。
@@ -18,7 +21,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from ..board.sources import today as board_today
-from . import mailer, render, settings
+from . import mailer, render, settings, trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -109,11 +112,20 @@ async def run_forever() -> None:
             continue
 
         targets = [(next_run_at(s["time"], now), s) for s in schedules]
+        # 非交易日：当天全部计划不发（手动测试发送不受影响），排到次日再判定。
+        allowed, reason = await asyncio.to_thread(trading_day.should_send, board_today())
+        if not allowed:
+            logger.info("notify: 今日不发送邮件（%s），当天全部计划跳过", reason)
+            targets = [
+                (t + timedelta(days=1) if t.date() == now.date() else t, s)
+                for t, s in targets
+            ]
         target, _ = min(targets, key=lambda item: item[0])
         due = [s for t, s in targets if t == target]
         wait = max(0.0, (target - now).total_seconds())
         logger.info(
-            "notify: 下次发送 %s（%d 个计划，等待 %.0f 秒）",
+            "notify: 下次%s %s（%d 个计划，等待 %.0f 秒）",
+            "发送" if allowed else "判定",
             target.strftime("%Y-%m-%d %H:%M"), len(due), wait,
         )
         fired = False
@@ -126,6 +138,11 @@ async def run_forever() -> None:
             logger.info("notify: 每日邮件调度已停止")
             raise
         if fired:
+            # 交易日门槛再确认一次：长 sleep 可能跨过午夜（缓存命中时零成本）。
+            allowed, reason = await asyncio.to_thread(trading_day.should_send, board_today())
+            if not allowed:
+                logger.info("notify: 今日不发送邮件（%s），跳过本轮", reason)
+                continue
             for schedule in due:
                 await asyncio.to_thread(_send_schedule, schedule)
         # 否则：被设置变更唤醒，回到循环顶部重读计划并重算下一个时间点。

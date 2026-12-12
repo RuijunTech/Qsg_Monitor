@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.auth.jwt import create_access_token
 from app.auth.schemas import TokenPayload
-from app.notify import render, scheduler, settings
+from app.notify import render, scheduler, settings, trading_day
 
 
 @pytest.fixture()
@@ -214,3 +214,123 @@ def test_render_no_controls_and_inline_styles(monkeypatch):
     assert "90.00%" in html
     assert "style=" in html  # 内联样式（邮件客户端不认 Tailwind class）
 
+
+
+# ── 交易日门槛：只在交易日自动发送 ─────────────────────────────────────────
+
+
+def test_trading_day_uses_cached_verdict(monkeypatch):
+    trading_day.reset_cache()
+    monkeypatch.setattr(trading_day.trade_calendar, "cached_verdict", lambda _d: False)
+    assert trading_day.should_send("20261212") == (False, "交易日历（启动时已判定）")
+
+
+def test_trading_day_queries_calendar_and_caches(monkeypatch):
+    trading_day.reset_cache()
+    monkeypatch.setattr(trading_day.trade_calendar, "cached_verdict", lambda _d: None)
+    calls = {"n": 0}
+
+    def fake_is_trading_day(_date):
+        calls["n"] += 1
+        return True
+
+    monkeypatch.setattr(trading_day.trade_calendar, "is_trading_day", fake_is_trading_day)
+    assert trading_day.should_send("20261211") == (True, "trade_cal")
+    assert trading_day.should_send("20261211") == (True, "trade_cal")
+    assert calls["n"] == 1  # 确定结论按日期记忆
+
+
+@pytest.mark.parametrize(
+    "date,expected",
+    [
+        ("20261211", True),  # 周五
+        ("20261212", False),  # 周六
+        ("20261213", False),  # 周日
+        ("20261214", True),  # 周一
+    ],
+)
+def test_trading_day_weekday_fallback(monkeypatch, date, expected):
+    trading_day.reset_cache()
+    monkeypatch.setattr(trading_day.trade_calendar, "cached_verdict", lambda _d: None)
+
+    def boom(_date):
+        raise RuntimeError("trade_cal down")
+
+    monkeypatch.setattr(trading_day.trade_calendar, "is_trading_day", boom)
+    verdict, reason = trading_day.should_send(date)
+    assert verdict is expected
+    assert "按星期兜底" in reason
+
+
+def test_trading_day_fallback_not_cached(monkeypatch):
+    """日历失败时的兜底结论不记忆：下一轮还会重试网络。"""
+    trading_day.reset_cache()
+    monkeypatch.setattr(trading_day.trade_calendar, "cached_verdict", lambda _d: None)
+    calls = {"n": 0}
+
+    def flaky(_date):
+        calls["n"] += 1
+        raise RuntimeError("trade_cal down")
+
+    monkeypatch.setattr(trading_day.trade_calendar, "is_trading_day", flaky)
+    assert trading_day.should_send("20261211")[0] is True
+    assert trading_day.should_send("20261211")[0] is True
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_scheduler_skips_non_trading_day(monkeypatch):
+    """非交易日：到点也不发（手动测试发送不走调度，不受影响）。"""
+    tz = ZoneInfo("Asia/Shanghai")
+    schedule = {
+        "id": "s1",
+        "time": "15:00",
+        "recipients": ["a@b.com"],
+        "enabled": True,
+        "label": "",
+    }
+    monkeypatch.setattr(scheduler.settings, "load", lambda: {"schedules": [schedule]})
+    monkeypatch.setattr(scheduler, "next_run_at", lambda _t, _now=None: datetime.now(tz))
+    monkeypatch.setattr(scheduler.trading_day, "should_send", lambda _d=None: (False, "周末"))
+    sent: list[dict] = []
+    monkeypatch.setattr(scheduler, "_send_schedule", lambda s: sent.append(s))
+
+    task = asyncio.create_task(scheduler.run_forever())
+    await asyncio.sleep(0.2)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_scheduler_sends_on_trading_day(monkeypatch):
+    tz = ZoneInfo("Asia/Shanghai")
+    schedule = {
+        "id": "s1",
+        "time": "15:00",
+        "recipients": ["a@b.com"],
+        "enabled": True,
+        "label": "",
+    }
+    monkeypatch.setattr(scheduler.settings, "load", lambda: {"schedules": [schedule]})
+    calls = {"n": 0}
+
+    def fake_next_run(_time, _now=None):
+        calls["n"] += 1
+        return datetime.now(tz) if calls["n"] == 1 else datetime.now(tz) + timedelta(days=1)
+
+    monkeypatch.setattr(scheduler, "next_run_at", fake_next_run)
+    monkeypatch.setattr(scheduler.trading_day, "should_send", lambda _d=None: (True, "trade_cal"))
+    sent: list[dict] = []
+    monkeypatch.setattr(scheduler, "_send_schedule", lambda s: sent.append(s))
+
+    task = asyncio.create_task(scheduler.run_forever())
+    for _ in range(100):
+        if sent:
+            break
+        await asyncio.sleep(0.02)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert [s["id"] for s in sent] == ["s1"]

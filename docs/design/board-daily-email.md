@@ -10,6 +10,7 @@
 |---|---|
 | 调度方式 | FastAPI 进程内**常驻后台任务**（lifespan 里 `asyncio.create_task`），与是否有用户访问页面无关；只要后端进程在跑就按计划触发 |
 | 发送时间 | `schedules` 列表，每项 = `time`（HH:MM，Asia/Shanghai）+ `recipients` + `enabled` + `label`；支持一天多段，如 14:30 先发自己自查、15:00 再正式发客户 |
+| 发送日期 | **只在交易日发**：非交易日（周末/节假日）当天所有计划都不发，排到次日再判定。判据依次为 `quote.trade_calendar` 缓存判定 → Tushare `trade_cal`（`is_trading_day`）→ **查询失败时按星期兜底**：周一~周五发、周六周日不发（2026-12-12 产品口径）。**手动测试发送不受此限制**（周末也可直发） |
 | 邮件内容 | `/board/limit-up-log` 页面 `<main>` 的**数据内容**（标题、交易日、汇总、表格），**去掉**左上角「返回看板」与右上角「刷新」等交互控件 |
 | 样式 | 全内联 CSS（邮件客户端不认 Tailwind class）；颜色/字号/间距对照页面逐项还原 |
 | 数据口径 | 与页面一致：`collapse=True`（每票一行）+ `min_seal_prob=0.837383`，按首次时间升序 |
@@ -30,6 +31,7 @@
 
 - `service/app/notify/settings.py`：持久化设置 + 授权码加解密 + `schedules` 规范化（默认文件 `<IMMUTABLE_DB 同目录>/notify_settings.json`，可用 `QSG_NOTIFY_SETTINGS` 覆盖；自动迁移旧单计划字段）。
 - `service/app/notify/mailer.py`：`smtplib` 发送 HTML（465 → SMTP_SSL，其它 → SMTP + STARTTLS）；失败时若发件邮箱域名与 SMTP 服务器明显不匹配（如 163 邮箱配 smtp.qq.com）会附加换服提示。
+- `service/app/notify/trading_day.py`：**发送日期门槛**——`should_send()` 优先用 `quote.trade_calendar` 的缓存判定（live 启动时已判定，零成本），否则现查 Tushare `trade_cal`；查询失败按星期兜底（周一~周五发、周六周日不发）。确定结论按日期记忆，失败不记忆（下轮重试）。
 - `service/app/notify/render.py`：复用 `board.first_log.log_rows` 渲染页面同款表格。
 - `service/app/notify/scheduler.py`：常驻调度循环，取所有「启用且带收件人」计划的最近一个时刻，睡到点后发送该时刻的全部计划，再排下一轮；进程在计划时刻之后启动则该计划顺延到次日（避免补发）。
 - `service/app/notify/router.py`：`/admin/notify` 端点。
@@ -39,4 +41,5 @@
 
 - 不做 SSE/实时推送（按需手动 + 定时即可）；
 - 不改 `limit_up_first_log` 表结构与写入口径；
-- 不做邮件失败重试队列（失败只写日志，次日重新触发）。
+- 不做邮件失败重试队列（失败只写日志，次日重新触发）；
+- 非交易日不发（手动测试发送除外）；节假日不区分调休调班（日历查询失败时才看星期）。
