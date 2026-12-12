@@ -36,6 +36,7 @@ service/data/*.db
 service/data/*.db-*
 # 看板「已入板记档」（运行时生成，随交易日滚动）
 service/data/board_admitted_*.json
+service/data/notify_settings.json
 service/data/quote_ingest_cursor/
 service/data/replay/
 service/data/mdbx/

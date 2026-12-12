@@ -42,6 +42,7 @@ from .scoring.router_multi import router as multi_score_router
 from .subscriptions.routes import router as subs_router
 from .system.health import router as system_router
 from .board.router import router as board_router
+from .notify.router import router as notify_router
 
 logger = logging.getLogger(__name__)
 
@@ -494,10 +495,16 @@ async def lifespan(app: FastAPI):
     from .board.broadcast import broadcaster
 
     await broadcaster.start()
+    # 6. 每日 15:00 自动发送首次触板/炸板日志邮件（后台常驻调度）
+    from .notify import scheduler
+
+    notify_task = asyncio.create_task(scheduler.run_forever(), name="notify-scheduler")
     yield
     mock_task.cancel()
     await state.signal_ingest.stop()
     await broadcaster.stop()
+    notify_task.cancel()
+    await asyncio.gather(notify_task, return_exceptions=True)
     exclusion_task.cancel()
     await asyncio.gather(exclusion_task, return_exceptions=True)
     prev_pool_task.cancel()
@@ -618,6 +625,7 @@ def create_app() -> FastAPI:
     app.include_router(ops_router)
     app.include_router(system_router)
     app.include_router(board_router)
+    app.include_router(notify_router)
     app.include_router(scoring_admin_router)
     app.include_router(multi_score_router)
 
